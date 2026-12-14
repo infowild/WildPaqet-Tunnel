@@ -5,7 +5,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 export WILDPAQET_LIB_ONLY=1
 source "$repo_root/wildpaqet.sh"
 
-test "$SCRIPT_VERSION" = "9.20-v3"
+test "$SCRIPT_VERSION" = "9.21-v3"
 v3_validate_cover_path '/api/v1/cover/events'
 if v3_validate_cover_path '/api/../admin'; then
 	echo "unsafe cover path was accepted" >&2
@@ -127,29 +127,37 @@ trap 'cleanup_parse; cleanup_tuning' EXIT
 
 # --- per-RAM sizing -------------------------------------------------
 test "$(v3_default_smuxbuf 1024)"  = "4194304" || fail "1 GB host smuxbuf"
-test "$(v3_default_streambuf 1024)" = "262144" || fail "1 GB host streambuf"
+test "$(v3_default_streambuf 1024 client)" = "524288" || fail "1 GB H2 client streambuf"
+test "$(v3_default_streambuf 1024 server)" = "262144" || fail "1 GB H2 server streambuf"
+test "$(v3_default_streambuf 1024)" = "262144" || fail "1 GB non-H2 streambuf"
 test "$(v3_default_smuxbuf 4096)"  = "8388608" || fail "4 GB host smuxbuf"
-test "$(v3_default_streambuf 4096)" = "524288" || fail "4 GB host streambuf"
+test "$(v3_default_streambuf 4096 client)" = "524288" || fail "4 GB H2 client streambuf"
+test "$(v3_default_streambuf 4096 server)" = "524288" || fail "4 GB H2 server streambuf"
 
 # smuxbuf is the session-wide token bucket and streambuf is the per-stream cap,
 # so smuxbuf/streambuf is how many stalled streams it takes to stop the outer
 # connection for every user on it. Measured: at the old 2:1 ratio two stalled
-# streams took the active ones to zero throughput. Keep it at 16:1 or wider.
+# streams took the active ones to zero throughput. Keep the server ratio at
+# 16:1 or wider. The small H2 client uses the 8:1 pair checked above.
 for ram in 1024 4096 8192; do
     smux=$(v3_default_smuxbuf "$ram")
-    stream=$(v3_default_streambuf "$ram")
+    stream=$(v3_default_streambuf "$ram" server)
     test "$stream" -le "$((smux / 16))" \
         || fail "${ram}MB host ratio is $((smux / stream)):1; a handful of stalled users would freeze the connection"
 done
 
 # Capture first: piping into `grep -q` lets grep exit on the first match and
 # SIGPIPE the producer, which `set -o pipefail` then reports as a failure.
-emitted_large=$(v3_emit_tuning_keys '    ' 4096)
-emitted_small=$(v3_emit_tuning_keys '    ' 1024)
+emitted_large=$(v3_emit_tuning_keys server '    ' 4096)
+emitted_small_client=$(v3_emit_tuning_keys client '    ' 1024)
+emitted_small_server=$(v3_emit_tuning_keys server '    ' 1024)
 grep -qx '    smuxbuf: 8388608'  <<<"$emitted_large" || fail "emit smuxbuf"
 grep -qx '    streambuf: 524288' <<<"$emitted_large" || fail "emit streambuf"
 grep -qx '    smux_version: 2'    <<<"$emitted_large" || fail "emit smux_version"
-grep -qx '    smuxbuf: 4194304'   <<<"$emitted_small" || fail "emit small-host smuxbuf"
+grep -qx '    smuxbuf: 4194304'   <<<"$emitted_small_client" || fail "emit small client smuxbuf"
+grep -qx '    streambuf: 524288'  <<<"$emitted_small_client" || fail "emit small client streambuf"
+grep -qx '    smuxbuf: 4194304'   <<<"$emitted_small_server" || fail "emit small server smuxbuf"
+grep -qx '    streambuf: 262144'  <<<"$emitted_small_server" || fail "emit small server streambuf"
 
 # --- the numbers must actually clear a WAN path ----------------------
 # 2 MiB over a 100 ms path is ~168 Mbps: that was the 9.13-v3 regression.
@@ -160,8 +168,8 @@ test "$(v3_window_mbps 2097152 100)" -lt 200  || fail "sanity: 2 MiB window"
 # users took every other user on the connection to zero throughput, measured.
 # The ratio check above is now the binding constraint; this one only guards
 # against sliding back to a rate no single user would accept.
-test "$(v3_window_mbps "$(v3_default_streambuf 4096)" 100)" -ge 30 \
-    || fail "default streambuf caps a single flow below 30 Mbps at 100 ms"
+test "$(v3_window_mbps "$(v3_default_streambuf 1024 client)" 100)" -ge 30 \
+    || fail "small H2 client streambuf caps a single flow below 30 Mbps at 100 ms"
 # The other half of the trade: whatever one bulk transfer has outstanding also
 # sits ahead of every other stream on the same outer connection, so an oversized
 # window buys latency, not speed.
@@ -276,6 +284,30 @@ role: "client"
 transport:
   protocol: "kcp"
 EOF
+
+# Back-fill the role-specific defaults on a low-memory host. An explicitly
+# configured 4 MiB / 256 KiB pair is still a valid client choice.
+small_dir="$tuning_dir/small"
+mkdir "$small_dir"
+sed "s/^role: \"client\"$/role: 'client'/" "$tuning_dir/iran.yaml" > "$small_dir/client.yaml"
+sed 's/^role: "client"$/role: "server"/' "$tuning_dir/iran.yaml" > "$small_dir/server.yaml"
+cp "$small_dir/client.yaml" "$small_dir/explicit.yaml"
+cat >> "$small_dir/explicit.yaml" <<'EOF'
+    smuxbuf: 4194304
+    streambuf: 262144
+    smux_version: 2
+EOF
+cp "$small_dir/explicit.yaml" "$small_dir/explicit.before"
+cp "$small_dir/client.yaml" "$small_dir/custom-smux.yaml"
+printf '    smuxbuf: 393216\n' >> "$small_dir/custom-smux.yaml"
+changed=$(v3_host_ram_mb() { echo 1024; }; v3_migrate_all_configs "$small_dir")
+test "$changed" = "3" || fail "expected only low-memory configs with missing keys to change"
+grep -qx '    smuxbuf: 4194304' "$small_dir/client.yaml" || fail "small client migrated smuxbuf"
+grep -qx '    streambuf: 524288' "$small_dir/client.yaml" || fail "small client migrated streambuf"
+grep -qx '    streambuf: 262144' "$small_dir/server.yaml" || fail "small server migrated streambuf"
+grep -qx '    smuxbuf: 393216' "$small_dir/custom-smux.yaml" || fail "custom smuxbuf overwritten"
+grep -qx '    streambuf: 262144' "$small_dir/custom-smux.yaml" || fail "back-filled streambuf too large for custom smuxbuf"
+cmp -s "$small_dir/explicit.before" "$small_dir/explicit.yaml" || fail "explicit small client buffers overwritten"
 
 changed=$(v3_migrate_all_configs "$tuning_dir")
 test "$changed" = "5" || fail "expected 5 migrated configs (iran, stale, stale14, stale18, mixed), got $changed"

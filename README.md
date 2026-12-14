@@ -365,14 +365,20 @@ Use two connections per endpoint for low traffic, four for balanced production t
 
 See [the v3 install guide](docs/V3-INSTALL.md) and the [client](core/example/client-tls.yaml.example) / [server](core/example/server-tls.yaml.example) examples.
 
-## Upload throughput and latency under load (9.15-v3)
+## H2 throughput and latency under load
+
+Manager 9.21-v3 gives new Iran H2 clients a 512 KiB per-stream receive window,
+including on hosts with less than 2 GB of RAM. Low-memory Kharej servers keep
+the 256 KiB upload window. Each side advertises its own window, and upgrades
+keep the previously explicit 4 MiB / 256 KiB client pair. See the
+[current defaults and tuning guide](docs/V3-INSTALL.md#h2-throughput-and-tuning-keys).
 
 Uploads used to run at roughly a quarter of download speed on the same link.
 The cause was flow control, not bandwidth. Every window in the stack bounds
 in-flight bytes to `window / RTT`, so the smallest one sets the ceiling for a
 single flow regardless of how fast the link is:
 
-| Layer | Before | Now |
+| Layer | Before tuning | In 9.15-v3 |
 |---|---|---|
 | HTTP/2 receive window, Iran to Kharej | 1 MiB (Go's server default) | `smuxbuf` |
 | HTTP/2 receive window, Kharej to Iran | 4 MiB (Go's transport default) | unchanged |
@@ -394,14 +400,15 @@ session while that upload runs, over a 100 Mbps bottleneck at 100 ms base RTT:
 | `smuxbuf` / `streambuf` | upload | ping under load (2 MB path buffer) | (8 MB path buffer) |
 |---|---|---|---|
 | 4M / 2M | 155 Mbps | 238 ms | 238 ms |
-| **8M / 4M (now)** | **240 Mbps** | **275 ms** | **497 ms** |
+| 8M / 4M | 240 Mbps | 275 ms | 497 ms |
 | 16M / 8M | 546 Mbps | 301 ms | 1019 ms |
 
 9.13-v3 fixed the HTTP/2 window but switched smux to v2 without resizing
 `streambuf`, turning that 2 MiB value into a new per-stream ceiling v1 never
 had. The first 9.14 attempt then over-corrected to 16M/8M and bought a second of
-standing queue on a bufferbloated path. 8M/4M is the middle, and the wizard now
-prints both sides so the value can be moved deliberately.
+standing queue on a bufferbloated path. The historical 8M/4M preset also
+allowed two stalled streams to fill the shared receive buffer. The wizard now
+reports both the expected single-flow ceiling and the shared buffer ratio.
 
 Two changes make a large window cheaper than the table suggests:
 

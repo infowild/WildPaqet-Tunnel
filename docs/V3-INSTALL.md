@@ -61,7 +61,7 @@ Manager v9.5 creates four outer connections per endpoint by default and distribu
 
 Choose two connections per endpoint for low traffic, four for balanced traffic, or eight for high concurrency on a larger Iran VPS. More connections reduce the head-of-line impact of loss on one outer TCP flow, but they do not repair a poor route or create bandwidth. Size the Iran host by simultaneous throughput, not registered users; use a 1-vCPU/1-GB VPS only for testing and load-test production starting around 4 vCPU / 4 GB.
 
-## Upload throughput and tuning keys
+## H2 throughput and tuning keys
 
 v3.2 fixes an upload/download asymmetry that was caused by HTTP/2 flow control
 rather than by the link. Go's HTTP/2 server defaults both of its receive windows
@@ -70,28 +70,33 @@ and 4 MiB stream. Because a window bounds in-flight bytes to `window / RTT`, a
 single upload flow on a 100 ms path was capped near 84 Mbps no matter how much
 bandwidth the servers had, while downloads on the same connection were not.
 
-Three keys now appear in the `tls:` block of v3 configs:
+The manager writes these defaults under `transport.tls` for H2:
 
 | Key | Default | Effect |
 |---|---|---|
-| `smuxbuf` | `4194304` under 2 GB RAM, else `8388608` | smux session buffer, and the HTTP/2 client-to-server receive window on the server |
-| `streambuf` | `2097152` / `4194304` | per-stream smux buffer; requires `smux_version: 2` |
+| `smuxbuf` | `4194304` under 2 GiB RAM, else `8388608` | smux session buffer, and the HTTP/2 client-to-server receive window on the server |
+| `streambuf` | Iran client: `524288`. Kharej server: `262144` under 2 GiB RAM, else `524288` | per-stream receive window with smux v2 |
 | `smux_version` | `2` in `h2` mode, `1` in `direct` mode | v1 has no per-stream flow control and ignores `streambuf` |
 
-Every window here bounds in-flight bytes to `window / RTT`, and the smallest one
-sets the ceiling. On smux v2 that is almost always `streambuf`, because it
-applies per stream:
+Each side advertises its own `streambuf`. The client setting controls downloads
+to Iran and the server setting controls uploads to Kharej. Theoretical
+per-flow ceilings for the stream window are:
 
-| Round trip | `streambuf / RTT`, one flow | `smuxbuf / RTT`, one outer connection |
-|---|---|---|
-| 60 ms | ~559 Mbps | ~1118 Mbps |
-| 100 ms | ~335 Mbps | ~671 Mbps |
-| 180 ms | ~186 Mbps | ~373 Mbps |
+| Round trip | 512 KiB | 256 KiB |
+|---|---:|---:|
+| 60 ms | ~70 Mbps | ~35 Mbps |
+| 100 ms | ~42 Mbps | ~21 Mbps |
+| 180 ms | ~23 Mbps | ~12 Mbps |
 
-Measured single-flow upload lands at roughly 80-85% of those figures. A
-single-flow speed test cannot exceed the first column, however many outer
-connections the pool has - one user connection uses exactly one of them.
-`transport.conn` multiplies the aggregate, not one flow.
+Other windows and the network can lower actual throughput. Each user flow uses
+one outer connection. Increasing `transport.conn` can help concurrent flows
+without raising the window of an individual flow.
+
+On a low-memory Iran client, 4 MiB of `smuxbuf` holds eight full 512 KiB
+stream windows. The previous 256 KiB setting left room for sixteen. When
+unread data fills the shared buffer, every stream on the outer connection can
+stall. Compare download speed and latency under representative load when
+choosing a window.
 
 The same window is also a latency cost. smux multiplexes every user connection
 onto one TCP stream, so whatever a bulk transfer has outstanding sits ahead of
@@ -99,9 +104,9 @@ every other stream on that connection. Worst case that is `streambuf / link
 rate`: 4 MiB on a 100 Mbps link is 335 ms. Both ends set `TCP_NOTSENT_LOWAT` to
 128 KiB, which should keep the real figure far below that by stopping the sender
 from parking a whole window in the socket buffer; confirm on a busy tunnel with
-`ss -tim dst <kharej-ip> | grep -o 'notsent_lowat:[0-9]*'`. If ping under load is
-still high, lower `streambuf` on both ends; raise it on a fast, well-buffered
-path where bulk speed matters more. The wizard prints both sides of the trade.
+`ss -tim dst <kharej-ip> | grep -o 'notsent_lowat:[0-9]*'`. If latency rises
+under load, try a lower `streambuf` on the receiving side of the busy direction.
+The wizard reports the configured window and the shared buffer ratio.
 
 `streambuf` stops at 8 MiB deliberately. The outer TCP connection's own receive
 window is the next ceiling, and the network optimizer holds it at 8 MB so hosts
@@ -118,23 +123,23 @@ the host's RAM; lower `conn` or `smuxbuf` on a small VPS.
 **Both ends must run the same core build.** `smux_version: 2` is not compatible
 with an older peer and a mismatch fails the connection rather than degrading
 quietly. Rebuild with `0 -> 8` on every Iran and Kharej node before restarting.
-The core installer back-fills these keys into existing v3 configs, and replaces
-the pairs manager 9.13-v3 and the first 9.14-v3 wrote; values you set yourself
-are left alone. A config that omits the keys gets the defaults from
-the core anyway. Set `smux_version: 1` on both ends to fall back.
+The installer fills missing keys using the role-specific manager defaults
+and still replaces the recognized legacy buffer pairs. On low-memory clients
+with a custom `smuxbuf` below 4 MiB, the installer still fills a missing
+`streambuf` with 256 KiB. An existing H2 client with explicit
+`smuxbuf: 4194304` and `streambuf: 262144` keeps those values.
+To try the new download window on that client, set `streambuf: 524288` and
+restart that service. Test the same download before and after the change.
 
-To confirm the tunnel rather than the path is the limit, compare a single-flow
-and a parallel upload:
+Compare a single-flow and a parallel download on the same path:
 
 ```bash
-iperf3 -c <target-through-tunnel> -t 30
-iperf3 -c <target-through-tunnel> -t 30 -P 16
+iperf3 -c <target-through-tunnel> -t 30 -R
+iperf3 -c <target-through-tunnel> -t 30 -R -P 16
 ```
 
-If the single-flow number sits close to `streambuf / RTT` while the parallel run
-scales, the window is the binding constraint and `streambuf` is the knob. The
-wizard prints the same figures for the configuration on disk, so compare against
-those before assuming the path is at fault.
+If parallel traffic scales, test a different receive window on the same path
+to check whether it limits the single-flow result.
 
 ## Security model
 

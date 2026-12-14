@@ -26,7 +26,7 @@ readonly PURPLE='\033[0;35m'
 readonly NC='\033[0m'
 
 # Script Configuration
-readonly SCRIPT_VERSION="9.20-v3"
+readonly SCRIPT_VERSION="9.21-v3"
 readonly MANAGER_NAME="wildpaqet"
 readonly MANAGER_PATH="${WILDPAQET_MANAGER_PATH:-${WILDPAQET_BIN_DIR:-/usr/local/bin}/$MANAGER_NAME}"
 readonly MANAGER_SCRIPT_FILE="wildpaqet.sh"
@@ -881,6 +881,10 @@ extract_client_server_addrs() {
     ' "$config"
 }
 
+config_role() {
+    awk '$1=="role:"{v=$2;gsub(/["\047]/,"",v);print v;exit}' "$1" 2>/dev/null
+}
+
 # Return the protocol under the top-level transport section without confusing
 # it with forward[].protocol entries.
 config_transport_protocol() {
@@ -941,15 +945,10 @@ config_tls_mode() {
 #   8 MiB / 4 MiB     1 stalled: 99%   2 stalled: 0%    6 stalled: 0%
 #   8 MiB / 512 KiB   1 stalled: 97%   2 stalled: 96%   6 stalled: 99%
 #
-# The old 2:1 ratio meant two users who stop reading - a paused video, a closed
-# laptop - froze every other user on that connection. The presets below are 16:1
-# so it takes sixteen simultaneous stalls to do the same.
-#
-# The cost is the single-flow ceiling (streambuf/RTT): 42 Mbps per flow at
-# 100 ms instead of 340. On a server carrying many users the link is the limit,
-# not the window, so this is invisible there; a single-user install on a fast
-# path can raise streambuf by hand. The two ends never have to match - each
-# advertises its own window - so this is safe to roll out one server at a time.
+# The 16:1 presets keep more headroom for stalled streams. Low-memory H2
+# clients use 4 MiB / 512 KiB (8:1) to improve downloads on higher-RTT paths.
+# Each receiver advertises its own window, so the Kharej receive window and
+# the upload preset stay the same.
 #
 # Worst-case memory is roughly 2 x smuxbuf per outer connection on the Kharej
 # side (smux buffers plus the HTTP/2 receive window).
@@ -991,7 +990,12 @@ v3_default_smuxbuf() {
 
 v3_default_streambuf() {
     local ram_mb="${1:-$(v3_host_ram_mb)}"
-    if [ "${ram_mb:-0}" -lt 2048 ] 2>/dev/null; then
+    local h2_role="${2:-}"
+    local configured_smuxbuf="${3:-$V3_SMUXBUF_SMALL}"
+    # Preserve the old fallback when back-filling a smaller custom smuxbuf.
+    if [ "$h2_role" = "client" ] && [ "$configured_smuxbuf" -ge "$V3_SMUXBUF_SMALL" ] 2>/dev/null; then
+        echo "$V3_STREAMBUF_LARGE"
+    elif [ "${ram_mb:-0}" -lt 2048 ] 2>/dev/null; then
         echo "$V3_STREAMBUF_SMALL"
     else
         echo "$V3_STREAMBUF_LARGE"
@@ -1020,12 +1024,17 @@ v3_report_throughput_budget() {
     local config="$1"
     local rtt="${2:-100}"
     local link="${3:-100}"
-    local smuxbuf streambuf conn
+    local smuxbuf streambuf conn h2_role=""
 
     smuxbuf=$(v3_config_tls_value "$config" smuxbuf)
     streambuf=$(v3_config_tls_value "$config" streambuf)
     [ -n "$smuxbuf" ] || smuxbuf=$(v3_default_smuxbuf)
-    [ -n "$streambuf" ] || streambuf=$(v3_default_streambuf)
+    if [ -z "$streambuf" ]; then
+        if [ "$(config_tls_mode "$config")" = "h2" ]; then
+            h2_role=$(config_role "$config")
+        fi
+        streambuf=$(v3_default_streambuf '' "$h2_role" "$smuxbuf")
+    fi
     conn=$(grep -E '^[[:space:]]*conn:' "$config" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '"')
     [ -n "$conn" ] || conn=1
 
@@ -1059,13 +1068,13 @@ ${CYAN}What it costs in latency${NC}"
     echo -e "
 ${CYAN}How many stalled users it survives${NC}"
     echo -e "  smuxbuf is a token bucket for the whole outer connection and streambuf is"
-    echo -e "  what one user may hold, so their ratio is how many users who stop reading"
-    echo -e "  it takes to stop that connection ${YELLOW}for everyone on it${NC}."
+    echo -e "  what one stream may hold. When the shared buffer fills, reception pauses"
+    echo -e "  ${YELLOW}for every stream on the connection${NC}."
     printf "    %-36s %s users
-" "stalled users tolerated" "$(( smuxbuf / streambuf ))"
+" "full stream windows per session" "$(( smuxbuf / streambuf ))"
     if [ "$(( smuxbuf / streambuf ))" -lt 16 ]; then
-        print_warning "Under 16 is risky on a busy server: measured, a 2:1 ratio froze"
-        print_warning "every other user as soon as two of them paused a download."
+        print_warning "A smaller ratio leaves less headroom for stalled streams."
+        print_warning "Check throughput and latency under representative load."
     fi
 
     local budget_mib ram_mb
@@ -1103,10 +1112,11 @@ prompt_v3_padding() {
 }
 
 v3_emit_tuning_keys() {
-    local indent="${1:-    }"
-    local ram_mb="${2:-$(v3_host_ram_mb)}"
+    local h2_role="${1:-}"
+    local indent="${2:-    }"
+    local ram_mb="${3:-$(v3_host_ram_mb)}"
     printf '%ssmuxbuf: %s\n' "$indent" "$(v3_default_smuxbuf "$ram_mb")"
-    printf '%sstreambuf: %s\n' "$indent" "$(v3_default_streambuf "$ram_mb")"
+    printf '%sstreambuf: %s\n' "$indent" "$(v3_default_streambuf "$ram_mb" "$h2_role")"
     printf '%ssmux_version: %s\n' "$indent" "$V3_DEFAULT_SMUX_VERSION"
 }
 
@@ -1153,10 +1163,12 @@ v3_migrate_config_tuning() {
     [ "$(config_transport_protocol "$config")" = "tls" ] || return 1
     [ "$(config_tls_mode "$config")" = "h2" ] || return 1
 
-    local ram_mb smuxbuf streambuf changed=0
+    local ram_mb smuxbuf streambuf role configured_smuxbuf changed=0
     ram_mb=$(v3_host_ram_mb)
     smuxbuf=$(v3_default_smuxbuf "$ram_mb")
-    streambuf=$(v3_default_streambuf "$ram_mb")
+    role=$(config_role "$config")
+    configured_smuxbuf=$(v3_config_tls_value "$config" smuxbuf)
+    streambuf=$(v3_default_streambuf "$ram_mb" "$role" "$configured_smuxbuf")
 
     # Replace only the pairs earlier managers wrote, and only when both keys
     # still match one of them: a config where either value was hand-edited is
@@ -1164,7 +1176,7 @@ v3_migrate_config_tuning() {
     local stale_smux stale_stream
     while IFS='|' read -r stale_smux stale_stream; do
         [ -n "$stale_smux" ] || continue
-        [ "$(v3_config_tls_value "$config" smuxbuf)" = "$stale_smux" ] || continue
+        [ "$configured_smuxbuf" = "$stale_smux" ] || continue
         [ "$(v3_config_tls_value "$config" streambuf)" = "$stale_stream" ] || continue
         v3_upgrade_stale_tls_value "$config" smuxbuf "$stale_smux" "$smuxbuf" && changed=1
         v3_upgrade_stale_tls_value "$config" streambuf "$stale_stream" "$streambuf" && changed=1
@@ -3277,7 +3289,7 @@ configure_v3_tls_server() {
         echo '    breaker_failures: 3'
         echo '    breaker_cooldown: 30'
         echo '    breaker_max_cooldown: 300'
-        v3_emit_tuning_keys '    '
+        v3_emit_tuning_keys server
     } > "$CONFIG_DIR/${config_name}.yaml"
     chmod 600 "$CONFIG_DIR/${config_name}.yaml"
     v3_report_throughput_budget "$CONFIG_DIR/${config_name}.yaml"
@@ -3686,7 +3698,7 @@ configure_v3_tls_client() {
         echo '    breaker_cooldown: 30'
         echo '    breaker_max_cooldown: 300'
         if [ "$cover_mode" = "h2" ]; then
-            v3_emit_tuning_keys '    '
+            v3_emit_tuning_keys client
         fi
     } > "$CONFIG_DIR/${config_name}.yaml"
     chmod 600 "$CONFIG_DIR/${config_name}.yaml"
@@ -3769,7 +3781,7 @@ v3_stealth_emit_tls_block() {
     echo '    breaker_failures: 3'
     echo '    breaker_cooldown: 30'
     echo '    breaker_max_cooldown: 300'
-    v3_emit_tuning_keys '    '
+    v3_emit_tuning_keys
 }
 
 configure_v3_stealth_server() {
@@ -6583,10 +6595,6 @@ portable_yaml_set_tls_path() {
     cat "$tmp" > "$cfg" && rm -f "$tmp"
 }
 
-portable_yaml_role() {
-    awk '$1=="role:"{v=$2;gsub(/"/,"",v);print v;exit}' "$1" 2>/dev/null
-}
-
 portable_yaml_listen_port() {
     awk '
         /^listen:[[:space:]]*$/ { in_listen=1; next }
@@ -6623,7 +6631,7 @@ portable_filter_cron_lines() {
 portable_restore_firewall_for_config() {
     local cfg="$1" protocol role port entry listen target proto
     protocol=$(config_transport_protocol "$cfg")
-    role=$(portable_yaml_role "$cfg")
+    role=$(config_role "$cfg")
     if [ "$protocol" = "tls" ]; then
         if [ "$role" = "server" ]; then
             port=$(portable_yaml_listen_port "$cfg")
@@ -6820,7 +6828,7 @@ portable_backup_restore() {
             || systemctl disable "$service" >/dev/null 2>&1 || true
         portable_restore_firewall_for_config "$cfg"
         protocol=$(config_transport_protocol "$cfg")
-        role=$(portable_yaml_role "$cfg")
+        role=$(config_role "$cfg")
         if [ "$role" = "server" ]; then
             has_server=1
         fi
