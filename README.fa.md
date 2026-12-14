@@ -4,8 +4,8 @@
 
 **تونل پوششی HTTP/2 واقعی روی TLS با سازگاری Direct-TLS و Raw-KCP**
 
-[![Version](https://img.shields.io/badge/version-9.16--v3-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/tree/wild-paqet-v3)
-[![Core](https://img.shields.io/badge/core-v3.4.1--wildpaqet-1B4332?style=for-the-badge)](./core)
+[![Version](https://img.shields.io/badge/version-9.21--v3-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/tree/wild-paqet-v3)
+[![Core](https://img.shields.io/badge/core-v3.5.2--wildpaqet-1B4332?style=for-the-badge)](./core)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 
@@ -191,8 +191,8 @@ HTTP/2 فیلتر شده باشد.
 
 ## پایداری ترنسپورت در Core v3.4.1
 
-شاخهٔ v3 اکنون **WildPaqet Core v3.4.1** را می‌سازد. این انتشار بازیابی
-endpointها را اصلاح می‌کند، عمر نشست‌های اشتراکی HTTP/2 را به supervisor پس‌زمینه
+انتشار **WildPaqet Core v3.4.1** بازیابی endpointها را اصلاح می‌کند و عمر نشست‌های
+اشتراکی HTTP/2 را به supervisor پس‌زمینه
 می‌سپارد تا deadline اتصال یک کاربر آن‌ها را نبندد، و تعداد setupهای معطل هر
 forwarder را به‌طور پیش‌فرض به ۲۵۶ اتصال با timeout پانزده‌ثانیه‌ای محدود می‌کند.
 relayهای فعال slot معطل مصرف نمی‌کنند و با این timeout قطع نمی‌شوند.

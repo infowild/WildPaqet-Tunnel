@@ -147,22 +147,19 @@ func (l *h2Listener) handleCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn := newConn(stream, session)
+	defer conn.Close()
 	select {
 	case l.accepted <- acceptResult{conn: conn}:
 	case <-r.Context().Done():
-		_ = conn.Close()
 		return
 	case <-l.closed:
-		_ = conn.Close()
 		return
 	}
 
 	select {
 	case <-session.CloseChan():
 	case <-r.Context().Done():
-		_ = conn.Close()
 	case <-l.closed:
-		_ = conn.Close()
 	}
 }
 

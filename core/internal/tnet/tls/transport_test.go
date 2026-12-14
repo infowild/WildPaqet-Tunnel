@@ -41,6 +41,8 @@ func TestH2CoverTransportRoundTripAndDecoy(t *testing.T) {
 	}
 	defer listener.Close()
 
+	clientDone := make(chan struct{})
+	defer close(clientDone)
 	serverErr := make(chan error, 1)
 	go func() {
 		conn, err := listener.Accept()
@@ -57,6 +59,10 @@ func TestH2CoverTransportRoundTripAndDecoy(t *testing.T) {
 		defer stream.Close()
 		_, err = io.CopyN(stream, stream, int64(len(payload)))
 		serverErr <- err
+		if err == nil {
+			// Full connection shutdown can abort the client's remaining reads.
+			<-clientDone
+		}
 	}()
 
 	clientCfg := testTLSConfig(secret)

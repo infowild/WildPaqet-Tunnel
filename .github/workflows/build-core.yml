@@ -122,7 +122,12 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             REF_ID="${GITHUB_REF#refs/tags/}"
           else
-            REF_ID="v3.0.0-wildpaqet-$(git rev-parse --short HEAD)"
+            CORE_VERSION=$(awk -F '"' '/^[[:space:]]*Version[[:space:]]*=/ { print $2; exit }' core/cmd/version/version.go)
+            if [[ -z "$CORE_VERSION" ]]; then
+              echo 'Could not read the core version from core/cmd/version/version.go.' >&2
+              exit 1
+            fi
+            REF_ID="${CORE_VERSION}-$(git rev-parse --short HEAD)"
           fi
           echo "ref=$REF_ID" >> "$GITHUB_OUTPUT"
 

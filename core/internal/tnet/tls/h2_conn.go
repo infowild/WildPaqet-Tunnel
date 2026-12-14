@@ -28,6 +28,9 @@ func (c *h2StreamConn) Read(p []byte) (int, error) {
 func (c *h2StreamConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.write == nil {
+		return 0, net.ErrClosed
+	}
 	n, err := c.write(p)
 	if err != nil {
 		return n, err
@@ -49,6 +52,11 @@ func (c *h2StreamConn) Close() error {
 		if c.base != nil {
 			_ = c.base.Close()
 		}
+		// Closing the transport unblocks any write waiting on HTTP/2 flow
+		// control. Wait for it before the handler returns its ResponseWriter.
+		c.writeMu.Lock()
+		c.write = nil
+		c.writeMu.Unlock()
 	})
 	return nil
 }
