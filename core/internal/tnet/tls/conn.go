@@ -62,6 +62,11 @@ func (c *Conn) IsClosed() bool {
 	return c.session == nil || c.session.IsClosed()
 }
 
+// HasReceiveCapacity reports whether the shared smux receive window has room.
+func (c *Conn) HasReceiveCapacity() bool {
+	return c.session != nil && c.session.HasReceiveCapacity()
+}
+
 func (c *Conn) NumStreams() int {
 	if c.session == nil {
 		return 0

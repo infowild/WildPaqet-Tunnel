@@ -10,6 +10,10 @@ import (
 	"paqet/internal/tnet"
 )
 
+type receiveCapacityConn interface {
+	HasReceiveCapacity() bool
+}
+
 const (
 	retryBase = time.Second
 	retryMax  = 30 * time.Second
@@ -45,16 +49,31 @@ func (c *Client) newConn(ctx context.Context) (tnet.Conn, error) {
 	if c.cfg.Transport.Protocol == "tls" {
 		// The supervisor owns the lifetime of shared TLS sessions. A user's
 		// setup deadline must never become the parent of an HTTP/2 session.
-		for range c.iter.Items {
-			tc := c.iter.Next()
+		h2 := c.cfg.Transport.TLS != nil && c.cfg.Transport.TLS.Mode == "h2"
+		var fallback tnet.Conn
+		start := c.iter.NextIndex()
+		for offset := range c.iter.Items {
+			tc := c.iter.Items[(start+offset)%len(c.iter.Items)]
 			if !tc.mu.TryLock() {
 				continue
 			}
 			conn := tc.conn
 			tc.mu.Unlock()
-			if conn != nil && !conn.IsClosed() {
-				return conn, nil
+			if conn == nil || conn.IsClosed() {
+				continue
 			}
+			// A full receive buffer stalls all downloads on this H2 session.
+			// Prefer a session with room, keeping the open one as a fallback.
+			if capacity, ok := conn.(receiveCapacityConn); h2 && ok && !capacity.HasReceiveCapacity() {
+				if fallback == nil {
+					fallback = conn
+				}
+				continue
+			}
+			return conn, nil
+		}
+		if fallback != nil {
+			return fallback, nil
 		}
 		return nil, fmt.Errorf("no healthy TLS pool connection")
 	}

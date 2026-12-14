@@ -321,6 +321,11 @@ func (s *Session) IsClosed() bool {
 	}
 }
 
+// HasReceiveCapacity reports whether the shared receive window has room.
+func (s *Session) HasReceiveCapacity() bool {
+	return atomic.LoadInt32(&s.bucket) > 0
+}
+
 // NumStreams returns the number of currently open streams
 func (s *Session) NumStreams() int {
 	if s.IsClosed() {

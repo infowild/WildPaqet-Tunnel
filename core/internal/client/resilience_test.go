@@ -74,3 +74,45 @@ func TestUserSetupSkipsBusyPoolSlotAndNeverDials(t *testing.T) {
 		t.Fatal("user cancellation closed shared session")
 	}
 }
+
+type receiveCapacityTestConn struct {
+	reconnectTestConn
+	canReceive bool
+}
+
+func (c *receiveCapacityTestConn) HasReceiveCapacity() bool { return c.canReceive }
+
+func TestNewConnPrefersAvailableH2ReceiveWindow(t *testing.T) {
+	tests := []struct {
+		name        string
+		mode        string
+		firstReady  bool
+		secondReady bool
+		wantSecond  bool
+	}{
+		{name: "H2 skips full session", mode: "h2", secondReady: true, wantSecond: true},
+		{name: "H2 reuses recovered session", mode: "h2", firstReady: true, secondReady: true},
+		{name: "H2 keeps an open fallback when both are full", mode: "h2"},
+		{name: "direct keeps round-robin ordering", mode: "direct", secondReady: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := &receiveCapacityTestConn{canReceive: tt.firstReady}
+			second := &receiveCapacityTestConn{canReceive: tt.secondReady}
+			c := &Client{
+				cfg: &conf.Conf{Transport: conf.Transport{Protocol: "tls", TLS: &conf.TLS{Mode: tt.mode}}},
+				iter: &iterator.Iterator[*timedConn]{Items: []*timedConn{
+					{conn: first}, {conn: second},
+				}},
+			}
+			want := first
+			if tt.wantSecond {
+				want = second
+			}
+			got, err := c.newConn(context.Background())
+			if err != nil || got != want {
+				t.Fatalf("newConn selected %p, want %p; error: %v", got, want, err)
+			}
+		})
+	}
+}
