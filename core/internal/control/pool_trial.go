@@ -28,7 +28,7 @@ func proposePool(current, limit int, m Measurement, cpu *float64) (int, error) {
 
 func (c *Controller) preparePoolTrial(input TunnelRequest) (TunnelRequest, *RouteSpec, error) {
 	baseline, ok := c.tunnels[input.TrialBaseline]
-	if !ok || baseline.State != "active" || baseline.Settings == nil || baseline.Advanced {
+	if !ok || baseline.State != "active" || baseline.Settings == nil || baseline.Advanced || c.tunnelRemoving(baseline.ID) || c.routeRemoving(baseline.Entry, input.TrialRoute) {
 		return input, nil, fmt.Errorf("select an active generated baseline tunnel")
 	}
 	for _, t := range c.tunnels {

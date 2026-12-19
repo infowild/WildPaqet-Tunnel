@@ -22,7 +22,7 @@ func TestControllerAgent(t *testing.T) {
 	server := httptest.NewTLSServer(controller.Handler())
 	defer server.Close()
 	client := server.Client()
-	for _, path := range []string{"/", "/panel.js"} {
+	for _, path := range []string{"/", "/panel.js", "/panel.css"} {
 		res, err := client.Get(server.URL + path)
 		if err != nil {
 			t.Fatal(err)

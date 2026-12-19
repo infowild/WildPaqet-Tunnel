@@ -25,6 +25,7 @@ type Tunnel struct {
 	Settings        *TunnelRequest `json:"settings,omitempty"`
 	TrialSpec       *RouteSpec     `json:"trial_spec,omitempty"`
 	Advanced        bool           `json:"advanced"`
+	Deleting        bool           `json:"deleting,omitempty"`
 }
 
 func (c *Controller) newJob(node, instance, action, parent string, spec *Deployment) (Job, error) {
@@ -132,6 +133,7 @@ func (c *Controller) listTunnels(w http.ResponseWriter, r *http.Request) {
 	result := make([]Tunnel, 0, len(c.tunnels))
 	for _, t := range c.tunnels {
 		t.EntryDeployment = nil
+		t.Deleting = c.tunnelRemoving(t.ID)
 		result = append(result, t)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
@@ -186,6 +188,9 @@ func (c *Controller) createRoute(w http.ResponseWriter, r *http.Request) {
 // planRoute validates and allocates a job without mutating shared state. This
 // lets an entry group queue all of its members in the same transaction.
 func (c *Controller) planRoute(spec RouteSpec) (Job, int, error) {
+	if c.routeRemoving(spec.Node, spec.ID) {
+		return Job{}, 409, fmt.Errorf("route deletion is in progress")
+	}
 	if spec.Protocol == "" {
 		spec.Protocol = "tcp"
 	}
@@ -202,10 +207,13 @@ func (c *Controller) planRoute(spec RouteSpec) (Job, int, error) {
 		for _, service := range c.services {
 			for _, mapping := range service.Ports {
 				_, reserved, _ := splitEndpoint(mapping.Route.Listen)
-				if mapping.State == "provisioning" && service.Entry == spec.Node && reserved == port && mapping.Route.ID != spec.ID {
-					return Job{}, 409, fmt.Errorf("listener port is reserved by a provisioning service")
+				if service.Entry == spec.Node && reserved == port && (mapping.Route.ID != spec.ID || c.mappingRemoving(service.ID, mapping.Route.ID)) {
+					return Job{}, 409, fmt.Errorf("listener port is reserved by a service")
 				}
 			}
+		}
+		if c.removalPortReserved(spec.Node, port) {
+			return Job{}, 409, fmt.Errorf("listener port has a deletion in progress")
 		}
 	}
 	for _, t := range c.tunnels {
@@ -218,6 +226,9 @@ func (c *Controller) planRoute(spec RouteSpec) (Job, int, error) {
 		return Job{}, 409, fmt.Errorf("node unavailable")
 	}
 	for index, candidate := range spec.Candidates {
+		if c.tunnelRemoving(candidate.Instance) {
+			return Job{}, 409, fmt.Errorf("candidate deletion is in progress")
+		}
 		t, ok := c.tunnels[candidate.Instance]
 		compatible := t.Protocol == "both" || ((spec.Protocol == "" || spec.Protocol == "tcp") && t.Protocol == "tcp") || (spec.Protocol == "udp" && t.Protocol == "udp")
 		if !ok || t.Entry != spec.Node || t.State != "active" || !compatible {
@@ -256,6 +267,31 @@ func (c *Controller) removeRoute(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.routeRemoving(request.Node, id) {
+		http.Error(w, "route deletion is in progress", 409)
+		return
+	}
+	if group, ok := c.entryGroups[id]; ok && group.hasMember(request.Node) {
+		http.Error(w, "delete the redundant entry group to remove its listeners", 409)
+		return
+	}
+	for _, service := range c.services {
+		if service.Entry != request.Node {
+			continue
+		}
+		for _, mapping := range service.Ports {
+			if mapping.Route.ID == id {
+				_, port, _ := splitEndpoint(mapping.Route.Listen)
+				plan, status, err := c.beginRemoval("service", service.ID, port)
+				if err != nil {
+					http.Error(w, err.Error(), status)
+					return
+				}
+				respond(w, plan)
+				return
+			}
+		}
+	}
 	for _, t := range c.tunnels {
 		if t.TrialSpec != nil && t.TrialSpec.Node == request.Node && t.TrialSpec.ID == id && t.CurrentJob != "" {
 			http.Error(w, "pool trial is being provisioned", 409)
@@ -311,6 +347,19 @@ func (c *Controller) tunnelAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown tunnel", 404)
 		return
 	}
+	if request.Action == "remove" {
+		plan, status, err := c.beginRemoval("tunnel", t.ID, 0)
+		if err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		respond(w, plan)
+		return
+	}
+	if c.tunnelRemoving(t.ID) {
+		http.Error(w, "tunnel deletion is in progress", 409)
+		return
+	}
 	if t.CurrentJob != "" {
 		http.Error(w, "tunnel operation pending", 409)
 		return
@@ -324,7 +373,7 @@ func (c *Controller) tunnelAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		node, state = t.Exit, "starting_exit"
-	case "stop", "remove":
+	case "stop":
 		if t.State != "active" && t.State != "stopped" && t.State != "failed" {
 			http.Error(w, "invalid tunnel state", 409)
 			return
@@ -350,11 +399,7 @@ func (c *Controller) tunnelAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		node = t.Entry
-		if request.Action == "stop" {
-			state = "stopping_entry"
-		} else {
-			state = "removing_entry"
-		}
+		state = "stopping_entry"
 	default:
 		http.Error(w, "unsupported tunnel action", 400)
 		return

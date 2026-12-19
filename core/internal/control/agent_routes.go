@@ -126,9 +126,18 @@ func (a *Agent) removeRoute(id string) error {
 		return nil
 	}
 	delete(a.routeSpecs, id)
-	data, err := json.Marshal(a.routeSpecs)
-	if err == nil {
-		err = atomicFile(filepath.Join(a.ManagedRoot, "routes.json"), data)
+	var err error
+	if len(a.routeSpecs) == 0 {
+		err = os.Remove(filepath.Join(a.ManagedRoot, "routes.json"))
+		if os.IsNotExist(err) {
+			err = nil
+		}
+	} else {
+		var data []byte
+		data, err = json.Marshal(a.routeSpecs)
+		if err == nil {
+			err = atomicFile(filepath.Join(a.ManagedRoot, "routes.json"), data)
+		}
 	}
 	if err != nil {
 		a.routeSpecs[id] = old

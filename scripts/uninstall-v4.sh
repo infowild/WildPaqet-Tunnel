@@ -219,4 +219,4 @@ else
     echo 'Dry run complete. Use --apply to perform the displayed removal.'
 fi
 if "$database"; then echo 'Shared PostgreSQL state must be removed by the database administrator after every Controller is stopped.'; fi
-echo 'RC3/RC4 did not record pre-install package or SSH state. Shared apt packages, SSH authorization, system journal and host firewall are outside this removal.'
+echo 'The V4 installer does not record pre-install package or SSH state. Shared apt packages, SSH authorization, system journal and host firewall are outside this removal.'

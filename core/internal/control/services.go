@@ -58,9 +58,7 @@ func (c *Controller) routeIDs(node string) map[string]bool {
 	for _, service := range c.services {
 		if service.Entry == node {
 			for _, mapping := range service.Ports {
-				if mapping.State == "provisioning" {
-					ids[mapping.Route.ID] = true
-				}
+				ids[mapping.Route.ID] = true
 			}
 		}
 	}
@@ -179,7 +177,7 @@ func (c *Controller) reconcileServices() error {
 			continue
 		}
 		for index, mapping := range plan.Ports {
-			if mapping.State != "provisioning" {
+			if mapping.State != "provisioning" || c.mappingRemoving(id, mapping.Route.ID) {
 				continue
 			}
 			var verified []RouteCandidate

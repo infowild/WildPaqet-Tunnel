@@ -135,7 +135,7 @@ func (c *Controller) reservedPorts() map[string]map[int]bool {
 		}
 	}
 	for _, tunnel := range c.tunnels {
-		if tunnel.State == "removed" || tunnel.Settings == nil {
+		if (tunnel.State == "removed" && !c.tunnelRemoving(tunnel.ID)) || tunnel.Settings == nil {
 			continue
 		}
 		s := tunnel.Settings
@@ -166,9 +166,12 @@ func (c *Controller) reservedPorts() map[string]map[int]bool {
 	}
 	for _, service := range c.services {
 		for _, mapping := range service.Ports {
-			if mapping.State == "provisioning" {
-				reserveAddress(service.Entry, mapping.Route.Listen)
-			}
+			reserveAddress(service.Entry, mapping.Route.Listen)
+		}
+	}
+	for _, plan := range c.removals {
+		for _, step := range plan.Routes {
+			reserveAddress(step.Node, step.Listen)
 		}
 	}
 	return used

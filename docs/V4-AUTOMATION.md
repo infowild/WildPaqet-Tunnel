@@ -36,7 +36,7 @@ On a Linux management workstation or server that can connect to the target
 servers over SSH, run:
 
 ```sh
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.4/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.5/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The wizard asks for the first server's IP or DNS name, SSH login, node name,
@@ -60,7 +60,7 @@ listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
 directory as the single script argument to install a different fleet. Downloads
 show progress, have connection and low-speed timeouts, and resume from the
-private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.4` (or the directory set by
+private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.5` (or the directory set by
 `WILDPAQET_DOWNLOAD_CACHE`). Set `WILDPAQET_IPV4_ONLY=1` to restrict the
 installer's downloads to IPv4.
 
@@ -84,17 +84,17 @@ After the nodes are online:
 1. If private CA mode was selected, import `wildpaqet-fleet/ca/ca.crt` into the management browser's trust store. A public Let's Encrypt domain uses normal browser trust.
 2. Open the printed Controller HTTPS URL at the chosen port and connect using `admin_token`
    from the private `wildpaqet-fleet/fleet.json` file.
-3. Expand **Create tunnel using installed servers**. Choose the entry and exit,
+3. Open **Tunnels** and expand **Create tunnel using installed servers**. Choose the entry and exit,
    engine, carrier, connection port, pool, service destination and protocol.
    The Controller uses the installed profiles for peer addresses, certificates,
    authenticated probes and allocation of internal loopback ports.
-4. After the tunnel state is `active`, select **Publish service** and enter a
+4. After the tunnel state is `active`, select **Publish service** to open **Services** and enter a
    public listener such as `0.0.0.0:8444`. Create the route. It can start with one
    verified tunnel; add more verified candidates from the panel to enable
    failover and measured optimization. The underlying service on the exit must
    already be listening at the chosen destination.
 
-For multi-location and multi-port service setup, select **Create a service with
+For multi-location and multi-port service setup, open **Services** and select **Create a service with
 multiple exits and ports**. Select one entry, up to eight exit locations, the
 engine, carrier, first native connection port and each public port/destination
 mapping. A single submission creates independent managed candidates for every
@@ -129,7 +129,7 @@ after removing the other nodes to also delete its default private plan and
 release download cache. Use `--plan /path/to/plan` for a custom plan directory.
 This permanently removes local V4 configuration and tunnel state.
 
-RC3 and RC4 did not record the package or SSH state preceding installation.
+The V4 installer does not record the package or SSH state preceding installation.
 Shared apt packages, SSH keys and authorization, the system journal and unrelated
 firewall rules remain available. Restoring the entire OS to its exact previous
 state requires a pre-installation snapshot or individually verified package and

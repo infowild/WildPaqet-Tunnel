@@ -229,6 +229,24 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             "PASS panel-first multi-port service publishes verified TCP/UDP routes",
             flush=True,
         )
+        # Deleting one published port must remove only its listener and native
+        # pair, then release both public and native connection ports.
+        api("/v1/services/quick/remove", {"port": 26750})
+        wait_for(lambda: not any(t["id"].startswith("quick-p26750-") for t in api("/v1/tunnels")), timeout=90)
+        wait_for(lambda: len(quick_routes()) == 1)
+        assert not any(p["route"]["id"] == "quick-p26750" for s in api("/v1/services") if s["id"] == "quick" for p in s["ports"])
+        for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with socket.socket(socket.AF_INET, protocol) as check:
+                check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                check.bind(("127.0.0.1", 26750))
+        for node in ("entry", "exit"):
+            assert not (root / node / "quick-p26750-x1").exists()
+        udp_test(26751)
+        api("/v1/services/quick/remove", {})
+        wait_for(lambda: not any(s["id"] == "quick" for s in api("/v1/services")), timeout=90)
+        assert not any(t["id"].startswith("quick-") for t in api("/v1/tunnels"))
+        assert not quick_routes()
+        print("PASS published port and service deletion remove both native ends and release listeners", flush=True)
         cases = [
             ("wb-tcp", "wildback", "tcp", "both"),
             ("wb-tcpmux", "wildback", "tcpmux", "tcp"),
@@ -410,7 +428,9 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
         api("/v1/tunnels/wb-wss/action", {"action": "start"})
         wait_for(lambda: verified("wb-wss"))
         api("/v1/tunnels/wb-wss/action", {"action": "remove"})
-        wait_for(lambda: tunnel("wb-wss")["state"] == "removed")
+        wait_for(lambda: not any(t["id"] == "wb-wss" for t in api("/v1/tunnels")))
+        for node in ("entry", "exit"):
+            assert not (root / node / "wb-wss").exists()
         print("PASS WildBack stop/start/reverify/remove", flush=True)
     except Exception:
         try:

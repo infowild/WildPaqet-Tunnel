@@ -58,7 +58,7 @@ Replace placeholders with independently generated random credentials, at least
 32 characters each. The state directory must exist and be writable by the
 controller account. The listen address can be changed to the management network
 address when remote agents are enrolled. Use a certificate trusted by the agents.
-The `nodes` map may be empty initially. **Enroll a server** in the panel
+The `nodes` map may be empty initially. **Enroll a server** in the panel's **Servers** page
 generates an agent credential shown once and stores only its SHA-256 digest.
 Panel-enrolled credentials can be revoked from the node table; revocation
 stops management access without forcibly stopping remote data-plane processes.
@@ -74,6 +74,14 @@ Open the controller HTTPS URL in a browser and enter the admin token. The panel
 provides node resources, engine telemetry, paired tunnel creation, native
 configuration inspections, lifecycle actions, path tests, TCP/UDP failover
 routes and pool trials. The token is kept in page memory.
+
+The panel uses separate navigation pages: **Overview** for fleet and engine
+health, **Servers** for enrollment and resources, **Tunnels** for native
+deployments, **Services** for publication and multi-port/location configuration,
+**Failover & HA** for candidate health and redundant entries, **Monitoring** for
+traffic, instance tests and path recommendations, **Operations** for job results
+and **Settings** for refresh frequency and appearance. On smaller screens the
+menu opens from the top bar and records are displayed as labeled cards.
 
 ## Agent
 
@@ -198,14 +206,30 @@ Send the admin token as `Authorization: Bearer <token>`.
 | GET | `/v1/metrics?node=entry&instance=wp` | Rolling metrics history and directional traffic rates |
 | POST | `/v1/nodes/enroll` | Generate a new node credential, returned once |
 | POST | `/v1/nodes/{id}/revoke` | Revoke a panel-enrolled identity and invalidate pending operations |
+| POST | `/v1/nodes/{id}/remove` | Delete a server from inventory after its managed resources have been removed |
 | POST | `/v1/jobs` | JSON `{ "node":"entry", "instance":"wp", "action":"start" }` (or `stop` / `probe` / `inspect`) |
 | GET | `/v1/jobs` | Pending and completed jobs |
+| POST | `/v1/jobs/{id}/remove` | Delete a completed operation record that is no longer referenced |
 | GET | `/v1/recommendations?source=entry&destination=exit&policy=balanced` | Latest comparable measurements, ranked by the selected policy |
 | POST | `/v1/optimize` | Compare paired trials, policy and scoring targets |
 | POST/GET | `/v1/tunnels` | Queue matched deployment or list tunnel lifecycle state |
 | POST | `/v1/tunnels/{id}/action` | Pair action `start`, `stop` or `remove` |
 | POST | `/v1/routes` | Create or revise a stable entry route with verified candidates |
 | POST | `/v1/routes/{id}/remove` | Remove a route on the specified node |
+| POST | `/v1/services/{id}/remove` | Delete a complete multi-location service (`{}`) or one public port (`{"port":8444}`) and its owned pairs |
+| GET | `/v1/removals` | List pending and failed resource deletions |
+| POST | `/v1/removals/{id}/retry` | Retry a failed deletion without releasing its reservations early |
+
+Deleting a tunnel updates dependent entry routes to remove its candidate and
+deletes a listener if the last candidate is removed. A service-owned port is
+deleted along with its dedicated tunnel pairs. Other ports and remaining
+candidates keep their configuration. A redundant entry group must maintain at
+least two verified candidates per member, so delete the group or add a candidate
+before removing a tunnel that would violate that requirement. Resource IDs and
+ports are released after the entry and exit Agents acknowledge cleanup. Failed
+cleanup work remains available for retry under **Operations**. Server deletion
+removes an empty node from the Controller and disables its credential; its OS
+installation can be removed using the standalone V4 uninstaller.
 
 The optimization API also supports inspecting operator-supplied paired trials.
 The agent performs automatic periodic route measurements and changes the

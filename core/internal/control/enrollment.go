@@ -5,11 +5,15 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"maps"
 	"net/http"
 	"time"
 )
 
 func (c *Controller) authorizedNodeLocked(r *http.Request, id string) bool {
+	if c.detached[id] {
+		return false
+	}
 	if authorized(r, c.tokens[id]) {
 		return true
 	}
@@ -38,7 +42,7 @@ func (c *Controller) enrollNode(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.nodes[req.ID]; ok || c.revoked[req.ID] {
+	if _, ok := c.nodes[req.ID]; ok || c.revoked[req.ID] || c.detached[req.ID] {
 		http.Error(w, "node already enrolled", 409)
 		return
 	}
@@ -61,6 +65,85 @@ func (c *Controller) enrollNode(w http.ResponseWriter, r *http.Request) {
 		ID    string `json:"id"`
 		Token string `json:"token"`
 	}{req.ID, token})
+}
+
+// Normal deletion requires an empty node. The emergency revoke endpoint
+// remains available when a compromised enrolled credential must be disabled
+// immediately, even if native resources may still exist.
+func (c *Controller) removeNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, ok := c.nodes[id]
+	if !ok {
+		http.Error(w, "server unavailable", 404)
+		return
+	}
+	if c.tokens[id] != "" && (node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute) {
+		http.Error(w, "wait for a fresh server report before deleting it", 409)
+		return
+	}
+	if len(node.Instances) > 0 || len(node.Routes) > 0 {
+		http.Error(w, "delete all managed instances and listeners on this server first", 409)
+		return
+	}
+	for _, tunnel := range c.tunnels {
+		if (tunnel.Entry == id || tunnel.Exit == id) && (tunnel.State != "removed" || c.tunnelRemoving(tunnel.ID)) {
+			http.Error(w, "delete the server's paired tunnels first", 409)
+			return
+		}
+	}
+	for _, group := range c.entryGroups {
+		if group.hasMember(id) {
+			http.Error(w, "delete the server's entry group first", 409)
+			return
+		}
+	}
+	for _, service := range c.services {
+		if service.Entry == id {
+			http.Error(w, "delete the server's services first", 409)
+			return
+		}
+		for _, exit := range service.Exits {
+			if exit == id {
+				http.Error(w, "delete the server's service candidates first", 409)
+				return
+			}
+		}
+	}
+	for _, job := range c.jobs {
+		if job.Node == id && (job.State == "pending" || c.jobProtected(job.ID)) {
+			http.Error(w, "wait for pending operations and delete dependent resources first", 409)
+			return
+		}
+	}
+	oldJobs := maps.Clone(c.jobs)
+	digest := c.enrolled[id]
+	if c.tokens[id] != "" {
+		c.detached[id] = true
+	} else {
+		delete(c.enrolled, id)
+		c.revoked[id] = true
+	}
+	delete(c.nodes, id)
+	for jobID, job := range c.jobs {
+		if job.Node == id {
+			delete(c.jobs, jobID)
+		}
+	}
+	if err := c.saveJobs(); err != nil {
+		c.nodes[id] = node
+		c.jobs = oldJobs
+		delete(c.detached, id)
+		delete(c.revoked, id)
+		if digest != "" {
+			c.enrolled[id] = digest
+		}
+		http.Error(w, "could not persist server removal", 500)
+		return
+	}
+	delete(c.metrics, id)
+	respond(w, map[string]string{"id": id})
 }
 
 func (c *Controller) revokeNode(w http.ResponseWriter, r *http.Request) {

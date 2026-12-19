@@ -311,7 +311,20 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 				job.Measurement = &m
 			}
 		default:
-			err = a.managed.act(ctx, job.Instance, job.Action)
+			if job.Action == "remove" {
+				a.routesMu.RLock()
+				for _, route := range a.routeSpecs {
+					for _, candidate := range route.Candidates {
+						if candidate.Instance == job.Instance {
+							err = fmt.Errorf("instance is still referenced by route %s", route.ID)
+						}
+					}
+				}
+				a.routesMu.RUnlock()
+			}
+			if err == nil {
+				err = a.managed.act(ctx, job.Instance, job.Action)
+			}
 		}
 		job.Deployment = nil
 		if err == nil {

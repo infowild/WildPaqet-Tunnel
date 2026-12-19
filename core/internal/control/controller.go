@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-//go:embed web/index.html web/panel.js
+//go:embed web/index.html web/panel.js web/panel.css
 var panelFiles embed.FS
 
 type Job struct {
@@ -33,6 +33,7 @@ type Job struct {
 	Inspection  *Inspection  `json:"inspection,omitempty"`
 	CreatedAt   time.Time    `json:"created_at"`
 	CompletedAt *time.Time   `json:"completed_at,omitempty"`
+	Protected   bool         `json:"protected,omitempty"`
 }
 
 type Report struct {
@@ -65,12 +66,14 @@ type Controller struct {
 	profiles    map[string]NodeProfile
 	enrolled    map[string]string
 	revoked     map[string]bool
+	detached    map[string]bool
 	nodes       map[string]NodeStatus
 	jobs        map[string]Job
 	tunnels     map[string]Tunnel
 	metrics     map[string]map[string][]MetricSample
 	entryGroups map[string]EntryGroup
 	services    map[string]ServicePlan
+	removals    map[string]Removal
 	statePath   string
 }
 
@@ -79,17 +82,19 @@ type controllerState struct {
 	Tunnels     map[string]Tunnel                    `json:"tunnels"`
 	Enrolled    map[string]string                    `json:"enrolled,omitempty"`
 	Revoked     map[string]bool                      `json:"revoked,omitempty"`
+	Detached    map[string]bool                      `json:"detached,omitempty"`
 	Nodes       map[string]NodeStatus                `json:"nodes,omitempty"`
 	Metrics     map[string]map[string][]MetricSample `json:"metrics,omitempty"`
 	EntryGroups map[string]EntryGroup                `json:"entry_groups,omitempty"`
 	Services    map[string]ServicePlan               `json:"services,omitempty"`
+	Removals    map[string]Removal                   `json:"removals,omitempty"`
 }
 
 func NewController(admin string, nodes map[string]string, profiles ...map[string]NodeProfile) (*Controller, error) {
 	if !validCredential(admin) {
 		return nil, fmt.Errorf("admin and node credentials must contain at least 32 characters")
 	}
-	c := &Controller{admin: admin, tokens: make(map[string]string), enrolled: make(map[string]string), revoked: make(map[string]bool), nodes: make(map[string]NodeStatus), jobs: make(map[string]Job), tunnels: make(map[string]Tunnel), metrics: make(map[string]map[string][]MetricSample), entryGroups: make(map[string]EntryGroup), services: make(map[string]ServicePlan)}
+	c := &Controller{admin: admin, tokens: make(map[string]string), enrolled: make(map[string]string), revoked: make(map[string]bool), detached: make(map[string]bool), nodes: make(map[string]NodeStatus), jobs: make(map[string]Job), tunnels: make(map[string]Tunnel), metrics: make(map[string]map[string][]MetricSample), entryGroups: make(map[string]EntryGroup), services: make(map[string]ServicePlan), removals: make(map[string]Removal)}
 	seen := map[string]bool{admin: true}
 	for id, token := range nodes {
 		if !validID(id) || !validCredential(token) || seen[token] {
@@ -174,6 +179,9 @@ func (c *Controller) restoreState(data []byte) error {
 		if saved.Services != nil {
 			c.services = saved.Services
 		}
+		if saved.Removals != nil {
+			c.removals = saved.Removals
+		}
 		for id, digest := range saved.Enrolled {
 			raw, err := hex.DecodeString(digest)
 			if err != nil || len(raw) != 32 || !validID(id) || c.tokens[id] != "" {
@@ -187,6 +195,13 @@ func (c *Controller) restoreState(data []byte) error {
 				return fmt.Errorf("invalid revocation state")
 			}
 			c.revoked[id] = true
+		}
+		for id, detached := range saved.Detached {
+			if !validID(id) || !detached || c.enrolled[id] != "" {
+				return fmt.Errorf("invalid detached node state")
+			}
+			c.detached[id] = true
+			delete(c.nodes, id)
 		}
 		for id, node := range saved.Nodes {
 			if _, ok := c.nodes[id]; ok && node.ID == id {
@@ -223,7 +238,7 @@ func (c *Controller) restoreState(data []byte) error {
 }
 
 func (c *Controller) marshalState(shared bool) ([]byte, error) {
-	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, EntryGroups: c.entryGroups, Services: c.services}
+	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, Detached: c.detached, EntryGroups: c.entryGroups, Services: c.services, Removals: c.removals}
 	if shared {
 		state.Nodes, state.Metrics = c.nodes, c.metrics
 	}
@@ -274,12 +289,14 @@ func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", servePanel("web/index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("GET /panel.js", servePanel("web/panel.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("GET /panel.css", servePanel("web/panel.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /v1/nodes/{id}/report", c.report)
 	mux.HandleFunc("GET /v1/nodes", c.adminOnly(c.inventory))
 	mux.HandleFunc("GET /v1/metrics", c.adminOnly(c.metricHistory))
 	mux.HandleFunc("POST /v1/nodes/enroll", c.adminOnly(c.enrollNode))
 	mux.HandleFunc("POST /v1/nodes/{id}/revoke", c.adminOnly(c.revokeNode))
+	mux.HandleFunc("POST /v1/nodes/{id}/remove", c.adminOnly(c.removeNode))
 	mux.HandleFunc("POST /v1/jobs", c.adminOnly(c.enqueue))
 	mux.HandleFunc("GET /v1/jobs", c.adminOnly(c.listJobs))
 	mux.HandleFunc("POST /v1/optimize", c.adminOnly(c.optimize))
@@ -291,6 +308,10 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/routes/{id}/remove", c.adminOnly(c.removeRoute))
 	mux.HandleFunc("GET /v1/services", c.adminOnly(c.listServices))
 	mux.HandleFunc("POST /v1/services", c.adminOnly(c.createService))
+	mux.HandleFunc("POST /v1/services/{id}/remove", c.adminOnly(c.removeService))
+	mux.HandleFunc("GET /v1/removals", c.adminOnly(c.listRemovals))
+	mux.HandleFunc("POST /v1/removals/{id}/retry", c.adminOnly(c.retryRemoval))
+	mux.HandleFunc("POST /v1/jobs/{id}/remove", c.adminOnly(c.removeJobHistory))
 	mux.HandleFunc("GET /v1/entry-groups", c.adminOnly(c.listEntryGroups))
 	mux.HandleFunc("POST /v1/entry-groups", c.adminOnly(c.createEntryGroup))
 	mux.HandleFunc("POST /v1/entry-groups/{id}/remove", c.adminOnly(c.removeEntryGroup))
@@ -312,7 +333,7 @@ func servePanel(path, contentType string) http.HandlerFunc {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 		_, _ = w.Write(data)
 	}
 }
@@ -413,6 +434,14 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	c.recordMetrics(id, report.Instances, now)
 	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources, EntryHealth: report.EntryHealth}
+	if err := c.reconcileRemovals(); err != nil {
+		http.Error(w, "could not persist removal", 500)
+		return
+	}
+	if err := c.reconcileEntryGroupRemovals(); err != nil {
+		http.Error(w, "could not persist entry group removal", 500)
+		return
+	}
 	if err := c.reconcileServices(); err != nil {
 		http.Error(w, "could not persist service route", 500)
 		return
@@ -462,6 +491,10 @@ func (c *Controller) enqueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	known := false
+	if c.tunnelRemoving(request.Instance) {
+		http.Error(w, "tunnel deletion is in progress", 409)
+		return
+	}
 	for _, i := range node.Instances {
 		if i.ID == request.Instance {
 			if request.Action == "probe" && !i.ProbeAvailable {
@@ -502,6 +535,7 @@ func (c *Controller) listJobs(w http.ResponseWriter, r *http.Request) {
 	jobs := make([]Job, 0, len(c.jobs))
 	for _, job := range c.jobs {
 		job.Deployment = nil
+		job.Protected = c.jobProtected(job.ID)
 		jobs = append(jobs, job)
 	}
 	sort.Slice(jobs, func(i, j int) bool {

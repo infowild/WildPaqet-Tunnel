@@ -352,12 +352,9 @@ func (r *managedRuntime) clean(id string) error {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("invalid managed directory")
 	}
-	for _, name := range []string{"native.conf", "status.json", "control.sock", "engine.log", "manifest.json"} {
-		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	return os.Remove(dir)
+	// This directory is owned exclusively by the managed instance. Remove all
+	// engine-created files, including partial writes and nested log artifacts.
+	return os.RemoveAll(dir)
 }
 func (r *managedRuntime) observe(ctx context.Context) []InstanceStatus {
 	var result []InstanceStatus

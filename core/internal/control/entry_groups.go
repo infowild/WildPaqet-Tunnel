@@ -125,6 +125,10 @@ func (c *Controller) createEntryGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	slices.Sort(group.Members)
 	old, exists := c.entryGroups[group.ID]
+	if exists && old.Removing {
+		http.Error(w, "entry group deletion is in progress", 409)
+		return
+	}
 	if exists && (!slices.Equal(old.Members, group.Members) || old.Listen != group.Listen || old.Protocol != group.Protocol) {
 		http.Error(w, "entry group listener, protocol and membership are fixed; use a new ID", 409)
 		return
@@ -159,6 +163,10 @@ func (c *Controller) removeEntryGroup(w http.ResponseWriter, r *http.Request) {
 	group.Jobs = make(map[string]string)
 	jobs := make([]Job, 0, len(group.Members))
 	for _, node := range group.Members {
+		if c.routeRemoving(node, group.ID) {
+			http.Error(w, "a route deletion is in progress", 409)
+			return
+		}
 		if _, ok := c.nodes[node]; !ok {
 			http.Error(w, "unmanaged entry member requires local cleanup", 409)
 			return

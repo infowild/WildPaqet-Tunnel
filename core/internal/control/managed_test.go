@@ -161,6 +161,123 @@ func TestMultiLocationMultiPortService(t *testing.T) {
 	}
 }
 
+func TestDeletionDetachesCandidateAndReleasesPortAfterAcknowledgement(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	nodes := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}
+	profiles := map[string]NodeProfile{"entry": {TunnelHost: "entry.example.com"}, "east": {TunnelHost: "east.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("e", 32)}, "west": {TunnelHost: "west.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("f", 32)}}
+	c, err := NewPersistentController(admin, nodes, filepath.Join(t.TempDir(), "state.json"), profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range nodes {
+		c.nodes[id] = NodeStatus{ID: id, Online: true, LastSeen: time.Now(), Engines: []Engine{WildGuard}}
+	}
+	request := ServiceRequest{ID: "service", Entry: "entry", Exits: []string{"east", "west"}, Engine: WildGuard, Carrier: "tcp-tls", Pool: 2, TunnelPort: 7100, Mappings: []ServiceMapping{{Port: 8444, Target: "127.0.0.1:443", Protocol: "tcp"}, {Port: 8445, Target: "127.0.0.1:443", Protocol: "tcp"}}}
+	service, _, err := c.planService(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, tunnel := range c.tunnels {
+		job := c.jobs[tunnel.CurrentJob]
+		job.State = "succeeded"
+		job.Deployment = nil
+		c.jobs[job.ID] = job
+		tunnel.State, tunnel.CurrentJob, tunnel.EntryDeployment = "active", "", nil
+		c.tunnels[id] = tunnel
+	}
+	entry := c.nodes["entry"]
+	for _, mapping := range service.Ports {
+		spec := mapping.Route
+		entry.Routes = append(entry.Routes, RouteStatus{ID: spec.ID, Spec: &spec, Ready: true})
+	}
+	c.nodes["entry"] = entry
+	// A single deleted candidate must preserve the other candidate and port.
+	firstID := service.Ports[0].Route.Candidates[0].Instance
+	plan, _, err := c.beginRemoval("tunnel", firstID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.tunnelRemoving(firstID) || len(plan.Routes) != 1 || plan.Routes[0].Spec == nil || len(plan.Routes[0].Spec.Candidates) != 1 {
+		t.Fatal("candidate replacement not planned")
+	}
+	if err := c.reconcileRemovals(); err != nil {
+		t.Fatal(err)
+	}
+	if t0 := c.tunnels[firstID]; t0.State != "active" {
+		t.Fatal("engine stopped before listener acknowledged")
+	}
+	// Restart with the persisted deletion and replay Agent acknowledgements.
+	restored, err := NewPersistentController(admin, nodes, c.statePath, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored.nodes = c.nodes
+	c = restored
+	report := func(node string, result Job, routes []RouteStatus) {
+		body, _ := json.Marshal(Report{Instances: []InstanceStatus{}, Routes: routes, Engines: []Engine{WildGuard}, Result: &result})
+		r := httptest.NewRequest(http.MethodPost, "/v1/nodes/"+node+"/report", strings.NewReader(string(body)))
+		r.Header.Set("Authorization", "Bearer "+nodes[node])
+		w := httptest.NewRecorder()
+		c.Handler().ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("report failed: %d %s", w.Code, w.Body)
+		}
+	}
+	step := c.removals[plan.ID].Routes[0]
+	job := c.jobs[step.Job]
+	job.State = "succeeded"
+	job.Route = nil
+	remaining := service.Ports[1].Route
+	report("entry", job, []RouteStatus{{ID: step.ID, Spec: step.Spec, Ready: true}, {ID: remaining.ID, Spec: &remaining, Ready: true}})
+	remove := c.jobs[c.tunnels[firstID].CurrentJob]
+	if remove.Action != "remove" || remove.Node != "entry" {
+		t.Fatal("entry cleanup not queued")
+	}
+	remove.State = "succeeded"
+	report("entry", remove, c.nodes["entry"].Routes)
+	remove = c.jobs[c.tunnels[firstID].CurrentJob]
+	if remove.Node != "east" {
+		t.Fatal("exit cleanup not queued")
+	}
+	remove.State = "failed"
+	remove.Error = "temporary file error"
+	report("east", remove, nil)
+	if c.removals[plan.ID].State != "failed" || !c.reservedPorts()["east"][7100] {
+		t.Fatal("failed cleanup released native port")
+	}
+	r := httptest.NewRequest(http.MethodPost, "/v1/removals/"+plan.ID+"/retry", nil)
+	r.Header.Set("Authorization", "Bearer "+admin)
+	w := httptest.NewRecorder()
+	c.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	if err := c.reconcileRemovals(); err != nil {
+		t.Fatal(err)
+	}
+	// Retried route update and both idempotent instance removals.
+	step = c.removals[plan.ID].Routes[0]
+	job = c.jobs[step.Job]
+	job.State = "succeeded"
+	job.Route = nil
+	report("entry", job, c.nodes["entry"].Routes)
+	remove = c.jobs[c.tunnels[firstID].CurrentJob]
+	remove.State = "succeeded"
+	report("entry", remove, c.nodes["entry"].Routes)
+	remove = c.jobs[c.tunnels[firstID].CurrentJob]
+	remove.State = "succeeded"
+	report("east", remove, nil)
+	if _, ok := c.tunnels[firstID]; ok || c.tunnelRemoving(firstID) || c.reservedPorts()["east"][7100] {
+		t.Fatal("verified deletion did not release native ID and port")
+	}
+	if len(c.services["service"].Ports) != 2 || len(c.services["service"].Ports[0].Route.Candidates) != 1 || !c.reservedPorts()["entry"][8444] {
+		t.Fatal("deletion affected another service port or candidate")
+	}
+	if _, _, _, err := c.planTunnel(TunnelRequest{ID: firstID, Entry: "entry", Exit: "east", Engine: WildGuard, Carrier: "tcp-tls", Pool: 2, TunnelPort: 7100, Target: "127.0.0.1:443", Protocol: "tcp", AutoSetup: true}); err != nil {
+		t.Fatalf("deleted ID/port could not be reused: %v", err)
+	}
+}
+
 func TestRouteFailoverAndOptimizerRollback(t *testing.T) {
 	bad := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "unready", 503) }))
 	defer bad.Close()

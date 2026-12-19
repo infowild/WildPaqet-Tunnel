@@ -157,7 +157,7 @@ func (s *SharedController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	if r.URL.Path == "/" || r.URL.Path == "/panel.js" {
+	if r.URL.Path == "/" || r.URL.Path == "/panel.js" || r.URL.Path == "/panel.css" {
 		s.static.ServeHTTP(w, r)
 		return
 	}

@@ -2,38 +2,96 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#111b27">
   <title>WildPaqet Control</title>
-  <style>
-    :root { color-scheme:dark; font-family:Inter,system-ui,sans-serif; background:#10161d; color:#e9eef5 }
-    * { box-sizing:border-box } body { margin:0 } header { padding:1.5rem max(4vw,1rem); border-bottom:1px solid #2a3640; display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap }
-    h1,h2,h3,p { margin:0 } h1 { font-size:1.25rem; letter-spacing:.02em } h2 { font-size:1.1rem; margin-bottom:1rem } main { padding:2rem max(4vw,1rem); max-width:1500px; margin:auto }
-    form { display:flex; gap:.65rem; flex-wrap:wrap } input,button,select { font:inherit; border:1px solid #354755; border-radius:8px; padding:.65rem .9rem; background:#1b2631; color:inherit } input { min-width:220px }
-    button { cursor:pointer } button:hover { background:#243a46 } button:disabled { opacity:.45; cursor:default } .primary { background:#136955; border-color:#2b9477 } .danger { color:#ffacac }
-    .notice { margin-bottom:1.4rem; color:#b6c6d3 } .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:1rem; margin-bottom:2rem }
-    .card { border:1px solid #2c3b48; background:#17212b; padding:1.1rem; border-radius:12px } .card span { display:block; color:#9fabb9; font-size:.86rem } .card strong { display:block; font-size:2rem; margin-top:.35rem; font-variant-numeric:tabular-nums }
-    .panel { border:1px solid #2a3640; background:#151f28; padding:1.2rem; border-radius:12px; margin-bottom:1.5rem; overflow-x:auto } table { border-collapse:collapse; width:100%; min-width:790px } th,td { text-align:left; padding:.85rem .65rem; border-bottom:1px solid #293641; white-space:nowrap } th { font-size:.78rem; color:#9cadbb; font-weight:600 } td { font-size:.9rem } tr:last-child td { border-bottom:0 }
-    .actions { display:flex; gap:.4rem } .actions button { font-size:.8rem; padding:.45rem .6rem } .online { color:#76d9b1 } .muted { color:#92a2b1 } .failed { color:#ffadad } .toolbar { display:flex; justify-content:space-between; gap:1rem; align-items:center; margin-bottom:1rem } .toolbar h2 { margin:0 }
-    .editor { display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin-bottom:1.2rem }.editor label {display:flex;flex-direction:column;gap:.4rem;color:#b6c6d3;font-size:.85rem}.editor input,.editor select,.editor textarea{width:100%;min-width:0}.editor textarea{font:inherit;color:inherit;background:#1b2631;border:1px solid #354755;border-radius:8px;padding:.65rem;min-height:130px}.editor .wide{grid-column:1/-1}.editor .check{flex-direction:row;align-items:center}.editor input[type=checkbox]{width:auto}details{margin-bottom:1rem}summary{cursor:pointer;color:#76d9b1;margin-bottom:1rem}
-    .chart-toolbar { display:flex; align-items:center; gap:1rem; flex-wrap:wrap; margin-bottom:1rem }.chart-legend{display:flex;gap:1.2rem;flex-wrap:wrap;font-size:.85rem}.chart-legend span::before{content:"";display:inline-block;width:.7rem;height:.7rem;border-radius:50%;background:var(--series-color);margin-right:.45rem}.chart-legend .tx{--series-color:#76d9b1}.chart-legend .rx{--series-color:#79b8ff}.traffic-chart{display:block;width:100%;height:230px;border:1px solid #2a3640;border-radius:8px;background:#101820}.chart-caption{margin-top:.75rem;font-size:.85rem;color:#9fabb9}
-    @media(max-width:680px){header{align-items:flex-start;flex-direction:column} main{padding-top:1.2rem} .card strong{font-size:1.5rem}}
-  </style>
+  <link rel="stylesheet" href="/panel.css">
+  <script src="/panel.js" defer></script>
 </head>
 <body>
-  <header><h1>WildPaqet <span class="muted">V4 Control</span></h1><form id="login"><input id="token" type="password" autocomplete="off" placeholder="Controller admin token" aria-label="Admin token" required><button class="primary">Connect</button><button id="logout" type="button">Disconnect</button></form></header>
-  <main>
-    <p id="notice" class="notice" role="status">Connect to the controller to view your fleet.</p>
-    <div class="cards"><div class="card"><span>Online nodes</span><strong id="nodes">—</strong></div><div class="card"><span>Managed instances</span><strong id="instances">—</strong></div><div class="card"><span>Healthy / total native lanes</span><strong id="pools">—</strong></div><div class="card"><span>Pending operations</span><strong id="pending">—</strong></div></div>
-    <section class="panel"><h2>Node resources</h2><details><summary>Enroll a server</summary><form id="enroll-form"><input name="id" aria-label="New node ID" required pattern="[A-Za-z0-9_\-]+" placeholder="Node ID"><button class="primary">Generate enrollment token</button></form><p id="enrollment" class="notice" style="margin-top:1rem;overflow-wrap:anywhere"></p></details><table><thead><tr><th>Node</th><th>State</th><th>CPU</th><th>Memory used</th><th>Load (1 min)</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id="resources"></tbody></table></section>
-    <section class="panel"><div class="toolbar"><h2>Nodes &amp; tunnels</h2><button id="refresh" disabled>Refresh</button></div><table><thead><tr><th>Node</th><th>Instance</th><th>Engine</th><th>State</th><th>Configured pool</th><th>Live pool</th><th>Carrier</th><th>Streams / TX / RX bytes</th><th>Actions</th></tr></thead><tbody id="inventory"></tbody></table></section>
-    <section class="panel"><h2>Traffic history</h2><div class="chart-toolbar"><select id="metric-target" aria-label="Traffic history instance"><option value="">Select a tunnel instance</option></select><div class="chart-legend"><span class="tx" id="metric-tx">TX —</span><span class="rx" id="metric-rx">RX —</span></div></div><canvas id="traffic-chart" class="traffic-chart" width="1000" height="230" role="img" aria-label="Tunnel traffic rates over time"></canvas><p class="chart-caption" id="metric-caption" aria-live="polite">Select an instance to view its recent telemetry.</p></section>
-    <section class="panel"><h2>Tunnel deployments</h2><details open><summary>Create tunnel using installed servers</summary><form class="editor" id="quick-tunnel-form">
+  <section id="login-screen" class="login-screen" aria-labelledby="session-title">
+    <section class="session-panel panel" id="session-panel">
+      <div class="login-brand"><div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><path d="M5 11h6l7 14 7-14h6" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="18" cy="8" r="2" fill="currentColor"/></svg></div><div><strong>WildPaqet</strong><span>V4 Network Control</span></div></div>
+      <div><p class="login-kicker">Administrator access</p><h1 id="session-title">Sign in to your workspace</h1><p>Enter the admin token from your private deployment plan.</p></div>
+      <form id="login"><label for="token">Admin token</label><div class="login-controls"><input id="token" type="password" autocomplete="current-password" placeholder="Enter your admin token" required><button class="primary" type="submit">Connect</button></div></form>
+      <p id="login-feedback" role="status" aria-live="polite" hidden></p>
+    </section>
+  </section>
+  <div class="app-shell" id="app-shell" hidden>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><path d="M5 11h6l7 14 7-14h6M11 11l7 14M18 25l7-14" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="18" cy="8" r="2" fill="currentColor"/></svg></div>
+        <div><strong>WildPaqet</strong><span>Network control</span></div>
+        <button type="button" id="nav-toggle" class="nav-toggle" aria-controls="navigation" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>Menu</span></button>
+      </div>
+      <nav id="navigation" aria-label="Main navigation">
+        <p class="nav-label">Workspace</p>
+        <a href="#overview" data-nav="overview" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></a>
+      <a href="#servers" data-nav="servers" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v6H4z M4 14h16v6H4z M8 7h.01 M8 17h.01"/></svg><span>Servers</span></a>
+      <a href="#tunnels" data-nav="tunnels" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h16m-4-4 4 4-4 4M20 16H4m4-4-4 4 4 4"/></svg><span>Tunnels</span></a>
+      <a href="#services" data-nav="services" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h6v6H4z M14 13h6v6h-6z M10 8h7v5M7 11v5h7"/></svg><span>Services</span></a>
+      <a href="#failover" data-nav="failover" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7v5c0 5 4 8 9 9 5-1 9-4 9-9V7z M8 12l3 3 5-6"/></svg><span>Failover & HA</span></a>
+      <a href="#monitoring" data-nav="monitoring" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16h4l3-8 4 12 3-6h4"/></svg><span>Monitoring</span></a>
+      <a href="#operations" data-nav="operations" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h14v16H5z M8 8h8M8 12h8M8 16h5"/></svg><span>Operations</span><span id="nav-pending" class="nav-count" hidden>0</span></a>
+      <a href="#settings" data-nav="settings" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8a4 4 0 1 0 .01 0 M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2"/></svg><span>Settings</span></a>
+      </nav>
+      <div class="sidebar-footer"><span class="status-dot" aria-hidden="true"></span><span>V4 Control</span></div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <header class="workspace-header">
+        <div class="page-heading">
+          <p class="breadcrumb">Workspace <span aria-hidden="true">/</span> <span id="breadcrumb-page">Overview</span></p>
+          <h1 id="page-title" tabindex="-1">Overview</h1>
+          <p id="page-description">Monitor the health and activity of your network.</p>
+        </div>
+        <div class="header-actions">
+          <div class="connection" id="connection-indicator" data-state="disconnected"><span class="status-dot" aria-hidden="true"></span><div><strong id="connection-state">Disconnected</strong><span id="last-sync">Connect to start</span></div></div>
+          <button type="button" id="refresh" disabled><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Refresh</button>
+          <button type="button" id="view-search" title="Find a page"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>Search</button>
+          <button type="button" id="theme-toggle" aria-label="Toggle appearance" title="Switch light or dark theme">Theme</button>
+          <button type="button" id="logout" disabled>Disconnect</button>
+        </div>
+      </header>
+      <div id="feedback" class="feedback" data-kind="info" hidden><p id="notice" role="status" aria-live="polite"></p><button type="button" id="dismiss-notice" aria-label="Dismiss notification">Dismiss</button></div>
+
+<section class="workspace-page" id="view-overview" data-page="overview" aria-label="Overview">
+  <div class="cards">
+    <div class="card"><span>Online servers</span><strong id="nodes">—</strong><span class="card-detail">Connected / enrolled</span></div>
+    <div class="card"><span>Managed instances</span><strong id="instances">—</strong><span class="card-detail">Across all engines</span></div>
+    <div class="card"><span>Healthy native lanes</span><strong id="pools">—</strong><span class="card-detail">Reported healthy / total</span></div>
+    <div class="card"><span>Pending operations</span><strong id="pending">—</strong><span class="card-detail">Awaiting completion</span></div>
+  </div>
+  <div class="overview-grid">
+    <section class="panel"><div class="panel-heading"><div><h2>Engine health</h2><p>Current reports from enrolled servers.</p></div><a href="#monitoring" class="text-link">View monitoring →</a></div><div class="engine-list" id="engine-health"></div></section>
+    <section class="panel"><div class="panel-heading"><div><h2>Network activity</h2><p>Deployment and routing status.</p></div></div><div class="activity-list">
+      <a href="#tunnels"><span>Active tunnel deployments</span><strong id="active-tunnels">—</strong></a>
+      <a href="#services"><span>Ready service routes</span><strong id="ready-routes">—</strong></a>
+      <a href="#failover"><span>Healthy entry groups</span><strong id="ready-groups">—</strong></a>
+      <a href="#operations"><span>Failed operations</span><strong id="failed-jobs">—</strong></a>
+    </div></section>
+  </div>
+  <section class="panel network-flow" id="network-flow" data-flow="idle"><div class="panel-heading"><div><h2>Network fabric</h2><p>Live controller observations and managed lanes.</p></div><a href="#monitoring" class="text-link">Traffic details →</a></div>
+    <div class="flow-diagram"><div class="flow-node"><span class="flow-icon" aria-hidden="true">⌘</span><strong id="flow-nodes">—</strong><small>Online servers</small></div><div class="flow-line" aria-hidden="true"><i></i></div><div class="flow-node flow-center"><span class="flow-icon"><svg viewBox="0 0 36 36" aria-hidden="true" fill="none"><path d="M5 11h6l7 14 7-14h6" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></span><strong>Controller</strong><small id="flow-state">Awaiting data</small></div><div class="flow-line" aria-hidden="true"><i></i></div><div class="flow-node"><span class="flow-icon" aria-hidden="true">↔</span><strong id="flow-lanes">—</strong><small>Healthy lanes</small></div></div>
+  </section>
+  <section class="panel"><div class="panel-heading"><div><h2>Manage your network</h2><p>Create and test a route, then publish a verified service.</p></div></div><div class="quick-actions">
+    <a href="#servers"><strong>Manage servers</strong><span>Enroll and check node health</span></a>
+    <a href="#tunnels" data-open-form="quick-tunnel-form"><strong>Create a tunnel</strong><span>Choose engine, carrier and pool</span></a>
+    <a href="#services" data-open-form="service-form"><strong>Deploy a service</strong><span>Configure multiple locations and ports</span></a>
+    <a href="#monitoring"><strong>Compare paths</strong><span>Review measured latency and throughput</span></a>
+  </div></section>
+</section>
+<section class="workspace-page" id="view-servers" data-page="servers" aria-label="Servers" hidden>
+<section class="panel"><h2>Node resources</h2><details><summary>Enroll a server</summary><form id="enroll-form"><input name="id" aria-label="New node ID" required pattern="[A-Za-z0-9_\-]+" placeholder="Node ID"><button class="primary">Generate enrollment token</button></form><p id="enrollment" class="notice"></p></details><table><thead><tr><th>Node</th><th>State</th><th>CPU</th><th>Memory used</th><th>Load (1 min)</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id="resources"></tbody></table></section>
+</section>
+<section class="workspace-page" id="view-tunnels" data-page="tunnels" aria-label="Tunnels" hidden>
+<section class="panel"><h2>Tunnel deployments</h2><details open><summary>Create tunnel using installed servers</summary><form class="editor" id="quick-tunnel-form">
       <label>Tunnel ID<input name="id" required maxlength="64" pattern="[A-Za-z0-9_\-]+" placeholder="my-tunnel"></label><label>Entry server<select name="entry" id="quick-entry" required></select></label><label>Exit server<select name="exit" id="quick-exit" required></select></label>
       <label>Engine<select name="engine" id="quick-engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="quick-carrier"></select></label><label>Pool<input name="pool" id="quick-pool" type="number" min="1" max="256" value="2" required></label>
       <label>Tunnel connection port<input name="tunnel_port" type="number" min="1" max="65535" value="7000" required></label><label>Destination service (host:port)<input name="target" placeholder="127.0.0.1:443" required></label><label>Protocol<select name="protocol"><option>tcp</option><option>udp</option><option>both</option></select></label>
       <input type="hidden" name="trial_route"><input type="hidden" name="trial_baseline">
       <button class="primary" type="submit">Create and test tunnel</button><button type="button" id="quick-reset">Clear form</button>
-    </form><p class="notice">The Controller assigns local ports, certificates and probe credentials. Publish a verified tunnel through a public route below.</p></details>
+    </form><p class="notice">The Controller assigns local ports, certificates and probe credentials. Publish a verified tunnel from the Services page.</p></details>
     <details><summary>Advanced native tunnel configuration</summary><form class="editor" id="tunnel-form">
       <label>Tunnel ID<input name="id" required pattern="[A-Za-z0-9_\-]+"></label><label>Entry node<select name="entry" id="entry" required></select></label><label>Exit node<select name="exit" id="exit" required></select></label>
       <label>Engine<select name="engine" id="engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="carrier"></select></label><label>Pool<input name="pool" id="pool" type="number" min="1" max="256" value="2" required></label>
@@ -47,25 +105,45 @@
       <label class="wide">Advanced native entry configuration<textarea name="entry_config" spellcheck="false" placeholder="Optional matched native configuration"></textarea></label><label class="wide">Advanced native exit configuration<textarea name="exit_config" spellcheck="false"></textarea></label>
       <button class="primary" type="submit">Deploy and verify</button></form></details>
       <table><thead><tr><th>ID</th><th>Entry</th><th>Exit</th><th>Engine</th><th>Carrier</th><th>Native port</th><th>Forward</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="tunnels"></tbody></table></section>
-    <section class="panel"><h2>Multi-location and multi-port services</h2><details><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
-      <label>Service ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+" placeholder="my-service"></label><label>Entry server<select name="entry" id="service-entry" required></select></label><label>Exit locations<select name="exits" id="service-exits" multiple size="5" required></select></label>
+</section>
+<section class="workspace-page" id="view-services" data-page="services" aria-label="Services" hidden>
+<section class="panel"><h2>Multi-location and multi-port services</h2><details><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
+      <label>Service ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+" placeholder="my-service"></label><label>Entry server<select name="entry" id="service-entry" required></select></label><fieldset class="wide choice-field"><legend>Exit locations</legend><select name="exits" id="service-exits" multiple size="5" required></select></fieldset>
       <label>Engine<select name="engine" id="service-engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="service-carrier"></select></label><label>Pool per candidate<input name="pool" id="service-pool" type="number" min="1" max="256" value="2" required></label>
       <label>First native connection port<input name="tunnel_port" type="number" min="1" max="65535" value="7100" required></label><label>Public bind address<input name="listen_host" value="0.0.0.0" required></label><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input type="checkbox" name="optimize" checked>Auto-optimization with rollback</label>
       <fieldset class="wide"><legend>Public service ports and exit targets</legend><div id="service-mappings"></div><button type="button" id="add-service-port">Add port</button></fieldset><button class="primary" type="submit">Deploy and verify service</button>
     </form><p class="notice">Each public port gets one candidate per selected exit. Only verified candidates are published automatically.</p></details>
     <table><thead><tr><th>Service</th><th>Entry</th><th>Public listener</th><th>Destination</th><th>Location status</th><th>Publication</th><th>Actions</th></tr></thead><tbody id="services"></tbody></table></section>
-    <section class="panel"><h2>Service routes</h2><details><summary>Publish a service or create a failover route</summary><form class="editor" id="route-form">
+<section class="panel"><h2>Service routes</h2><details><summary>Publish a service or create a failover route</summary><form class="editor" id="route-form">
       <label>Route ID<input name="id" required pattern="[A-Za-z0-9_\-]+"></label><label>Entry node<select id="route-node" name="node" required></select></label><label>Stable listener<input name="listen" required placeholder="0.0.0.0:443"></label><label>Protocol<select name="protocol"><option>tcp</option><option>udp</option><option>both</option></select></label>
-      <label>Verified tunnels (one or more)<select id="route-candidates" name="candidates" multiple required size="5"></select></label><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input name="optimize" type="checkbox">Auto-optimization with rollback</label><button class="primary" type="submit">Create route</button></form></details>
+      <fieldset class="wide choice-field"><legend>Verified tunnels (one or more)</legend><select id="route-candidates" name="candidates" multiple required size="5"></select></fieldset><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input name="optimize" type="checkbox">Auto-optimization with rollback</label><button class="primary" type="submit">Create route</button></form></details>
       <table><thead><tr><th>Node</th><th>Route</th><th>Listener</th><th>Active</th><th>Previous</th><th>Decision</th><th>Actions</th></tr></thead><tbody id="routes"></tbody></table>
-      <h2 style="margin-top:1.5rem">Route candidate health</h2><table><thead><tr><th>Route</th><th>Candidate</th><th>Exit</th><th>Health</th><th>p95 RTT</th><th>Jitter</th><th>Loss</th><th>Upload</th><th>Download</th></tr></thead><tbody id="route-health"></tbody></table></section>
-    <section class="panel"><h2>Redundant entry groups</h2><p>Deploy the same listener on multiple entry nodes. Each node requires local route health and its own verified tunnels. Configure the shared virtual IP or upstream load balancer on the hosts.</p><details><summary>Create or update entry group</summary><form class="editor" id="entry-group-form">
+      </section>
+</section>
+<section class="workspace-page" id="view-failover" data-page="failover" aria-label="Failover" hidden>
+<section class="panel"><h2>Route candidate health</h2><table><thead><tr><th>Route</th><th>Candidate</th><th>Exit</th><th>Health</th><th>p95 RTT</th><th>Jitter</th><th>Loss</th><th>Upload</th><th>Download</th></tr></thead><tbody id="route-health"></tbody></table></section>
+<section class="panel"><h2>Redundant entry groups</h2><p class="section-description">Deploy the same listener on multiple entry nodes. Each node requires local route health and its own verified tunnels. Configure the shared virtual IP or upstream load balancer on the hosts.</p><details><summary>Create or update entry group</summary><form class="editor" id="entry-group-form">
       <label>Group / route ID<input name="id" required pattern="[A-Za-z0-9_\-]+"></label><label>Common IPv4 listener<input name="listen" required placeholder="0.0.0.0:443"></label><label>Protocol<select name="protocol"><option>tcp</option><option>udp</option><option>both</option></select></label>
-      <label>Verified tunnels (at least two per entry)<select id="entry-group-candidates" name="candidates" multiple required size="8"></select></label><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input name="optimize" type="checkbox">Auto-optimization with rollback</label><button class="primary" type="submit">Deploy entry group</button></form></details>
+      <fieldset class="wide choice-field"><legend>Verified tunnels (at least two per entry)</legend><select id="entry-group-candidates" name="candidates" multiple required size="8"></select></fieldset><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input name="optimize" type="checkbox">Auto-optimization with rollback</label><button class="primary" type="submit">Deploy entry group</button></form></details>
       <table><thead><tr><th>Group</th><th>Listener</th><th>Ready entries</th><th>Members and operations</th><th>Actions</th></tr></thead><tbody id="entry-groups"></tbody></table></section>
-    <section class="panel"><h2>Path recommendations</h2><form id="rank"><select id="path" aria-label="Directed path" required><option value="">Select a measured path</option></select><select id="policy" aria-label="Ranking policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select><button class="primary">Compare</button></form><table><thead><tr><th>Candidate</th><th>Eligible</th><th>Score</th><th>Reliability</th><th>Latency</th><th>Throughput</th><th>Reason</th></tr></thead><tbody id="ranking"></tbody></table></section>
-    <section class="panel"><h2>Operations</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Action</th><th>State</th><th>Result</th></tr></thead><tbody id="jobs"></tbody></table></section>
-  </main>
-  <script src="/panel.js" defer></script>
+</section>
+<section class="workspace-page" id="view-monitoring" data-page="monitoring" aria-label="Monitoring" hidden>
+<section class="panel"><h2>Traffic history</h2><div class="chart-toolbar"><select id="metric-target" aria-label="Traffic history instance"><option value="">Select a tunnel instance</option></select><div class="chart-legend"><span class="tx" id="metric-tx">TX —</span><span class="rx" id="metric-rx">RX —</span></div></div><canvas id="traffic-chart" class="traffic-chart" width="1000" height="230" role="img" aria-label="Tunnel traffic rates over time"></canvas><p class="chart-caption" id="metric-caption" aria-live="polite">Select an instance to view its recent telemetry.</p></section>
+<section class="panel"><h2>Native engine instances</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Engine</th><th>State</th><th>Configured pool</th><th>Live pool</th><th>Carrier</th><th>Streams / TX / RX bytes</th><th>Actions</th></tr></thead><tbody id="inventory"></tbody></table></section>
+<section class="panel"><h2>Path recommendations</h2><form id="rank"><select id="path" aria-label="Directed path" required><option value="">Select a measured path</option></select><select id="policy" aria-label="Ranking policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select><button class="primary">Compare</button></form><table><thead><tr><th>Candidate</th><th>Eligible</th><th>Score</th><th>Reliability</th><th>Latency</th><th>Throughput</th><th>Reason</th></tr></thead><tbody id="ranking"></tbody></table></section>
+</section>
+<section class="workspace-page" id="view-operations" data-page="operations" aria-label="Operations" hidden>
+    <section class="panel"><h2>Deletion progress</h2><p class="section-description">Resources stay reserved until their Agents confirm cleanup. Failed operations can be retried here.</p><table><thead><tr><th>Resource</th><th>Listeners</th><th>Native tunnels</th><th>State</th><th>Actions</th></tr></thead><tbody id="removals"></tbody></table></section>
+    <section class="panel"><h2>Operations</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Action</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="jobs"></tbody></table></section>
+</section>
+<section class="workspace-page" id="view-settings" data-page="settings" aria-label="Settings" hidden>
+  <section class="panel"><h2>Refresh and display</h2><p class="section-description">Adjust how often the panel retrieves live telemetry. Manual refresh is always available while connected.</p>
+    <div class="settings-grid"><label for="polling">Automatic refresh<select id="polling"><option value="10000">Every 10 seconds</option><option value="30000">Every 30 seconds</option><option value="60000">Every minute</option><option value="0">Paused</option></select></label><label for="theme">Appearance<select id="theme"><option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option></select></label></div>
+  </section><section class="panel"><h2>Session</h2><p class="section-description">Your admin token is held in memory for this browser session. Disconnect to clear your authenticated data. Server enrollment is available under Servers.</p><a href="#servers" class="text-link">Manage servers →</a></section>
+</section>
+</main>
+</div>
+<dialog id="search-dialog" aria-labelledby="search-title"><div class="dialog-head"><h2 id="search-title">Find a workspace page</h2><button type="button" id="close-search" aria-label="Close search">Close</button></div><input id="page-query" type="search" aria-label="Search pages" placeholder="Search tunnels, servers, settings…"><div id="page-results" class="search-results"></div></dialog>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title"><div class="dialog-head"><h2 id="confirm-title">Confirm operation</h2></div><p id="confirm-message"></p><form method="dialog" class="dialog-actions"><button value="cancel" autofocus>Cancel</button><button value="confirm" class="primary" id="confirm-submit">Confirm</button></form></dialog>
 </body>
 </html>
