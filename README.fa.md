@@ -4,8 +4,8 @@
 
 **مدیریت چهار هسته تونل، مانیتورینگ و Failover مبتنی بر اندازه‌گیری در V4**
 
-[![Version](https://img.shields.io/badge/version-4.0.0--rc.2-0B6E4F?style=for-the-badge)](docs/V4-CONTROL.md)
-[![Core](https://img.shields.io/badge/core-v4.0.0--rc.2-1B4332?style=for-the-badge)](./core)
+[![Version](https://img.shields.io/badge/version-4.0.0--rc.3-0B6E4F?style=for-the-badge)](docs/V4-CONTROL.md)
+[![Core](https://img.shields.io/badge/core-v4.0.0--rc.3-1B4332?style=for-the-badge)](./core)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 
@@ -14,6 +14,14 @@
 <br/>
 
 ### نصب و افزونگی V4
+
+نصب آسان و کانفیگ از طریق وب‌پنل. روی سیستم مدیریت لینوکسی اجرا کن:
+
+```bash
+bash <(curl -fsSL https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.3/easy-install-v4.sh)
+```
+
+نصب‌کننده پورت پنل، دامنه اختیاری، آدرس سرورها و دسترسی SSH را می‌پرسد و معماری، پیش‌نیازها، چهار هسته، Controller، Agentها، سرویس تست و گواهی‌ها را آماده می‌کند. گواهی معتبر دامنه عمومی و تمدید آن خودکار است. پس از ورود به پنل می‌توان تانل و سرویس‌های چندلوکیشن و چندپورت ساخت. [راهنمای نصب آسان](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration)
 
 بسته‌های آماده را از [Releases](https://github.com/infowild/WildPaqet-Tunnel/releases) دریافت کنید و برای شروع روی دو سرور ایران و خارج از [راهنمای اولین تانل](docs/V4-AUTOMATION.md#first-tunnel-with-two-servers) و [نمونه Inventory دو سرور](deploy/examples/fleet-first-tunnel.json) استفاده کنید. اسکریپت نصب با `--dependencies` پیش‌نیازهای لازم سرورها را نیز نصب می‌کند.
 

@@ -146,6 +146,14 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                     "state_file": str(root / "state.json"),
                     "admin_token": admin,
                     "nodes": {"entry": entry_token, "exit": exit_token},
+                    "node_profiles": {
+                        "entry": {"tunnel_host": "127.0.0.1"},
+                        "exit": {
+                            "tunnel_host": "127.0.0.1",
+                            "probe_port": 26400,
+                            "probe_token": probe,
+                        },
+                    },
                 },
             ),
         )
@@ -173,6 +181,54 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             )
         )
         print("PASS four managed engines advertised", flush=True)
+        # The public panel-first API needs no credentials or internal ports
+        # from the operator. Both service ports are independently verified.
+        assert probe not in json.dumps(api("/v1/nodes"))
+        api(
+            "/v1/services",
+            {
+                "id": "quick",
+                "entry": "entry",
+                "exits": ["exit"],
+                "engine": "wildpaqet",
+                "carrier": "stealth",
+                "pool": 2,
+                "tunnel_port": 26700,
+                "listen_host": "127.0.0.1",
+                "policy": "balanced",
+                "optimize": True,
+                "interval_seconds": 15,
+                "mappings": [
+                    {"port": 26750, "target": "127.0.0.1:26400", "protocol": "both"},
+                    {"port": 26751, "target": "127.0.0.1:26400", "protocol": "both"},
+                ],
+            },
+        )
+
+        def quick_routes():
+            return [
+                r
+                for n in api("/v1/nodes")
+                if n["id"] == "entry"
+                for r in n.get("routes", [])
+                if r["id"].startswith("quick-") and r["ready"]
+            ]
+
+        wait_for(lambda: len(quick_routes()) == 2, timeout=150)
+        for port in (26750, 26751):
+            sample = secrets.token_bytes(1024)
+            request = urllib.request.Request(
+                f"https://127.0.0.1:{port}/echo",
+                data=sample,
+                headers={"Authorization": "Bearer " + probe},
+            )
+            with urllib.request.urlopen(request, context=tls, timeout=10) as response:
+                assert response.read() == sample
+            udp_test(port)
+        print(
+            "PASS panel-first multi-port service publishes verified TCP/UDP routes",
+            flush=True,
+        )
         cases = [
             ("wb-tcp", "wildback", "tcp", "both"),
             ("wb-tcpmux", "wildback", "tcpmux", "tcp"),

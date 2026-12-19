@@ -21,7 +21,7 @@ function emptyRow(table, columns, message) {
 }
 function actionButton(container,label,action,danger=false){const button=document.createElement("button");button.textContent=label;if(danger)button.className="danger";button.addEventListener("click",action);container.append(button);return button;}
 async function perform(path,payload,message){if(!token||!confirm(message))return;try{await api(path,token,payload);await refresh();}catch(err){notice(err.message);}}
-function render(nodes, jobs, tunnels, groups) {
+function render(nodes, jobs, tunnels, groups, services) {
   const inventory = $("inventory"), operations = $("jobs");
   const openInspections = new Set([...operations.querySelectorAll("details[open]")].map(details => details.dataset.job));
   inventory.replaceChildren(); operations.replaceChildren();
@@ -56,19 +56,39 @@ function render(nodes, jobs, tunnels, groups) {
   }
   if (!nodes.length) emptyRow(inventory, 9, "No nodes enrolled.");
   tunnelInventory=tunnels;
-  const rows=$("tunnels");rows.replaceChildren();for(const t of tunnels){const row=rows.insertRow();for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.forward,t.state,t.error||"—"])cell(row,value);const actions=row.insertCell();actions.className="actions";
-    if(t.settings)actionButton(actions,"New revision",()=>editTunnel(t));
+  const rows=$("tunnels");rows.replaceChildren();for(const t of tunnels){const row=rows.insertRow();for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.settings?.tunnel_port||"—",t.forward,t.state,t.error||"—"])cell(row,value);const actions=row.insertCell();actions.className="actions";
+    if(t.settings)actionButton(actions,"New revision",()=>t.settings.auto_setup?editQuickTunnel(t):editTunnel(t));
+    if(!t.current_job&&t.state==="active")actionButton(actions,"Publish service",()=>publishTunnel(t));
     if(!t.current_job&&t.state==="active")actionButton(actions,"Stop",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"stop"},`Stop both ends of ${t.id}?`));
     if(!t.current_job&&t.state==="stopped")actionButton(actions,"Start",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"start"},`Start and verify ${t.id}?`));
     if(!t.current_job&&["active","stopped","failed"].includes(t.state))actionButton(actions,"Remove",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"remove"},`Remove both managed ends of ${t.id}?`),true);
   }
-  if(!tunnels.length)emptyRow(rows,9,"No managed deployments.");
-  const routeRows=$("routes"),healthRows=$("route-health");routeRows.replaceChildren();healthRows.replaceChildren();for(const node of nodes)for(const route of node.routes||[]){const row=routeRows.insertRow();for(const value of [node.id,route.id,route.active||"—",route.previous||"—",route.reason])cell(row,value);const actions=row.insertCell();actions.className="actions";if(route.spec)actionButton(actions,"Edit",()=>editRoute(route.spec));const baseline=tunnels.find(t=>t.id===route.active&&!t.advanced&&t.settings);if(route.spec?.optimize&&baseline)actionButton(actions,"Pool trial",()=>{editTunnel(baseline);$("tunnel-form").elements.trial_route.value=route.id;$("tunnel-form").elements.trial_baseline.value=baseline.id;notice("Choose spare ports and probe credentials. The controller will select a candidate pool size from recent measurements.");});actionButton(actions,"Remove",()=>perform(`/v1/routes/${encodeURIComponent(route.id)}/remove`,{node:node.id},`Remove stable listener ${route.id}?`),true);
+  if(!tunnels.length)emptyRow(rows,10,"No managed deployments.");
+  const routeRows=$("routes"),healthRows=$("route-health");routeRows.replaceChildren();healthRows.replaceChildren();for(const node of nodes)for(const route of node.routes||[]){const row=routeRows.insertRow();for(const value of [node.id,route.id,route.spec?.listen||"—",route.active||"—",route.previous||"—",route.reason])cell(row,value);const actions=row.insertCell();actions.className="actions";if(route.spec)actionButton(actions,"Edit",()=>editRoute(route.spec));const baseline=tunnels.find(t=>t.id===route.active&&!t.advanced&&t.settings);if(route.spec?.optimize&&baseline)actionButton(actions,"Pool trial",()=>{if(baseline.settings.auto_setup){editQuickTunnel(baseline,route.id);return;}editTunnel(baseline);$("tunnel-form").elements.trial_route.value=route.id;$("tunnel-form").elements.trial_baseline.value=baseline.id;notice("Choose spare ports and probe credentials. The controller will select a candidate pool size from recent measurements.");});actionButton(actions,"Remove",()=>perform(`/v1/routes/${encodeURIComponent(route.id)}/remove`,{node:node.id},`Remove stable listener ${route.id}?`),true);
     for(const m of route.measurements||[]){const r=healthRows.insertRow();for(const value of [route.id,m.candidate_id,m.destination,route.health?.[m.candidate_id]?"healthy":"unhealthy",`${m.p95_rtt_ms.toFixed(1)} ms`,`${m.jitter_ms.toFixed(1)} ms`,m.sent?`${(100*(1-m.received/m.sent)).toFixed(1)}%`:"—",`${m.upload_mbps.toFixed(1)} Mbps`,`${m.download_mbps.toFixed(1)} Mbps`])cell(r,value);}}
-  if(!routeRows.rows.length)emptyRow(routeRows,6,"No failover routes.");if(!healthRows.rows.length)emptyRow(healthRows,9,"No route measurements yet.");
+  if(!routeRows.rows.length)emptyRow(routeRows,7,"No service routes.");if(!healthRows.rows.length)emptyRow(healthRows,9,"No route measurements yet.");
   for(const id of ["entry","exit","route-node"]){const select=$(id),old=select.value;select.replaceChildren(new Option("Select node",""));for(const n of nodes.filter(n=>n.online&&n.engines?.length))select.append(new Option(n.id,n.id));if([...select.options].some(o=>o.value===old))select.value=old;}
+  for (const id of ["quick-entry", "quick-exit"]) {
+    const select = $(id), old = select.value;
+    select.replaceChildren(new Option("Select installed server", ""));
+    for (const n of nodes.filter(n => n.online && n.engines?.length && n.tunnel_host && (id !== "quick-exit" || n.probe_configured))) {
+      select.append(new Option(`${n.id} · ${n.tunnel_host}`, n.id));
+    }
+    if ([...select.options].some(o => o.value === old)) select.value = old;
+  }
+  for (const id of ["service-entry", "service-exits"]) {
+    const select = $(id), selected = new Set([...select.selectedOptions].map(option => option.value));
+    select.replaceChildren();
+    if (id === "service-entry") select.append(new Option("Select entry server", ""));
+    for (const n of nodes.filter(n => n.online && n.engines?.length && n.tunnel_host && (id !== "service-exits" || n.probe_configured))) {
+      const option = new Option(`${n.id} · ${n.tunnel_host}`, n.id);
+      option.selected = selected.has(n.id);
+      select.append(option);
+    }
+  }
   updateRouteCandidates();
   renderEntryGroups(nodes, groups);
+  renderServices(services, nodes, jobs, tunnels);
   for (const job of jobs) {
     const row = operations.insertRow(); cell(row, job.node); cell(row, job.instance); cell(row, job.action);
     cell(row, job.state, job.state === "failed" ? "failed" : "");
@@ -91,15 +111,15 @@ async function refresh() {
   if (!token || busy) return;
   busy = true; const current = generation, credential = token;
   try {
-    const [nodes, jobs,tunnels,groups] = await Promise.all([api("/v1/nodes", credential), api("/v1/jobs", credential),api("/v1/tunnels",credential),api("/v1/entry-groups",credential)]);
+    const [nodes, jobs,tunnels,groups,services] = await Promise.all([api("/v1/nodes", credential), api("/v1/jobs", credential),api("/v1/tunnels",credential),api("/v1/entry-groups",credential),api("/v1/services",credential)]);
     if (generation !== current) return;
-    render(nodes, jobs,tunnels,groups); notice(`Updated ${new Date().toLocaleTimeString()}`);
+    render(nodes, jobs,tunnels,groups,services); notice(`Updated ${new Date().toLocaleTimeString()}`);
     await refreshMetrics();
   } catch (err) { if (generation === current) notice(err.message); }
   finally { busy = false; }
 }
 $("login").addEventListener("submit", e => { e.preventDefault(); generation++; token = $("token").value; $("token").value = ""; $("refresh").disabled = false; refresh(); });
-$("logout").addEventListener("click", () => { generation++; token = ""; $("refresh").disabled = true; for(const id of ["inventory","jobs","ranking","resources","tunnels","routes","route-health","entry-groups","entry-group-candidates","enrollment"])$(id).replaceChildren();$("tunnel-form").reset();$("route-form").reset();$("entry-group-form").reset();$("enroll-form").reset(); $("path").replaceChildren(new Option("Select a measured path", "")); for (const id of ["nodes","instances","pools","pending"]) $(id).textContent = "—"; updateMetricTargets([]);metricRevision++;drawMetrics([]);notice("Disconnected."); });
+$("logout").addEventListener("click", () => { generation++; token = ""; $("refresh").disabled = true; for(const id of ["inventory","jobs","ranking","resources","tunnels","services","routes","route-health","entry-groups","entry-group-candidates","enrollment","quick-entry","quick-exit","service-entry","service-exits"])$(id).replaceChildren(); resetQuickForm(); resetServiceForm(); $("tunnel-form").reset();$("route-form").reset();$("entry-group-form").reset();$("enroll-form").reset(); $("path").replaceChildren(new Option("Select a measured path", "")); for (const id of ["nodes","instances","pools","pending"]) $(id).textContent = "—"; updateMetricTargets([]);metricRevision++;drawMetrics([]);notice("Disconnected."); });
 $("rank").addEventListener("submit", async event => {
   event.preventDefault(); if (!token || !$("path").value) return;
   const [source, destination] = JSON.parse($("path").value), current = generation;
@@ -117,6 +137,146 @@ $("rank").addEventListener("submit", async event => {
 });
 $("refresh").addEventListener("click", refresh); setInterval(refresh, 10000);
 const carriers={wildpaqet:["stealth","h2","direct","kcp"],wildguard:["tcp-tls","wss","ws-mux","tcp-mux"],wildspeed:["tcp","tls","ws","wss","quic","quicv2","kcp","native"],wildback:["wssmux","wss","tcpmux","tcp","wsmux","ws"]};
+function updateQuickProtocol() {
+  const protocol = $("quick-tunnel-form").elements.protocol;
+  for (const option of protocol.options) option.disabled = $("quick-engine").value === "wildback" && (option.value === "udp" || (option.value === "both" && $("quick-carrier").value !== "tcp"));
+  if (protocol.selectedOptions[0]?.disabled) protocol.value = "tcp";
+}
+function updateQuickCarriers() {
+  const engine = $("quick-engine").value;
+  const choices = carriers[engine].filter(carrier => !(engine === "wildpaqet" && carrier === "kcp") && carrier !== "native");
+  $("quick-carrier").replaceChildren(...choices.map(carrier => new Option(carrier, carrier)));
+  $("quick-pool").max = engine === "wildguard" ? 16 : 256;
+  if (Number($("quick-pool").value) > Number($("quick-pool").max)) $("quick-pool").value = 2;
+  updateQuickProtocol();
+}
+$("quick-engine").addEventListener("change", updateQuickCarriers);
+$("quick-carrier").addEventListener("change", updateQuickProtocol);
+updateQuickCarriers();
+function resetQuickForm() {
+  $("quick-tunnel-form").reset();
+  updateQuickCarriers();
+}
+$("quick-reset").addEventListener("click", resetQuickForm);
+function editQuickTunnel(tunnel, route = "") {
+  const form = $("quick-tunnel-form");
+  form.closest("details").open = true;
+  form.elements.engine.value = tunnel.engine;
+  updateQuickCarriers();
+  for (const [key, value] of Object.entries(tunnel.settings)) if (form.elements[key] && key !== "engine") form.elements[key].value = value ?? "";
+  form.elements.id.value = tunnel.id.slice(0, 60) + "-r";
+  form.elements.tunnel_port.value = "";
+  form.elements.trial_route.value = route;
+  form.elements.trial_baseline.value = route ? tunnel.id : "";
+  updateQuickProtocol();
+  form.scrollIntoView({behavior:"smooth"});
+  notice(route ? "Choose a spare tunnel port. The Controller proposes a pool trial and measures it against the active tunnel." : "Choose a spare tunnel port for the new revision.");
+}
+$("quick-tunnel-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!token) return;
+  const payload = Object.fromEntries(new FormData(event.target));
+  payload.auto_setup = true;
+  payload.pool = Number(payload.pool);
+  payload.tunnel_port = Number(payload.tunnel_port);
+  const submit = event.target.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  try {
+    await api("/v1/tunnels", token, payload);
+    resetQuickForm();
+    await refresh();
+    notice("Tunnel deployment queued. Wait for verification before publishing the service.");
+  } catch (error) { notice(error.message); }
+  finally { submit.disabled = false; }
+});
+function publishTunnel(tunnel) {
+  const form = $("route-form");
+  form.closest("details").open = true;
+  form.elements.id.value = tunnel.id.slice(0, 56) + "-service";
+  form.elements.node.value = tunnel.entry;
+  form.elements.listen.value = "";
+  form.elements.protocol.value = tunnel.protocol;
+  form.elements.optimize.checked = true;
+  updateRouteCandidates();
+  for (const option of $("route-candidates").options) option.selected = option.value === tunnel.id;
+  form.scrollIntoView({behavior:"smooth"});
+  form.elements.listen.focus();
+  notice("Choose the public service listener, for example 0.0.0.0:8444.");
+}
+function updateServiceProtocols() {
+  const back = $("service-engine").value === "wildback";
+  for (const protocol of $("service-mappings").querySelectorAll("select")) {
+    for (const option of protocol.options) option.disabled = back && (option.value === "udp" || (option.value === "both" && $("service-carrier").value !== "tcp"));
+    if (protocol.selectedOptions[0]?.disabled) protocol.value = "tcp";
+  }
+}
+function updateServiceCarriers() {
+  const engine = $("service-engine").value;
+  $("service-carrier").replaceChildren(...carriers[engine].filter(c => !(engine === "wildpaqet" && c === "kcp") && c !== "native").map(c => new Option(c,c)));
+  $("service-pool").max = engine === "wildguard" ? 16 : 256;
+  if (Number($("service-pool").value) > Number($("service-pool").max)) $("service-pool").value = 2;
+  updateServiceProtocols();
+}
+function addServicePort() {
+  if ($("service-mappings").children.length >= 16) return;
+  const row = document.createElement("div"); row.className = "editor";
+  const port = document.createElement("input"); port.type = "number"; port.min = 1; port.max = 65535; port.required = true; port.name = "port"; port.placeholder = "8444";
+  const target = document.createElement("input"); target.name = "target"; target.required = true; target.placeholder = "127.0.0.1:443";
+  const protocol = document.createElement("select"); protocol.name = "protocol"; protocol.append(...["tcp","udp","both"].map(p => new Option(p,p)));
+  for (const [label, field] of [["Public port",port],["Exit target",target],["Protocol",protocol]]) {
+    const wrapper = document.createElement("label"); wrapper.textContent = label; wrapper.append(field); row.append(wrapper);
+  }
+  const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Remove port";
+  remove.addEventListener("click", () => { if ($("service-mappings").children.length > 1) row.remove(); });
+  row.append(remove); $("service-mappings").append(row); updateServiceProtocols();
+}
+function resetServiceForm() {
+  $("service-form").reset(); $("service-mappings").replaceChildren();
+  addServicePort(); updateServiceCarriers();
+}
+$("service-engine").addEventListener("change", updateServiceCarriers);
+$("service-carrier").addEventListener("change", updateServiceProtocols);
+$("add-service-port").addEventListener("click", addServicePort);
+resetServiceForm();
+$("service-form").addEventListener("submit", async event => {
+  event.preventDefault(); if (!token) return;
+  const form = new FormData(event.target), payload = Object.fromEntries(form);
+  payload.exits = form.getAll("exits");
+  payload.mappings = [...$("service-mappings").children].map(row => ({port:Number(row.querySelector('[name="port"]').value),target:row.querySelector('[name="target"]').value,protocol:row.querySelector('[name="protocol"]').value}));
+  for (const key of ["port","target","protocol"]) delete payload[key];
+  payload.pool = Number(payload.pool); payload.tunnel_port = Number(payload.tunnel_port);
+  payload.interval_seconds = Number(payload.interval_seconds); payload.optimize = form.has("optimize");
+  if (payload.exits.includes(payload.entry)) { notice("Choose exit locations different from the entry server."); return; }
+  const submit = event.target.querySelector('button[type="submit"]'); submit.disabled = true;
+  try { await api("/v1/services",token,payload); resetServiceForm(); await refresh(); notice("Service deployment queued. Verified paths will be published for each port."); }
+  catch (error) { notice(error.message); }
+  finally { submit.disabled = false; }
+});
+function renderServices(services, nodes, jobs, tunnels) {
+  const table = $("services"); table.replaceChildren();
+  const byID = new Map(tunnels.map(tunnel => [tunnel.id, tunnel]));
+  const byJob = new Map(jobs.map(job => [job.id, job]));
+  for (const service of services) for (const mapping of service.ports) {
+    const row = table.insertRow(); cell(row,service.id); cell(row,service.entry); cell(row,`${mapping.route.listen} · ${mapping.route.protocol}`); cell(row,mapping.target);
+    const locations = row.insertCell();
+    const candidates = mapping.route.candidates.map(candidate => byID.get(candidate.instance)).filter(Boolean);
+    for (const tunnel of candidates) {
+      const line = document.createElement("div"); line.textContent = `${tunnel.exit} · ${tunnel.engine} · ${tunnel.state}`;
+      if (tunnel.state === "failed") line.className = "failed";
+      locations.append(line);
+    }
+    const route = nodes.find(n => n.id === service.entry)?.routes?.find(r => r.id === mapping.route.id);
+    const job = byJob.get(mapping.route_job);
+    const status = route?.ready ? `Ready · ${route.active}` : mapping.error || job?.error || job?.state || mapping.state;
+    cell(row,status,route?.ready?"online":mapping.error||job?.state==="failed"?"failed":"muted");
+    const controls = row.insertCell(); controls.className = "actions";
+    if (route?.spec) actionButton(controls,"Manage route",()=>editRoute(route.spec));
+    else if (candidates.some(t => t.state === "active") && job?.state !== "pending") {
+      actionButton(controls,mapping.state === "provisioning" ? "Publish available" : "Publish verified",()=>editRoute({...mapping.route,candidates:candidates.filter(t => t.state === "active").map(t => ({instance:t.id}))}));
+    }
+  }
+  if (!services.length) emptyRow(table,7,"No multi-location services yet.");
+}
 function updateTunnelProtocol(){const protocol=$("tunnel-form").elements.protocol, back=$("engine").value==="wildback";for(const option of protocol.options)option.disabled=back&&(option.value==="udp"||(option.value==="both"&&$("carrier").value!=="tcp"));if(protocol.selectedOptions[0]?.disabled)protocol.value="tcp";}
 function updateCarriers(){const select=$("carrier");select.replaceChildren(...carriers[$("engine").value].map(c=>new Option(c,c)));$("pool").max=$("engine").value==="wildguard"?16:256;updateTunnelProtocol();}
 $("carrier").addEventListener("change",updateTunnelProtocol);

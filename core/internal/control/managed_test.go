@@ -13,6 +13,154 @@ import (
 	"time"
 )
 
+func TestPanelFirstManagedTunnel(t *testing.T) {
+	admin, entryToken, exitToken := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	probe := strings.Repeat("p", 32)
+	nodes := map[string]string{"entry": entryToken, "exit": exitToken}
+	profiles := map[string]NodeProfile{"entry": {TunnelHost: "192.0.2.10"}, "exit": {TunnelHost: "198.51.100.20", ProbePort: 25100, ProbeToken: probe}}
+	c, err := NewController(admin, nodes, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range nodes {
+		c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), Online: true, Engines: []Engine{WildPaqet, WildGuard, WildSpeed, WildBack}}
+	}
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+admin)
+		w := httptest.NewRecorder()
+		c.Handler().ServeHTTP(w, r)
+		return w
+	}
+	first := request("POST", "/v1/tunnels", `{"id":"first","entry":"entry","exit":"exit","engine":"wildguard","carrier":"tcp-tls","tunnel_port":7000,"target":"127.0.0.1:443","auto_setup":true}`)
+	if first.Code != http.StatusOK || strings.Contains(first.Body.String(), probe) {
+		t.Fatalf("managed create failed or leaked a secret: %d %s", first.Code, first.Body)
+	}
+	base := c.tunnels["first"]
+	if base.Settings.ExitHost != "198.51.100.20" || base.Settings.EntryForward == "" || base.Settings.EntryMetrics == "" || base.EntryDeployment.Probe.Token != probe || base.Settings.ProbeToken != "" {
+		t.Fatal("managed tunnel defaults were not applied privately")
+	}
+	conflict := request("POST", "/v1/tunnels", `{"id":"conflict","entry":"entry","exit":"exit","engine":"wildpaqet","carrier":"stealth","tunnel_port":7000,"target":"127.0.0.1:443","auto_setup":true}`)
+	if conflict.Code != http.StatusBadRequest {
+		t.Fatal("duplicate listener on the same host was accepted")
+	}
+	second := request("POST", "/v1/tunnels", `{"id":"reverse","entry":"entry","exit":"exit","engine":"wildback","carrier":"wss","tunnel_port":7000,"target":"127.0.0.1:443","auto_setup":true}`)
+	if second.Code != http.StatusOK {
+		t.Fatalf("reverse managed create failed: %s", second.Body)
+	}
+	reverse := c.tunnels["reverse"]
+	if reverse.Settings.EntryForward == base.Settings.EntryForward || reverse.Settings.ProbeForward == base.Settings.ProbeForward || reverse.Settings.EntryHost != "192.0.2.10" || reverse.Settings.Certificate != "/etc/wildcontrol/engine.crt" {
+		t.Fatal("reverse setup reused a port or missed TLS settings")
+	}
+	inventory := request("GET", "/v1/nodes", "")
+	if !strings.Contains(inventory.Body.String(), "198.51.100.20") || strings.Contains(inventory.Body.String(), probe) {
+		t.Fatal("node inventory leaked private probe configuration or missed its host")
+	}
+	base.State, base.CurrentJob = "active", ""
+	c.tunnels["first"] = base
+	route := request("POST", "/v1/routes", `{"id":"service","node":"entry","listen":"0.0.0.0:8444","protocol":"tcp","policy":"balanced","interval_seconds":60,"optimize":true,"candidates":[{"instance":"first"}]}`)
+	if route.Code != http.StatusOK {
+		t.Fatalf("single candidate route rejected: %s", route.Body)
+	}
+	profiles["exit"] = NodeProfile{TunnelHost: "198.51.100.20", ProbePort: 25100, ProbeToken: admin}
+	if _, err := NewController(admin, nodes, profiles); err == nil {
+		t.Fatal("reused admin credential accepted as a probe token")
+	}
+}
+
+func TestMultiLocationMultiPortService(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	nodes := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}
+	profiles := map[string]NodeProfile{
+		"entry": {TunnelHost: "entry.example.com", ReservedPorts: []int{80, 8443}},
+		"east":  {TunnelHost: "east.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("e", 32)},
+		"west":  {TunnelHost: "west.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("f", 32)},
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	c, err := NewPersistentController(admin, nodes, path, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	online := func(c *Controller) {
+		for id := range nodes {
+			c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), Online: true, Engines: []Engine{WildPaqet}}
+		}
+	}
+	online(c)
+	req := ServiceRequest{ID: "multi", Entry: "entry", Exits: []string{"east", "west"}, Engine: WildPaqet, Carrier: "stealth", Pool: 2, TunnelPort: 7100, Optimize: true, Mappings: []ServiceMapping{{Port: 8444, Target: "127.0.0.1:443", Protocol: "tcp"}, {Port: 8445, Target: "127.0.0.1:53", Protocol: "both"}}}
+	plan, _, err := c.planService(req)
+	if err != nil || len(c.tunnels) != 4 || len(c.jobs) != 4 || len(plan.Ports) != 2 {
+		t.Fatalf("service creation failed: %+v %v", plan, err)
+	}
+	for _, port := range plan.Ports {
+		if len(port.Route.Candidates) != 2 {
+			t.Fatal("missing location candidate")
+		}
+	}
+	conflict := req
+	conflict.ID, conflict.TunnelPort, conflict.Exits = "conflict", 7099, []string{"west", "east"}
+	conflict.Mappings = []ServiceMapping{{Port: 8446, Target: "127.0.0.1:443", Protocol: "tcp"}}
+	if _, _, err := c.planService(conflict); err == nil || len(c.tunnels) != 4 || len(c.jobs) != 4 || len(c.services) != 1 {
+		t.Fatal("conflicting batch was not rolled back atomically")
+	}
+	conflict.ID, conflict.TunnelPort, conflict.Mappings[0].Port = "reserved", 7200, 80
+	if _, _, err := c.planService(conflict); err == nil {
+		t.Fatal("ACME port accepted as service listener")
+	}
+	c, err = NewPersistentController(admin, nodes, path, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	online(c)
+	for id, tunnel := range c.tunnels {
+		job := c.jobs[tunnel.CurrentJob]
+		job.State, tunnel.State = "succeeded", "active"
+		if id == plan.Ports[0].Route.Candidates[1].Instance {
+			job.State, tunnel.State = "failed", "failed"
+		}
+		tunnel.CurrentJob, tunnel.EntryDeployment, job.Deployment = "", nil, nil
+		c.tunnels[id], c.jobs[job.ID] = tunnel, job
+	}
+	if err := c.reconcileServices(); err != nil {
+		t.Fatal(err)
+	}
+	for index, mapping := range c.services["multi"].Ports {
+		job := c.jobs[mapping.RouteJob]
+		if mapping.State != "publishing" || job.Route == nil || len(job.Route.Candidates) != index+1 {
+			t.Fatalf("wrong independently verified route: %+v %+v", mapping, job)
+		}
+	}
+	if err := c.reconcileServices(); err != nil || len(c.jobs) != 6 {
+		t.Fatal("service reconciliation created duplicate jobs")
+	}
+	manual := req
+	manual.ID, manual.TunnelPort = "available", 7300
+	manual.Mappings = []ServiceMapping{{Port: 8450, Target: "127.0.0.1:443", Protocol: "tcp"}}
+	partial, _, err := c.planService(manual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := partial.Ports[0].Route.Candidates[0]
+	tunnel := c.tunnels[first.Instance]
+	job := c.jobs[tunnel.CurrentJob]
+	job.State, tunnel.State, tunnel.CurrentJob, tunnel.EntryDeployment = "succeeded", "active", "", nil
+	c.tunnels[tunnel.ID], c.jobs[job.ID] = tunnel, job
+	spec := partial.Ports[0].Route
+	spec.Candidates = []RouteCandidate{first}
+	payload, _ := json.Marshal(spec)
+	r := httptest.NewRequest("POST", "/v1/routes", strings.NewReader(string(payload)))
+	r.Header.Set("Authorization", "Bearer "+admin)
+	w := httptest.NewRecorder()
+	c.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || c.services["available"].Ports[0].State != "publishing" {
+		t.Fatalf("manual publish of verified location failed: %s", w.Body)
+	}
+	created := len(c.jobs)
+	if err := c.reconcileServices(); err != nil || len(c.jobs) != created {
+		t.Fatal("manual publication was overwritten by automatic reconciliation")
+	}
+}
+
 func TestRouteFailoverAndOptimizerRollback(t *testing.T) {
 	bad := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "unready", 503) }))
 	defer bad.Close()

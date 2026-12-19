@@ -4,8 +4,8 @@
 
 **V4 multi-engine tunnel management, monitoring and measured failover**
 
-[![Version](https://img.shields.io/badge/version-4.0.0--rc.2-0B6E4F?style=for-the-badge)](./docs/V4-CONTROL.md)
-[![Core](https://img.shields.io/badge/core-v4.0.0--rc.2-1B4332?style=for-the-badge)](./core)
+[![Version](https://img.shields.io/badge/version-4.0.0--rc.3-0B6E4F?style=for-the-badge)](./docs/V4-CONTROL.md)
+[![Core](https://img.shields.io/badge/core-v4.0.0--rc.3-1B4332?style=for-the-badge)](./core)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 [![Platform](https://img.shields.io/badge/platform-Linux-2D6A4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
@@ -15,6 +15,14 @@
 <br/>
 
 ### V4 deployment and high availability
+
+**Easy installation and panel-first configuration** — run on a Linux management workstation or server with SSH access to the fleet:
+
+```bash
+bash <(curl -fsSL https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.3/easy-install-v4.sh)
+```
+
+The installer asks for the panel port, optional public domain, server addresses and SSH logins, discovers their architecture, installs all four engines, Controller, Agents and probes, obtains a public certificate when requested, and prepares a private fleet plan. Configure tunnels, multiple exit locations and service ports through the web panel afterwards. See the [easy installation guide](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration).
 
 Download the public bundle from [Releases](https://github.com/infowild/WildPaqet-Tunnel/releases). The [first two-server tunnel](docs/V4-AUTOMATION.md#first-tunnel-with-two-servers) uses the [starter inventory](deploy/examples/fleet-first-tunnel.json) and installs required target-server packages with `--dependencies`.
 

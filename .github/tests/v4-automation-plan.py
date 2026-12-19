@@ -18,6 +18,65 @@ spec.loader.exec_module(setup)
 
 
 class PlanTest(unittest.TestCase):
+    def test_easy_install_only_servers(self):
+        answers = iter(
+            [
+                "192.0.2.10",
+                "",
+                "",
+                "9443",
+                "panel.example.com",
+                "admin@example.com",
+                "198.51.100.20",
+                "",
+                "",
+                "",
+            ]
+        )
+        inventory = setup.easy_inventory(lambda _: next(answers))
+        self.assertEqual(len(inventory["hosts"]), 2)
+        self.assertTrue(inventory["easy_install"])
+        self.assertNotIn("tunnels", inventory)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, plan = (
+                pathlib.Path(tmp) / "inventory.json",
+                pathlib.Path(tmp) / "fleet",
+            )
+            setup.write(source, inventory)
+            setup.prepare(source, plan)
+            fleet = setup.load(plan / "fleet.json")
+            self.assertEqual(fleet["tunnels"], [])
+            self.assertEqual(fleet["routes"], [])
+            controller = setup.load(plan / "entry/controller.json")
+            self.assertEqual(controller["listen"], "0.0.0.0:9443")
+            self.assertEqual(
+                controller["certificate"], "/etc/wildcontrol/controller-acme.pem"
+            )
+            self.assertEqual(fleet["controllers"], ["https://panel.example.com:9443"])
+            self.assertEqual(
+                setup.load(plan / "entry/profile.json")["acme"]["domain"],
+                "panel.example.com",
+            )
+            self.assertEqual(
+                controller["node_profiles"]["entry"]["reserved_ports"], [9443, 80]
+            )
+            for node in ("entry", "exit"):
+                profile = controller["node_profiles"][node]
+                probe = setup.load(plan / node / "probe-server.json")
+                self.assertEqual(profile["probe_token"], probe["token"])
+                self.assertEqual(profile["probe_port"], 25100)
+                self.assertEqual(
+                    setup.load(plan / node / "agent.json")["health_listen"],
+                    "127.0.0.1:26000",
+                )
+        with mock.patch.object(
+            setup, "run", side_effect=["Linux x86_64", "Linux aarch64"]
+        ):
+            self.assertEqual(
+                setup.ssh_architectures(inventory["hosts"]),
+                {"entry": "linux/amd64", "exit": "linux/arm64"},
+            )
+
     def test_first_tunnel_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
             plan = pathlib.Path(tmp) / "first"

@@ -97,6 +97,7 @@ func (c *Controller) preparePoolTrial(input TunnelRequest) (TunnelRequest, *Rout
 	req.ExitMetrics = input.ExitMetrics
 	req.TrialRoute = input.TrialRoute
 	req.TrialBaseline = input.TrialBaseline
+	req.AutoSetup = input.AutoSetup
 	if req.TunnelPort == baseline.Settings.TunnelPort || req.EntryForward == baseline.Forward || req.ProbeForward == baseline.Settings.ProbeForward {
 		return input, nil, fmt.Errorf("trial must use independent ports")
 	}

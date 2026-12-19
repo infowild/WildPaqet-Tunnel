@@ -208,3 +208,34 @@ SCP uploads, extraction, remote checksum validation, cleanup and rejection of an
 unknown host key. Native AMD64 tests passed, and the RC2 WildControl and WildBack
 executables cross-compiled for ARM64. The release workflow includes equivalent
 ARM64 native package tests and gates V4 tag releases on their success.
+
+## RC3 panel-first setup, certificates and multi-location services
+
+The installer can provision an empty fleet with per-node peer addresses and
+probe credentials. Those profiles are validated at Controller startup and bound
+to the HA configuration fingerprint; probe credentials are omitted from
+inventory, public tunnel settings and job history. The Controller allocates
+internal listener ports and persists multi-port service batches before dispatch.
+Public service listeners are queued only for candidates that complete end-to-end
+verification, and existing management ports and pending service listeners are
+reserved against conflicting automatic deployments.
+
+Public panel HTTPS uses Certbot's HTTP-01 standalone issuance with a named
+certificate lineage, a private root-owned combined PEM readable by the Controller
+account, and a renewal hook limited to that lineage. The hook verifies the
+certificate chain, hostname and matching private key before atomic replacement;
+it restores the previous certificate if the Controller restart fails. The
+management service continues using normal HTTPS certificate verification.
+Actual public issuance requires the operator's registered DNS name to resolve to
+the intended Controller and its TCP 80 challenge endpoint to be reachable.
+
+The RC3 browser test submitted a single tunnel, a two-location, two-port service
+and a single-candidate publication job with no console errors or warnings. A
+three-host isolated Linux network exercised empty-fleet installation and actual
+automatic configuration of all four engines, including WildBack WSS. It then
+published multiple independently verified TCP/UDP service ports and confirmed
+location failover on one port while the other remained usable. A separate
+isolated certificate fixture tested initial deployment, trust and hostname
+verification, key permissions, renewal replacement and rejection of a wrong
+domain using real certificates from a simulated issuer. Production ACME issuance
+and WAN performance remain target-site acceptance checks.

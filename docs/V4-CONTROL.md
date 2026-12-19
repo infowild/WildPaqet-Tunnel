@@ -1,5 +1,16 @@
 # WildPaqet V4 control plane
 
+For a fresh fleet, the [easy installer](V4-AUTOMATION.md#easy-installation-and-panel-first-configuration)
+registers managed node profiles, certificate paths and private probe credentials
+with the Controller. The panel's **Create tunnel using installed servers** form
+selects the engine, carrier, peers, service target and connection port; the
+Controller allocates loopback forward and metrics ports and prepares the matched
+native configuration. Probe credentials remain private. Once verified, **Publish
+service** configures a stable listener with one candidate or more; additional
+verified candidates enable failover and optimization. The advanced native form
+remains available for separately enrolled nodes and custom port or certificate
+configurations.
+
 For redundant Controllers, entry groups, production packaging and migration,
 see [high availability and deployment](V4-HA.md). The standalone configuration
 below remains available for smaller deployments and isolated testing.
@@ -202,7 +213,7 @@ selected candidate when the live route policy permits it.
 
 ## Multi-server failover and automatic optimization
 
-Create at least two verified tunnels on one entry node with independent
+Create at least one verified tunnel on an entry node. For failover, use two or more independent
 loopback service forwards that reach the same logical service. They may point
 to different exits or use different carriers, engines and pool profiles. Create
 a stable route listener from the panel and select TCP, UDP or both. A route can

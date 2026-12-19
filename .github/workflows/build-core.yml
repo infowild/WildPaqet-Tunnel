@@ -86,6 +86,10 @@ jobs:
       - name: Validate fleet installation plans
         run: python3 .github/tests/v4-automation-plan.py
 
+      - name: Validate panel certificate hook and renewal
+        if: github.ref == 'refs/heads/wild-paqet-v4' || startsWith(github.ref, 'refs/tags/core-v4')
+        run: sudo unshare --mount --net --propagation private bash .github/tests/v4-acme.sh
+
       - name: Scan reachable Go vulnerabilities
         working-directory: core
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
@@ -307,6 +311,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        if: startsWith(github.ref, 'refs/tags/core-v4')
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -329,6 +335,13 @@ jobs:
           path: ./dist
           pattern: wildpaqet-v4-linux-*
           merge-multiple: true
+
+      - name: Prepare easy installer asset
+        if: startsWith(github.ref, 'refs/tags/core-v4')
+        run: |
+          install -m 0755 scripts/easy-install-v4.sh dist/easy-install-v4.sh
+          cd dist
+          sha256sum easy-install-v4.sh > easy-install-v4.sh.sha256
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

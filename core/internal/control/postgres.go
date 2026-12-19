@@ -32,22 +32,25 @@ type SharedController struct {
 	cluster     string
 	admin       string
 	nodes       map[string]string
+	profiles    map[string]NodeProfile
 	fingerprint [32]byte
 	static      http.Handler
 	slots       chan struct{}
 }
 
-func CredentialFingerprint(admin string, nodes map[string]string) ([32]byte, error) {
-	if _, err := NewController(admin, nodes); err != nil {
+func CredentialFingerprint(admin string, nodes map[string]string, profiles ...map[string]NodeProfile) ([32]byte, error) {
+	c, err := NewController(admin, nodes, profiles...)
+	if err != nil {
 		return [32]byte{}, err
 	}
 	if nodes == nil {
 		nodes = map[string]string{}
 	}
 	data, err := json.Marshal(struct {
-		Admin string            `json:"admin"`
-		Nodes map[string]string `json:"nodes"`
-	}{admin, nodes})
+		Admin    string                 `json:"admin"`
+		Nodes    map[string]string      `json:"nodes"`
+		Profiles map[string]NodeProfile `json:"profiles,omitempty"`
+	}{admin, nodes, c.profiles})
 	return sha256.Sum256(data), err
 }
 
@@ -96,15 +99,15 @@ func (c DatabaseConfig) Validate() error {
 
 // NewSharedController never serves requests from a local snapshot when the
 // database is unavailable. PostgreSQL must be provisioned with schema.sql.
-func NewSharedController(ctx context.Context, cfg DatabaseConfig, admin string, nodes map[string]string) (*SharedController, error) {
+func NewSharedController(ctx context.Context, cfg DatabaseConfig, admin string, nodes map[string]string, profiles ...map[string]NodeProfile) (*SharedController, error) {
 	if !validID(cfg.Cluster) {
 		return nil, fmt.Errorf("invalid database cluster ID")
 	}
-	initial, err := NewController(admin, nodes)
+	initial, err := NewController(admin, nodes, profiles...)
 	if err != nil {
 		return nil, err
 	}
-	fingerprint, err := CredentialFingerprint(admin, nodes)
+	fingerprint, err := CredentialFingerprint(admin, nodes, profiles...)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +119,7 @@ func NewSharedController(ctx context.Context, cfg DatabaseConfig, admin string, 
 	if err != nil {
 		return nil, fmt.Errorf("could not create database pool")
 	}
-	s := &SharedController{pool: pool, cluster: cfg.Cluster, admin: admin, nodes: nodes, fingerprint: fingerprint, static: initial.Handler(), slots: make(chan struct{}, 32)}
+	s := &SharedController{pool: pool, cluster: cfg.Cluster, admin: admin, nodes: nodes, profiles: initial.profiles, fingerprint: fingerprint, static: initial.Handler(), slots: make(chan struct{}, 32)}
 	if cfg.BootstrapStateFile != "" {
 		data, err := os.ReadFile(cfg.BootstrapStateFile)
 		if err != nil || initial.restoreState(data) != nil {
@@ -255,7 +258,7 @@ func (s *SharedController) serveTransaction(ctx context.Context, w http.Response
 	if err := tx.QueryRow(ctx, query, s.cluster).Scan(&fingerprint, &document); err != nil || subtle.ConstantTimeCompare(fingerprint, s.fingerprint[:]) != 1 {
 		return fmt.Errorf("invalid shared state")
 	}
-	c, err := NewController(s.admin, s.nodes)
+	c, err := NewController(s.admin, s.nodes, s.profiles)
 	if err != nil {
 		return err
 	}

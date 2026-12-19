@@ -19,6 +19,7 @@ import (
 // configuration is accepted as a matched pair for carriers needing NIC-specific
 // settings. Generated configs support the mainstream authenticated carriers.
 type TunnelRequest struct {
+	AutoSetup     bool   `json:"auto_setup,omitempty"`
 	ID            string `json:"id"`
 	Entry         string `json:"entry"`
 	Exit          string `json:"exit"`

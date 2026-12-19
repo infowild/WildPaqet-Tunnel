@@ -21,13 +21,14 @@ import (
 )
 
 type controllerConfig struct {
-	Listen      string                  `json:"listen"`
-	Certificate string                  `json:"certificate"`
-	Key         string                  `json:"key"`
-	AdminToken  string                  `json:"admin_token"`
-	Nodes       map[string]string       `json:"nodes"`
-	StateFile   string                  `json:"state_file"`
-	Database    *control.DatabaseConfig `json:"database,omitempty"`
+	Listen       string                         `json:"listen"`
+	Certificate  string                         `json:"certificate"`
+	Key          string                         `json:"key"`
+	AdminToken   string                         `json:"admin_token"`
+	Nodes        map[string]string              `json:"nodes"`
+	NodeProfiles map[string]control.NodeProfile `json:"node_profiles,omitempty"`
+	StateFile    string                         `json:"state_file"`
+	Database     *control.DatabaseConfig        `json:"database,omitempty"`
 }
 
 type probeServerConfig struct {
@@ -53,7 +54,7 @@ func (cfg controllerConfig) validate() error {
 	if err := validateHTTPS(cfg.Listen, cfg.Certificate, cfg.Key); err != nil {
 		return err
 	}
-	if _, err := control.CredentialFingerprint(cfg.AdminToken, cfg.Nodes); err != nil {
+	if _, err := control.CredentialFingerprint(cfg.AdminToken, cfg.Nodes, cfg.NodeProfiles); err != nil {
 		return err
 	}
 	if cfg.Database != nil {
@@ -116,7 +117,7 @@ func readConfig(path string, dst any) error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
-		fmt.Println("WildControl v4.0.0-rc.2")
+		fmt.Println("WildControl v4.0.0-rc.3")
 		return
 	}
 	if len(os.Args) < 2 {
@@ -200,7 +201,7 @@ func run(ctx context.Context, mode, path string) error {
 		var handler http.Handler
 		if cfg.Database != nil {
 			startup, cancel := context.WithTimeout(ctx, 15*time.Second)
-			shared, err := control.NewSharedController(startup, *cfg.Database, cfg.AdminToken, cfg.Nodes)
+			shared, err := control.NewSharedController(startup, *cfg.Database, cfg.AdminToken, cfg.Nodes, cfg.NodeProfiles)
 			cancel()
 			if err != nil {
 				return err
@@ -208,7 +209,7 @@ func run(ctx context.Context, mode, path string) error {
 			defer shared.Close()
 			handler = shared
 		} else {
-			c, err := control.NewPersistentController(cfg.AdminToken, cfg.Nodes, cfg.StateFile)
+			c, err := control.NewPersistentController(cfg.AdminToken, cfg.Nodes, cfg.StateFile, cfg.NodeProfiles)
 			if err != nil {
 				return err
 			}
@@ -230,7 +231,7 @@ func run(ctx context.Context, mode, path string) error {
 		if err := readConfig(path, &cfg); err != nil {
 			return fmt.Errorf("read controller configuration: %w", err)
 		}
-		hash, err := control.CredentialFingerprint(cfg.AdminToken, cfg.Nodes)
+		hash, err := control.CredentialFingerprint(cfg.AdminToken, cfg.Nodes, cfg.NodeProfiles)
 		if err != nil {
 			return err
 		}

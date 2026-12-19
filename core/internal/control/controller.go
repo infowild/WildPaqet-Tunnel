@@ -45,21 +45,24 @@ type Report struct {
 }
 
 type NodeStatus struct {
-	ID            string           `json:"id"`
-	LastSeen      time.Time        `json:"last_seen"`
-	Online        bool             `json:"online"`
-	Instances     []InstanceStatus `json:"instances"`
-	Engines       []Engine         `json:"engines,omitempty"`
-	Routes        []RouteStatus    `json:"routes,omitempty"`
-	Resources     *NodeResources   `json:"resources,omitempty"`
-	PanelEnrolled bool             `json:"panel_enrolled"`
-	EntryHealth   bool             `json:"entry_health,omitempty"`
+	ID              string           `json:"id"`
+	LastSeen        time.Time        `json:"last_seen"`
+	Online          bool             `json:"online"`
+	Instances       []InstanceStatus `json:"instances"`
+	Engines         []Engine         `json:"engines,omitempty"`
+	Routes          []RouteStatus    `json:"routes,omitempty"`
+	Resources       *NodeResources   `json:"resources,omitempty"`
+	PanelEnrolled   bool             `json:"panel_enrolled"`
+	EntryHealth     bool             `json:"entry_health,omitempty"`
+	TunnelHost      string           `json:"tunnel_host,omitempty"`
+	ProbeConfigured bool             `json:"probe_configured,omitempty"`
 }
 
 type Controller struct {
 	mu          sync.Mutex
 	admin       string
 	tokens      map[string]string
+	profiles    map[string]NodeProfile
 	enrolled    map[string]string
 	revoked     map[string]bool
 	nodes       map[string]NodeStatus
@@ -67,6 +70,7 @@ type Controller struct {
 	tunnels     map[string]Tunnel
 	metrics     map[string]map[string][]MetricSample
 	entryGroups map[string]EntryGroup
+	services    map[string]ServicePlan
 	statePath   string
 }
 
@@ -78,13 +82,14 @@ type controllerState struct {
 	Nodes       map[string]NodeStatus                `json:"nodes,omitempty"`
 	Metrics     map[string]map[string][]MetricSample `json:"metrics,omitempty"`
 	EntryGroups map[string]EntryGroup                `json:"entry_groups,omitempty"`
+	Services    map[string]ServicePlan               `json:"services,omitempty"`
 }
 
-func NewController(admin string, nodes map[string]string) (*Controller, error) {
+func NewController(admin string, nodes map[string]string, profiles ...map[string]NodeProfile) (*Controller, error) {
 	if !validCredential(admin) {
 		return nil, fmt.Errorf("admin and node credentials must contain at least 32 characters")
 	}
-	c := &Controller{admin: admin, tokens: make(map[string]string), enrolled: make(map[string]string), revoked: make(map[string]bool), nodes: make(map[string]NodeStatus), jobs: make(map[string]Job), tunnels: make(map[string]Tunnel), metrics: make(map[string]map[string][]MetricSample), entryGroups: make(map[string]EntryGroup)}
+	c := &Controller{admin: admin, tokens: make(map[string]string), enrolled: make(map[string]string), revoked: make(map[string]bool), nodes: make(map[string]NodeStatus), jobs: make(map[string]Job), tunnels: make(map[string]Tunnel), metrics: make(map[string]map[string][]MetricSample), entryGroups: make(map[string]EntryGroup), services: make(map[string]ServicePlan)}
 	seen := map[string]bool{admin: true}
 	for id, token := range nodes {
 		if !validID(id) || !validCredential(token) || seen[token] {
@@ -93,6 +98,21 @@ func NewController(admin string, nodes map[string]string) (*Controller, error) {
 		seen[token] = true
 		c.tokens[id] = token
 		c.nodes[id] = NodeStatus{ID: id}
+	}
+	if len(profiles) > 1 {
+		return nil, fmt.Errorf("one node profile map is required")
+	}
+	if len(profiles) == 1 {
+		c.profiles = make(map[string]NodeProfile, len(profiles[0]))
+		for id, profile := range profiles[0] {
+			if c.tokens[id] == "" || !validProfile(profile) || (profile.ProbeToken != "" && seen[profile.ProbeToken]) {
+				return nil, fmt.Errorf("invalid or duplicate managed node profile")
+			}
+			if profile.ProbeToken != "" {
+				seen[profile.ProbeToken] = true
+			}
+			c.profiles[id] = profile
+		}
 	}
 	return c, nil
 }
@@ -111,8 +131,8 @@ func validCredential(token string) bool {
 
 // NewPersistentController restores queued and completed operations before
 // accepting agent traffic. Inventory is refreshed by agent heartbeats.
-func NewPersistentController(admin string, nodes map[string]string, path string) (*Controller, error) {
-	c, err := NewController(admin, nodes)
+func NewPersistentController(admin string, nodes map[string]string, path string, profiles ...map[string]NodeProfile) (*Controller, error) {
+	c, err := NewController(admin, nodes, profiles...)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +170,9 @@ func (c *Controller) restoreState(data []byte) error {
 		}
 		if saved.EntryGroups != nil {
 			c.entryGroups = saved.EntryGroups
+		}
+		if saved.Services != nil {
+			c.services = saved.Services
 		}
 		for id, digest := range saved.Enrolled {
 			raw, err := hex.DecodeString(digest)
@@ -200,7 +223,7 @@ func (c *Controller) restoreState(data []byte) error {
 }
 
 func (c *Controller) marshalState(shared bool) ([]byte, error) {
-	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, EntryGroups: c.entryGroups}
+	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, EntryGroups: c.entryGroups, Services: c.services}
 	if shared {
 		state.Nodes, state.Metrics = c.nodes, c.metrics
 	}
@@ -266,6 +289,8 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tunnels/{id}/action", c.adminOnly(c.tunnelAction))
 	mux.HandleFunc("POST /v1/routes", c.adminOnly(c.createRoute))
 	mux.HandleFunc("POST /v1/routes/{id}/remove", c.adminOnly(c.removeRoute))
+	mux.HandleFunc("GET /v1/services", c.adminOnly(c.listServices))
+	mux.HandleFunc("POST /v1/services", c.adminOnly(c.createService))
 	mux.HandleFunc("GET /v1/entry-groups", c.adminOnly(c.listEntryGroups))
 	mux.HandleFunc("POST /v1/entry-groups", c.adminOnly(c.createEntryGroup))
 	mux.HandleFunc("POST /v1/entry-groups/{id}/remove", c.adminOnly(c.removeEntryGroup))
@@ -388,6 +413,10 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	c.recordMetrics(id, report.Instances, now)
 	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources, EntryHealth: report.EntryHealth}
+	if err := c.reconcileServices(); err != nil {
+		http.Error(w, "could not persist service route", 500)
+		return
+	}
 	for _, job := range c.jobs {
 		if job.Node == id && job.State == "pending" {
 			respond(w, &job)
@@ -404,6 +433,8 @@ func (c *Controller) inventory(w http.ResponseWriter, r *http.Request) {
 	for _, node := range c.nodes {
 		node.Online = !node.LastSeen.IsZero() && time.Since(node.LastSeen) < time.Minute
 		node.PanelEnrolled = c.enrolled[node.ID] != ""
+		node.TunnelHost = c.profiles[node.ID].TunnelHost
+		node.ProbeConfigured = c.profiles[node.ID].ProbeToken != ""
 		nodes = append(nodes, node)
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })

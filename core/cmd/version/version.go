@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	Version   = "v4.0.0-rc.2"
+	Version   = "v4.0.0-rc.3"
 	GitCommit = "unknown"
 	GitTag    = "unknown"
 	BuildTime = "unknown"

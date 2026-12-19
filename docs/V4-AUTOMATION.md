@@ -30,6 +30,77 @@ waits for authenticated path verification and HA readiness.
 
 ## Prepare and deploy
 
+### Easy installation and panel-first configuration
+
+On a Linux management workstation or server that can connect to the target
+servers over SSH, run:
+
+```sh
+bash <(curl -fsSL https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.3/easy-install-v4.sh)
+```
+
+The wizard asks for the first server's IP or DNS name, SSH login, node name,
+web panel HTTPS port and optional public panel domain, then the additional
+server addresses. For a public domain it also asks for the Let's Encrypt account
+email and obtains a trusted certificate with Certbot using HTTP-01 on TCP 80.
+Point the domain's public IPv4 DNS record to the Controller and permit inbound TCP 80
+before installation. The installer enables certificate renewal and installs a
+restricted deployment hook. Port 80 is reserved on that Controller for renewal.
+The first server gets the Controller,
+Agent and HTTPS probe roles. Other servers get Agent and probe roles. Each node
+can be selected as entry or exit in the panel. If SSH keys have not been set up,
+the wizard offers interactive `ssh-copy-id`; verify the host fingerprint with
+your provider before accepting it. Root login or passwordless sudo is required.
+
+The installer detects every server architecture, downloads the appropriate
+public release assets, checks their hashes, retrieves the two official upstream
+engines, and installs the runtime packages, services, per-host TLS certificates
+and private probe credentials. It creates no tunnel, route or public service
+listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
+Run the same command to resume installation using that plan. Pass a different
+directory as the single script argument to install a different fleet.
+
+After the nodes are online:
+
+1. If private CA mode was selected, import `wildpaqet-fleet/ca/ca.crt` into the management browser's trust store. A public Let's Encrypt domain uses normal browser trust.
+2. Open the printed Controller HTTPS URL at the chosen port and connect using `admin_token`
+   from the private `wildpaqet-fleet/fleet.json` file.
+3. Expand **Create tunnel using installed servers**. Choose the entry and exit,
+   engine, carrier, connection port, pool, service destination and protocol.
+   The Controller uses the installed profiles for peer addresses, certificates,
+   authenticated probes and allocation of internal loopback ports.
+4. After the tunnel state is `active`, select **Publish service** and enter a
+   public listener such as `0.0.0.0:8444`. Create the route. It can start with one
+   verified tunnel; add more verified candidates from the panel to enable
+   failover and measured optimization. The underlying service on the exit must
+   already be listening at the chosen destination.
+
+For multi-location and multi-port service setup, select **Create a service with
+multiple exits and ports**. Select one entry, up to eight exit locations, the
+engine, carrier, first native connection port and each public port/destination
+mapping. A single submission creates independent managed candidates for every
+selected exit and mapping. The Controller persists the batch, schedules its
+native deployments, and publishes each public route when its candidates finish
+verification. A failed location remains visible; verified locations can serve
+the port. The existing service route and tunnel tables provide lifecycle and
+candidate editing. Use **Publish available** if a location is still provisioning
+or unreachable and at least one verified candidate is already available. The
+route can be expanded later. Each native pair uses a separate connection port beginning
+at the selected first port; allow the requested range at the listening peer(s).
+
+Permit the chosen Controller HTTPS port only from intended administrators and Agents, the
+chosen connection port on the native listening peer, and the published service
+port for intended clients. WildBack listens on the entry; the other generated
+carriers normally listen on the exit. The installer leaves the site's firewall
+and provider ACL policy under the operator's control.
+
+The easy wizard provisions one Controller without a database. Redundant
+Controllers, VRRP and provider load balancers use the advanced inventory-driven
+workflow below. Existing RC2 fleets require a planned migration before installing
+a new executable set; an easy install of a new fleet needs no RC2 configuration.
+
+### Download and complete a public bundle manually
+
 Build or obtain the archive for the target architecture. `package-v4-linux.sh`
 builds for the current Linux architecture. A mixed architecture fleet can
 provide one archive per architecture using `--extra-archive`.

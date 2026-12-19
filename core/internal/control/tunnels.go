@@ -43,55 +43,11 @@ func (c *Controller) createTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var trialSpec *RouteSpec
-	if req.TrialRoute != "" || req.TrialBaseline != "" {
-		var err error
-		req, trialSpec, err = c.preparePoolTrial(req)
-		if err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-	}
-	entry, exit, err := RenderPair(req)
+	t, job, status, err := c.planTunnel(req)
 	if err != nil {
-		http.Error(w, err.Error(), 400)
+		http.Error(w, err.Error(), status)
 		return
 	}
-	if _, ok := c.tunnels[req.ID]; ok {
-		http.Error(w, "tunnel ID already exists; use a new revision ID", 409)
-		return
-	}
-	for _, id := range []string{req.Entry, req.Exit} {
-		node, ok := c.nodes[id]
-		if !ok || node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute {
-			http.Error(w, "node unavailable", 409)
-			return
-		}
-		supports := false
-		for _, engine := range node.Engines {
-			if engine == req.Engine {
-				supports = true
-			}
-		}
-		if !supports {
-			http.Error(w, "node does not advertise this managed engine", 409)
-			return
-		}
-		for _, instance := range node.Instances {
-			if instance.ID == req.ID {
-				http.Error(w, "instance ID already in use", 409)
-				return
-			}
-		}
-	}
-	job, err := c.newJob(req.Exit, req.ID, "deploy", req.ID, &exit)
-	if err != nil {
-		http.Error(w, "cannot allocate job", 500)
-		return
-	}
-	public := req
-	public.ProbeToken, public.EntryConfig, public.ExitConfig = "", "", ""
-	t := Tunnel{ID: req.ID, Entry: req.Entry, Exit: req.Exit, Engine: req.Engine, Carrier: req.Carrier, Forward: req.EntryForward, Target: req.Target, Protocol: req.Protocol, State: "deploying_exit", CurrentJob: job.ID, EntryDeployment: &entry, Settings: &public, TrialSpec: trialSpec, Advanced: req.EntryConfig != ""}
 	c.tunnels[t.ID] = t
 	c.jobs[job.ID] = job
 	if err := c.saveJobs(); err != nil {
@@ -102,6 +58,72 @@ func (c *Controller) createTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	t.EntryDeployment = nil
 	respond(w, t)
+}
+
+// planTunnel validates a prospective native pair without persisting state.
+// The caller holds the controller lock and reserves the result before another
+// pair is planned, so a service batch can commit all its work atomically.
+func (c *Controller) planTunnel(req TunnelRequest) (Tunnel, Job, int, error) {
+	if req.AutoSetup {
+		var err error
+		req, err = c.managedTunnelRequest(req)
+		if err != nil {
+			return Tunnel{}, Job{}, 400, err
+		}
+	}
+	var trialSpec *RouteSpec
+	if req.TrialRoute != "" || req.TrialBaseline != "" {
+		var err error
+		req, trialSpec, err = c.preparePoolTrial(req)
+		if err != nil {
+			return Tunnel{}, Job{}, 400, err
+		}
+	}
+	entry, exit, err := RenderPair(req)
+	if err != nil {
+		return Tunnel{}, Job{}, 400, err
+	}
+	if _, ok := c.tunnels[req.ID]; ok {
+		return Tunnel{}, Job{}, 409, fmt.Errorf("tunnel ID already exists; use a new revision ID")
+	}
+	for _, id := range []string{req.Entry, req.Exit} {
+		node, ok := c.nodes[id]
+		if !ok || node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute {
+			return Tunnel{}, Job{}, 409, fmt.Errorf("node unavailable: %s", id)
+		}
+		supports := false
+		for _, engine := range node.Engines {
+			if engine == req.Engine {
+				supports = true
+			}
+		}
+		if !supports {
+			return Tunnel{}, Job{}, 409, fmt.Errorf("node %s does not advertise this managed engine", id)
+		}
+		instances := make(map[string]bool)
+		for _, instance := range node.Instances {
+			if instance.ID == req.ID {
+				return Tunnel{}, Job{}, 409, fmt.Errorf("instance ID already in use")
+			}
+			instances[instance.ID] = true
+		}
+		for _, tunnel := range c.tunnels {
+			if tunnel.State != "removed" && (tunnel.Entry == id || tunnel.Exit == id) {
+				instances[tunnel.ID] = true
+			}
+		}
+		if len(instances) >= 256 {
+			return Tunnel{}, Job{}, 409, fmt.Errorf("node %s has reached its managed instance limit", id)
+		}
+	}
+	job, err := c.newJob(req.Exit, req.ID, "deploy", req.ID, &exit)
+	if err != nil {
+		return Tunnel{}, Job{}, 500, fmt.Errorf("cannot allocate job")
+	}
+	public := req
+	public.ProbeToken, public.EntryConfig, public.ExitConfig = "", "", ""
+	t := Tunnel{ID: req.ID, Entry: req.Entry, Exit: req.Exit, Engine: req.Engine, Carrier: req.Carrier, Forward: req.EntryForward, Target: req.Target, Protocol: req.Protocol, State: "deploying_exit", CurrentJob: job.ID, EntryDeployment: &entry, Settings: &public, TrialSpec: trialSpec, Advanced: req.EntryConfig != ""}
+	return t, job, 200, nil
 }
 
 func (c *Controller) listTunnels(w http.ResponseWriter, r *http.Request) {
@@ -123,14 +145,38 @@ func (c *Controller) createRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var serviceID string
+	var servicePort int
+	var oldService ServicePlan
+	for id, service := range c.services {
+		for index, mapping := range service.Ports {
+			if mapping.State == "provisioning" && service.Entry == spec.Node && mapping.Route.ID == spec.ID {
+				if spec.Listen != mapping.Route.Listen || spec.Protocol != mapping.Route.Protocol {
+					http.Error(w, "use the requested service listener and protocol to publish available locations", 409)
+					return
+				}
+				serviceID, servicePort, oldService = id, index, service
+			}
+		}
+	}
 	job, status, err := c.planRoute(spec)
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
 	}
 	c.jobs[job.ID] = job
+	if serviceID != "" {
+		updated := oldService
+		updated.Ports = append([]ServicePortPlan(nil), oldService.Ports...)
+		updated.Ports[servicePort].State = "publishing"
+		updated.Ports[servicePort].RouteJob = job.ID
+		c.services[serviceID] = updated
+	}
 	if err := c.saveJobs(); err != nil {
 		delete(c.jobs, job.ID)
+		if serviceID != "" {
+			c.services[serviceID] = oldService
+		}
 		http.Error(w, "could not persist route", 500)
 		return
 	}
@@ -142,6 +188,25 @@ func (c *Controller) createRoute(w http.ResponseWriter, r *http.Request) {
 func (c *Controller) planRoute(spec RouteSpec) (Job, int, error) {
 	if spec.Protocol == "" {
 		spec.Protocol = "tcp"
+	}
+	ids := c.routeIDs(spec.Node)
+	if !ids[spec.ID] && len(ids) >= 128 {
+		return Job{}, 409, fmt.Errorf("entry has reached its service route limit")
+	}
+	if _, port, err := splitEndpoint(spec.Listen); err == nil {
+		for _, reserved := range c.profiles[spec.Node].ReservedPorts {
+			if port == reserved {
+				return Job{}, 409, fmt.Errorf("listener port is reserved for server management or certificate renewal")
+			}
+		}
+		for _, service := range c.services {
+			for _, mapping := range service.Ports {
+				_, reserved, _ := splitEndpoint(mapping.Route.Listen)
+				if mapping.State == "provisioning" && service.Entry == spec.Node && reserved == port && mapping.Route.ID != spec.ID {
+					return Job{}, 409, fmt.Errorf("listener port is reserved by a provisioning service")
+				}
+			}
+		}
 	}
 	for _, t := range c.tunnels {
 		if t.TrialSpec != nil && t.TrialSpec.Node == spec.Node && t.TrialSpec.ID == spec.ID && t.CurrentJob != "" {

@@ -112,6 +112,10 @@ func (c *Controller) createEntryGroup(w http.ResponseWriter, r *http.Request) {
 	group := EntryGroup{ID: req.ID, Listen: req.Listen, Protocol: req.Protocol, Jobs: make(map[string]string), UpdatedAt: time.Now().UTC()}
 	seen := make(map[string]bool)
 	for _, member := range req.Members {
+		if len(member.Candidates) < 2 {
+			http.Error(w, "each redundant entry requires at least two verified candidates", 400)
+			return
+		}
 		if !validID(member.Node) || seen[member.Node] || !c.nodes[member.Node].EntryHealth {
 			http.Error(w, "entry members must be distinct nodes with local health enabled", 409)
 			return

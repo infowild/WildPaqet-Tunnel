@@ -27,6 +27,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 ETC = pathlib.Path("/etc/wildcontrol")
 BIN = "/usr/local/libexec/wildpaqet"
 ENGINES = ("wildpaqet", "wildguard", "wildspeed", "wildback")
+SSH_FLAGS = (
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ConnectTimeout=10",
+)
 RUNTIME_PACKAGES = (
     "python3",
     "ca-certificates",
@@ -75,11 +83,48 @@ def identity(value):
     return value
 
 
+def ssh_target(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"(?:[A-Za-z_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9_.-]*", value
+    ):
+        raise ValueError("invalid SSH target (use user@host or an SSH alias)")
+    return value
+
+
 def host(value):
     if not isinstance(value, str) or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", value
     ):
         raise ValueError("use an IPv4 address or DNS hostname")
+    return value
+
+
+def panel_domain(value):
+    value = host(value).lower().rstrip(".")
+    labels = value.split(".")
+    if (
+        len(labels) < 2
+        or len(value) > 240
+        or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in labels
+        )
+    ):
+        raise ValueError(
+            "public panel requires a DNS hostname, such as panel.example.com"
+        )
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    raise ValueError("public panel certificate requires a DNS hostname")
+
+
+def acme_email(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[^\s@]+@[^\s@]+\.[^\s@]+", value
+    ):
+        raise ValueError("enter a valid ACME account email address")
     return value
 
 
@@ -194,8 +239,8 @@ def validate_topology(hosts, tunnels, groups, routes, cp, pp):
         reserve(node, spec["listen"], protocol)
         candidates = spec["candidates"]
         ids = [c["instance"] for c in candidates]
-        if not 2 <= len(ids) <= 8 or len(ids) != len(set(ids)):
-            raise ValueError("route requires two to eight distinct candidates")
+        if not 1 <= len(ids) <= 8 or len(ids) != len(set(ids)):
+            raise ValueError("route requires one to eight distinct candidates")
         for identifier in ids:
             t = by_tunnel.get(identifier)
             if not t or t["entry"] != node or t["protocol"] not in (protocol, "both"):
@@ -362,6 +407,14 @@ def prepare(inventory_path, output):
         port(inventory.get("controller_port", 8443)),
         port(inventory.get("probe_port", 25100)),
     )
+    public_domain = None
+    if inventory.get("panel_domain"):
+        if len(controllers) != 1 or any("lb" in n["roles"] for n in hosts) or cp == 80:
+            raise ValueError(
+                "standalone public panel needs one Controller, no management LB and an HTTPS port other than 80"
+            )
+        public_domain = panel_domain(inventory["panel_domain"])
+        public_email = acme_email(inventory["panel_email"])
     database = inventory.get("database")
     if database:
         database = dict(database)
@@ -386,10 +439,22 @@ def prepare(inventory_path, output):
             url._replace(query=urllib.parse.urlencode(query))
         )
         database["cluster"] = cluster
-    urls = [f"https://{n['address']}:{cp}" for n in controllers]
+    urls = [f"https://{public_domain or n['address']}:{cp}" for n in controllers]
     admin = secrets.token_hex(32)
     nodes = {n["id"]: secrets.token_hex(32) for n in hosts if "agent" in n["roles"]}
     probes = {n["id"]: secrets.token_hex(32) for n in hosts if "probe" in n["roles"]}
+    profiles = {}
+    for n in hosts:
+        if "agent" in n["roles"]:
+            profile = {"tunnel_host": n.get("tunnel_host", n["address"])}
+            if n["id"] in probes:
+                profile.update(probe_port=pp, probe_token=probes[n["id"]])
+            reserved = [cp] if "controller" in n["roles"] else []
+            if public_domain and "controller" in n["roles"]:
+                reserved.append(80)
+            if reserved:
+                profile["reserved_ports"] = reserved
+            profiles[n["id"]] = profile
     tunnels = []
     seen = set()
     for request in inventory.get("tunnels", []):
@@ -481,22 +546,30 @@ def prepare(inventory_path, output):
             "cluster": cluster,
             "roles": roles,
             "vrrp": node.get("vrrp", []),
-            "controller_url": f"https://{node['address']}:{cp}",
+            "controller_url": f"https://{public_domain or node['address']}:{cp}",
         }
         if "controller" in roles:
-            cert(
-                directory,
-                "controller",
-                node["address"],
-                ca,
-                [name + ".wildcontrol.internal"],
-            )
+            if public_domain:
+                profile["acme"] = {"domain": public_domain, "email": public_email}
+            else:
+                cert(
+                    directory,
+                    "controller",
+                    node["address"],
+                    ca,
+                    [name + ".wildcontrol.internal"],
+                )
             cfg = {
                 "listen": f"0.0.0.0:{cp}",
-                "certificate": str(ETC / "controller.crt"),
-                "key": str(ETC / "controller.key"),
+                "certificate": str(
+                    ETC / ("controller-acme.pem" if public_domain else "controller.crt")
+                ),
+                "key": str(
+                    ETC / ("controller-acme.pem" if public_domain else "controller.key")
+                ),
                 "admin_token": admin,
                 "nodes": nodes,
+                "node_profiles": profiles,
             }
             if database:
                 cfg["database"] = database
@@ -524,8 +597,10 @@ def prepare(inventory_path, output):
                 cfg.update(controllers=urls, controller_cluster=cluster)
             else:
                 cfg["controller"] = urls[0]
-            if profile["vrrp"] or any(
-                m["node"] == name for g in groups for m in g["members"]
+            if (
+                inventory.get("easy_install")
+                or profile["vrrp"]
+                or any(m["node"] == name for g in groups for m in g["members"])
             ):
                 cfg["health_listen"] = "127.0.0.1:26000"
             if profile["vrrp"]:
@@ -610,7 +685,8 @@ def fetch(url, ca, token=None, payload=None):
         data=json.dumps(payload).encode() if payload is not None else None,
         headers=headers,
     )
-    context = ssl.create_default_context(cafile=str(ca))
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=str(ca))
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=context),
@@ -681,6 +757,14 @@ def apply(directory, dependencies):
     roles = profile["roles"]
     if not roles or not set(roles) <= {"controller", "agent", "probe", "lb"}:
         raise ValueError("invalid profile roles")
+    acme = profile.get("acme")
+    if acme:
+        if "controller" not in roles:
+            raise ValueError("panel ACME certificate requires a Controller role")
+        acme = {
+            "domain": panel_domain(acme["domain"]),
+            "email": acme_email(acme["email"]),
+        }
     require_commands("systemctl")
     expected = "linux/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(
         platform.machine(), "unsupported"
@@ -695,6 +779,8 @@ def apply(directory, dependencies):
             continue
         name = "probe-server.json" if role == "probe" else role + ".json"
         assert_identical(directory / name, ETC / name)
+        if role == "controller" and acme:
+            continue
         keyrole = "engine" if role == "agent" else role
         for ext in ("crt", "key"):
             assert_identical(directory / f"{keyrole}.{ext}", ETC / f"{keyrole}.{ext}")
@@ -720,6 +806,8 @@ def apply(directory, dependencies):
             packages.append("keepalived")
         if "lb" in roles:
             packages.append("haproxy")
+        if acme:
+            packages.append("certbot")
         run("apt-get", "update")
         run(
             "apt-get",
@@ -747,6 +835,8 @@ def apply(directory, dependencies):
         require_commands("keepalived", "ip")
     if "lb" in roles:
         require_commands("haproxy")
+    if acme:
+        require_commands("certbot", "openssl")
     if (
         "agent" in roles
         and not pathlib.Path("/etc/ssl/certs/ca-certificates.crt").is_file()
@@ -796,11 +886,20 @@ def apply(directory, dependencies):
         name = "probe-server.json" if role == "probe" else role + ".json"
         group = "wildcontrol-" + role
         install_identical(directory / name, ETC / name, group)
-        keyrole = "engine" if role == "agent" else role
-        for ext in ["crt", "key"]:
-            install_identical(
-                directory / f"{keyrole}.{ext}", ETC / f"{keyrole}.{ext}", group
+        if role == "controller" and acme:
+            run(
+                "bash",
+                ROOT / "scripts/install-panel-certificate.sh",
+                acme["domain"],
+                acme["email"],
+                "wildcontrol-" + cluster,
             )
+        else:
+            keyrole = "engine" if role == "agent" else role
+            for ext in ["crt", "key"]:
+                install_identical(
+                    directory / f"{keyrole}.{ext}", ETC / f"{keyrole}.{ext}", group
+                )
         if role == "controller" and (directory / "database-ca.crt").exists():
             install_identical(
                 directory / "database-ca.crt", ETC / "database-ca.crt", group
@@ -1030,9 +1129,174 @@ def provision(plan, mutate=True):
             )
 
         wait_for(ready, f"entry group {group['id']} readiness and ownership", 240)
-    print("Fleet tunnel probes and configured entry routes passed")
+    if cfg["tunnels"] or cfg["routes"] or cfg["entry_groups"]:
+        print("Fleet tunnel probes and configured entry routes passed")
+    else:
+        print(
+            "All installed agents are online. Configure your tunnels in the web panel."
+        )
     print("Controller URL(s): " + ", ".join(cfg["controllers"]))
     print(f"Admin credential (admin_token): {plan / 'fleet.json'}")
+
+
+def easy_inventory(read=input):
+    """Ask only for server identities and management access, never tunnels."""
+
+    def ask(prompt, default=None):
+        value = read(
+            prompt + (f" [{default}]" if default is not None else "") + ": "
+        ).strip()
+        return value or default or ""
+
+    address = host(ask("Controller / first server IP or DNS"))
+    controller_ssh = ssh_target(ask("SSH login", "root@" + address))
+    controller_name = identity(ask("Server name", "entry"))
+    while True:
+        try:
+            panel_port = port(int(ask("HTTPS web panel port", "8443")))
+            break
+        except ValueError:
+            print("Enter a valid port from 1 to 65535.")
+    while True:
+        domain = ask("Panel public DNS domain (blank = private CA)")
+        if not domain:
+            break
+        try:
+            domain = panel_domain(domain)
+            if panel_port == 80:
+                print("For a public certificate choose an HTTPS port other than 80.")
+                panel_port = port(int(ask("HTTPS panel port", "8443")))
+                if panel_port == 80:
+                    continue
+            break
+        except ValueError as error:
+            print(error)
+    acme = {}
+    if domain:
+        if panel_port == 80:
+            raise ValueError("the public panel cannot listen on HTTP challenge port 80")
+        while True:
+            try:
+                email = acme_email(ask("Let's Encrypt account email"))
+                break
+            except ValueError as error:
+                print(error)
+        acme = {"panel_domain": domain, "panel_email": email}
+        print(
+            "Point the domain's public IPv4 DNS record to the Controller and permit inbound TCP 80 for automatic issuance and renewal."
+        )
+    nodes = [
+        {
+            "id": controller_name,
+            "address": address,
+            "ssh": controller_ssh,
+            "roles": ["controller", "agent", "probe"],
+        }
+    ]
+    print(
+        "Add every other server that will appear in the web panel. Leave the address blank when finished."
+    )
+    while True:
+        address = ask("Additional server IP or DNS (blank = finish)")
+        if not address:
+            if len(nodes) < 2:
+                print("Add at least one other server to create a tunnel.")
+                continue
+            break
+        address = host(address)
+        name = identity(
+            ask("Server name", "exit" if len(nodes) == 1 else f"node-{len(nodes) + 1}")
+        )
+        target = ssh_target(ask("SSH login", "root@" + address))
+        if any(
+            n["id"] == name or n["ssh"] == target or n["address"] == address
+            for n in nodes
+        ):
+            raise ValueError(
+                "servers must have distinct names, management addresses and SSH targets"
+            )
+        nodes.append(
+            {"id": name, "address": address, "ssh": target, "roles": ["agent", "probe"]}
+        )
+    return {
+        "cluster": "wildcontrol-easy",
+        "controller_port": panel_port,
+        "probe_port": 25100,
+        "easy_install": True,
+        "hosts": nodes,
+        **acme,
+    }
+
+
+def ensure_ssh_access(hosts):
+    require_commands("ssh", "ssh-keygen", "ssh-copy-id")
+    for node in hosts:
+        target = ssh_target(node["ssh"])
+        if (
+            subprocess.run(
+                ["ssh", *SSH_FLAGS, target, "true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        ):
+            continue
+        print(
+            f"SSH key access to {target} has not been established. Verify the presented host fingerprint with your provider before accepting it."
+        )
+        if input(
+            "Authorize SSH key setup using ssh-copy-id? [y/N]: "
+        ).strip().lower() not in ("y", "yes"):
+            raise RuntimeError(
+                f"configure trusted key-based SSH access to {target} and retry"
+            )
+        ssh_dir = pathlib.Path.home() / ".ssh"
+        if not any(ssh_dir.glob("*.pub")):
+            key = ssh_dir / "id_ed25519"
+            if key.exists():
+                raise RuntimeError(
+                    "an existing SSH key has no public key file; restore the public key before continuing"
+                )
+            ssh_dir.mkdir(mode=0o700, exist_ok=True)
+            run("ssh-keygen", "-t", "ed25519", "-N", "", "-f", key)
+        run("ssh-copy-id", "-o", "StrictHostKeyChecking=ask", target)
+        run("ssh", *SSH_FLAGS, target, "true")
+
+
+def easy_plan(plan):
+    if plan.exists():
+        cfg = load(plan / "fleet.json")
+        print(f"Reusing private deployment plan: {plan}")
+        ensure_ssh_access(cfg["hosts"])
+        return
+    inventory = easy_inventory()
+    ensure_ssh_access(inventory["hosts"])
+    with tempfile.TemporaryDirectory() as tmp:
+        source = pathlib.Path(tmp) / "inventory.json"
+        write(source, inventory)
+        prepare(source, plan)
+    write(plan / "inventory.json", inventory)
+
+
+def ssh_architectures(hosts):
+    require_commands("ssh")
+    architectures = {}
+    for node in hosts:
+        name, target = identity(node["id"]), ssh_target(node["ssh"])
+        remote_arch = run(
+            "ssh",
+            *SSH_FLAGS,
+            target,
+            'if [ "$(id -u)" -ne 0 ]; then sudo -n true || exit 2; fi; uname -sm',
+            capture=True,
+        )
+        selected = {"Linux x86_64": "linux/amd64", "Linux aarch64": "linux/arm64"}.get(
+            remote_arch
+        )
+        if selected is None:
+            raise ValueError(f"unsupported server architecture for {name}")
+        architectures[name] = selected
+    return architectures
 
 
 def archive_metadata(archive):
@@ -1175,37 +1439,14 @@ def deploy(plan, archives, dependencies, schema_admin):
         if architecture in artifacts:
             raise ValueError("duplicate archive architecture")
         artifacts[architecture] = (archive, digest)
-    ssh_flags = [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ConnectTimeout=10",
-    ]
+    ssh_flags = SSH_FLAGS
     ordered = sorted(cfg["hosts"], key=lambda n: 0 if "controller" in n["roles"] else 1)
     host_artifacts = {}
     # Preflight all SSH targets and privileges before installing on any host.
-    for n in ordered:
-        target = n["ssh"]
-        identity(n["id"])
-        if not re.fullmatch(
-            r"(?:[A-Za-z_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9_.-]*", target
-        ):
-            raise ValueError("unsafe SSH target")
-        remote_arch = run(
-            "ssh",
-            *ssh_flags,
-            target,
-            'if [ "$(id -u)" -ne 0 ]; then sudo -n true || exit 2; fi; uname -sm',
-            capture=True,
-        )
-        selected = {"Linux x86_64": "linux/amd64", "Linux aarch64": "linux/arm64"}.get(
-            remote_arch
-        )
+    for name, selected in ssh_architectures(ordered).items():
         if selected not in artifacts:
-            raise ValueError(f"no matching deployment archive for {n['id']}")
-        host_artifacts[n["id"]] = artifacts[selected]
+            raise ValueError(f"no matching deployment archive for {name}")
+        host_artifacts[name] = artifacts[selected]
     # Bootstrap transfer and Python prerequisites only after every SSH target
     # has passed identity, privilege, and architecture preflight.
     for n in ordered:
@@ -1263,6 +1504,10 @@ def main():
     q = sub.add_parser("plan")
     q.add_argument("inventory", type=pathlib.Path)
     q.add_argument("output", type=pathlib.Path)
+    q = sub.add_parser("easy-plan")
+    q.add_argument("plan", type=pathlib.Path)
+    q = sub.add_parser("architectures")
+    q.add_argument("plan", type=pathlib.Path)
     q = sub.add_parser("apply")
     q.add_argument("profile", type=pathlib.Path)
     q.add_argument("--dependencies", action="store_true")
@@ -1286,6 +1531,13 @@ def main():
     args = p.parse_args()
     if args.command == "plan":
         prepare(args.inventory, args.output)
+    elif args.command == "easy-plan":
+        easy_plan(args.plan.resolve())
+    elif args.command == "architectures":
+        for arch in sorted(
+            set(ssh_architectures(load(args.plan / "fleet.json")["hosts"]).values())
+        ):
+            print(arch)
     elif args.command == "apply":
         apply(args.profile, args.dependencies)
     elif args.command == "deploy":

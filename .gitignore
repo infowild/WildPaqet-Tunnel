@@ -15,6 +15,7 @@ tests/
 !.github/tests/v4-ha-postgres.sh
 !.github/tests/v4-wildback.py
 !.github/tests/v4-automation-plan.py
+!.github/tests/v4-acme.sh
 
 # Security-critical v3 transport tests are part of the published source.
 !core/internal/client/endpoint_pool_test.go

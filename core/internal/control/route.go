@@ -62,7 +62,7 @@ type routeRuntime struct {
 }
 
 func (s RouteSpec) Validate() error {
-	if !validID(s.ID) || !validID(s.Node) || len(s.Candidates) < 2 || len(s.Candidates) > 8 || s.IntervalSeconds < 15 || s.IntervalSeconds > 3600 {
+	if !validID(s.ID) || !validID(s.Node) || len(s.Candidates) < 1 || len(s.Candidates) > 8 || s.IntervalSeconds < 15 || s.IntervalSeconds > 3600 {
 		return fmt.Errorf("invalid route configuration")
 	}
 	if s.Policy != Balanced && s.Policy != Latency && s.Policy != Throughput {
