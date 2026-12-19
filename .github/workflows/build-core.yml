@@ -1,4 +1,4 @@
-name: Build WildPaqet Core v3
+name: Build WildPaqet Core
 
 on:
   workflow_dispatch:
@@ -8,18 +8,24 @@ on:
         required: false
         type: boolean
         default: false
+      deployment_bundle:
+        description: Upload public deployment bundles after native tests
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - wild-paqet-v3
+      - wild-paqet-v4
     tags:
       - "core-v*"
 
 concurrency:
-  group: core-v3-${{ github.ref }}
+  group: core-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -37,7 +43,7 @@ jobs:
       - name: Install libpcap
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcap-dev
+          sudo apt-get install -y libpcap-dev postgresql
 
       - name: Verify manager syntax
         run: bash -n wildpaqet.sh
@@ -74,13 +80,23 @@ jobs:
         working-directory: core
         run: go test -count=1 ./...
 
+      - name: Test shared controller against TLS PostgreSQL
+        run: bash .github/tests/v4-ha-postgres.sh
+
+      - name: Validate fleet installation plans
+        run: python3 .github/tests/v4-automation-plan.py
+
+      - name: Scan reachable Go vulnerabilities
+        working-directory: core
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
       - name: Test pinned smux and heartbeat scheduling
         working-directory: core/third_party/smux
         run: go test -count=1 ./...
 
       - name: Race-test transport resilience
         working-directory: core
-        run: go test -race -count=1 ./internal/client ./internal/forward ./internal/tnet/tls ./internal/conf
+        run: go test -race -count=1 ./internal/client ./internal/forward ./internal/tnet/tls ./internal/conf ./internal/control
 
       - name: Test the stealth carrier and the padding layer
         working-directory: core
@@ -196,6 +212,10 @@ jobs:
           ARCHIVE=paqet-linux-${FILENAME}-${VERSION}.tar.gz
           cd /src/dist
           sha256sum "$ARCHIVE" | awk '{print $1}' > "$ARCHIVE.sha256"
+          cd /src/core
+          CGO_ENABLED=0 go build -trimpath -o /src/dist/wildcontrol-linux-${FILENAME} ./cmd/wildcontrol
+          cd /src/dist
+          sha256sum "wildcontrol-linux-${FILENAME}" > "wildcontrol-linux-${FILENAME}.sha256"
           EOF
 
       - name: Upload artifact
@@ -207,10 +227,85 @@ jobs:
             dist/paqet-linux-${{ matrix.filename }}-${{ steps.ref_id.outputs.ref }}.tar.gz.sha256
           retention-days: 14
 
+      - name: Upload V4 controller and agent
+        uses: actions/upload-artifact@v4
+        with:
+          name: wildcontrol-linux-${{ matrix.filename }}
+          path: |
+            dist/wildcontrol-linux-${{ matrix.filename }}
+            dist/wildcontrol-linux-${{ matrix.filename }}.sha256
+          retention-days: 14
+
+  v4-package:
+    needs: [test]
+    if: github.ref == 'refs/heads/wild-paqet-v4' || startsWith(github.ref, 'refs/tags/core-v4') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev build-essential python3 openssl curl git
+      - name: Build and verify complete deployment archive
+        run: |
+          mkdir -p dist-v4
+          bash scripts/package-v4-linux.sh dist-v4/wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
+          cd dist-v4
+          sha256sum --check wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz.sha256
+          tar -xzf wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
+          cd wildpaqet-v4/bin
+          sha256sum --check SHA256SUMS
+      - name: Test four native engines and WildBack carriers
+        run: sudo unshare --net python3 .github/tests/v4-wildback.py "$PWD/dist-v4/wildpaqet-v4/bin"
+      - name: Test and scan the packaged WildBack source
+        working-directory: dist-v4/wildpaqet-v4/bin/wildback-source
+        run: |
+          go mod verify
+          go test -mod=readonly ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Prepare and test public deployment bundle
+        if: startsWith(github.ref, 'refs/tags/core-v4') || (github.event_name == 'workflow_dispatch' && inputs.deployment_bundle)
+        working-directory: dist-v4
+        run: |
+          mkdir public
+          archive=wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
+          tar --owner=0 --group=0 --numeric-owner --exclude=wildpaqet-v4/bin/wildguard --exclude=wildpaqet-v4/bin/wildspeed -czf "public/$archive" wildpaqet-v4
+          (cd public && sha256sum "$archive" > "$archive.sha256" && sha256sum --check "$archive.sha256")
+          mkdir public-check
+          tar -xzf "public/$archive" -C public-check
+          test ! -e public-check/wildpaqet-v4/bin/wildguard
+          test ! -e public-check/wildpaqet-v4/bin/wildspeed
+          bash public-check/wildpaqet-v4/scripts/complete-v4-bundle.sh "$PWD/public-check/complete.tar.gz"
+          (cd public-check && sha256sum --check complete.tar.gz.sha256 && tar -xzf complete.tar.gz && cd wildpaqet-v4/bin && sha256sum --check SHA256SUMS)
+          cmp wildpaqet-v4/bin/SHA256SUMS public-check/wildpaqet-v4/bin/SHA256SUMS
+      - name: Upload public deployment bundle
+        if: startsWith(github.ref, 'refs/tags/core-v4') || (github.event_name == 'workflow_dispatch' && inputs.deployment_bundle)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wildpaqet-v4-linux-${{ matrix.arch }}
+          path: |
+            dist-v4/public/wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
+            dist-v4/public/wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz.sha256
+          retention-days: 14
+
   release:
     runs-on: ubuntu-latest
-    needs: [build-linux]
-    if: startsWith(github.ref, 'refs/tags/core-v')
+    needs: [build-linux, v4-package]
+    if: always() && startsWith(github.ref, 'refs/tags/core-v') && needs.build-linux.result == 'success' && (!startsWith(github.ref, 'refs/tags/core-v4') || needs.v4-package.result == 'success')
+    permissions:
+      contents: write
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -219,10 +314,28 @@ jobs:
           pattern: paqet-*
           merge-multiple: true
 
+      - name: Download V4 management binaries
+        if: startsWith(github.ref, 'refs/tags/core-v4')
+        uses: actions/download-artifact@v4
+        with:
+          path: ./dist
+          pattern: wildcontrol-linux-*
+          merge-multiple: true
+
+      - name: Download V4 deployment bundles
+        if: startsWith(github.ref, 'refs/tags/core-v4')
+        uses: actions/download-artifact@v4
+        with:
+          path: ./dist
+          pattern: wildpaqet-v4-linux-*
+          merge-multiple: true
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-rc.') }}
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

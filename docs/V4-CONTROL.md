@@ -1,0 +1,348 @@
+# WildPaqet V4 control plane
+
+For redundant Controllers, entry groups, production packaging and migration,
+see [high availability and deployment](V4-HA.md). The standalone configuration
+below remains available for smaller deployments and isolated testing.
+
+Build the shared controller/agent executable from `core/` with:
+
+```sh
+go build -o wildcontrol ./cmd/wildcontrol
+```
+
+Engine identities in the management API are `wildpaqet` (existing Go core),
+`wildguard` (HopGuard), `wildspeed` (Rakhsh), and `wildback` (managed Backhaul).
+See [WildBack](V4-WILDBACK.md) for reverse pairing and managed carriers. Each engine retains its native
+configuration and protocol. Set `binary` to the installed executable path.
+For a local Linux amd64 or arm64 installation stage, run from the repository root:
+
+```sh
+bash scripts/stage-v4-linux.sh /path/to/new-output-directory
+```
+
+This builds WildPaqet, WildControl and the patched WildBack source and verifies
+the official pinned upstream binaries before staging them as `wildguard` and `wildspeed`. Their native version
+strings retain upstream attribution. Use a separate engine directory (such as
+`/usr/local/libexec/wildpaqet`) to avoid colliding with the existing shell manager
+command named `wildpaqet`. The stage retains upstream source references and a
+`SHA256SUMS` manifest. Use `scripts/package-v4-linux.sh` for a local deployment
+archive containing the installer, examples and service units.
+
+## Controller
+
+Create a private JSON configuration, for example:
+
+```json
+{
+  "listen": "127.0.0.1:8443",
+  "certificate": "/etc/wildcontrol/panel.crt",
+  "key": "/etc/wildcontrol/panel.key",
+  "state_file": "/var/lib/wildcontrol-controller/jobs.json",
+  "admin_token": "REPLACE_WITH_UNIQUE_RANDOM_ADMIN_TOKEN",
+  "nodes": {"entry": "REPLACE_WITH_UNIQUE_RANDOM_ENTRY_TOKEN"}
+}
+```
+
+Replace placeholders with independently generated random credentials, at least
+32 characters each. The state directory must exist and be writable by the
+controller account. The listen address can be changed to the management network
+address when remote agents are enrolled. Use a certificate trusted by the agents.
+The `nodes` map may be empty initially. **Enroll a server** in the panel
+generates an agent credential shown once and stores only its SHA-256 digest.
+Panel-enrolled credentials can be revoked from the node table; revocation
+stops management access without forcibly stopping remote data-plane processes.
+Revoked identities are reserved and outstanding operations are invalidated;
+use a new node ID when enrolling a replacement and inspect any unmanaged
+instances on the revoked server before decommissioning them.
+
+```sh
+wildcontrol controller -config /etc/wildcontrol/controller.json
+```
+
+Open the controller HTTPS URL in a browser and enter the admin token. The panel
+provides node resources, engine telemetry, paired tunnel creation, native
+configuration inspections, lifecycle actions, path tests, TCP/UDP failover
+routes and pool trials. The token is kept in page memory.
+
+## Agent
+
+Configure the managed root and the absolute executable allowlist to create new
+instances from the controller. Optional static `instances` can still refer to
+existing systemd units; the agent needs permission to start/stop those units.
+
+```json
+{
+  "id": "entry",
+  "token": "REPLACE_WITH_UNIQUE_RANDOM_ENTRY_TOKEN",
+  "controller": "https://controller.example.com:8443",
+  "managed_root": "/var/lib/wildcontrol-agent/instances",
+  "engine_binaries": {
+    "wildpaqet": "/usr/local/libexec/wildpaqet/wildpaqet",
+    "wildguard": "/usr/local/libexec/wildpaqet/wildguard",
+    "wildspeed": "/usr/local/libexec/wildpaqet/wildspeed",
+    "wildback": "/usr/local/libexec/wildpaqet/wildback"
+  },
+  "instances": [
+    {"id":"wp","engine":"wildpaqet","binary":"/usr/local/bin/paqet","config":"/etc/paqet/main.yaml","unit":"paqet-main.service"},
+    {"id":"wg","engine":"wildguard","binary":"/usr/local/bin/hopguard","config":"/etc/hopguard/config.toml","unit":"hopguard.service","status_endpoint":"127.0.0.1:9090"},
+    {"id":"ws","engine":"wildspeed","binary":"/usr/local/bin/rakhsh","config":"/etc/rakhsh.toml","unit":"rakhsh.service","status_endpoint":"/run/rakhsh.sock"}
+  ]
+}
+```
+
+```sh
+wildcontrol agent -config /etc/wildcontrol/agent.json
+```
+
+The agent reports Linux host CPU, memory and load, installed engines, configured
+pool size, service state and available native telemetry every ten seconds
+(`sync_interval_seconds` accepts 2–30 seconds). WildGuard's local HTTP status,
+WildSpeed's JSON socket and WildPaqet's and WildBack's private status files are mapped to pool,
+active-stream and TX/RX counters. Static WildPaqet units can opt in by adding
+`--status-file /path/to/private/status.json` to `run` and configuring the same
+agent status endpoint. Counters measure logical stream traffic, including
+protocol headers, rather than outer IP packets. Stale data is rejected.
+The panel retains up to 360 telemetry samples per observed instance and graphs
+TX/RX rates in Mbps. Counter resets and gaps are displayed as unknown rates.
+Standalone mode keeps this rolling history in memory. Shared PostgreSQL mode
+persists it across controller replica restarts and failover.
+
+Managed instances have a private native configuration, status endpoint, bounded
+engine log and persisted desired state. The agent supervises its local children,
+restarts enabled instances following failure, checks ports before start and
+restores state on restart. Linux parent-death handling prevents managed children
+from surviving an agent crash. Controller outages leave the agent and its
+routes running. The controller stores tunnel transitions and jobs atomically.
+In HA mode, replicas share credentials, node state, metrics, jobs and entry
+groups using PostgreSQL. Agent-side health is independent of the management
+channel. For an entry group, the same listener can be activated on multiple
+agents and a network-level VIP or external load balancer routes incoming flows
+to a ready entry.
+
+## Install the services
+
+After staging binaries and preparing the JSON configuration, run the install
+script on each intended host with its role:
+
+```sh
+sudo bash scripts/install-v4-service.sh --prepare controller
+# Install the certificate and key with service-account read permissions.
+sudo bash scripts/install-v4-service.sh controller /path/to/staged-engines
+sudo bash scripts/install-v4-service.sh agent /path/to/staged-engines
+sudo bash scripts/install-v4-service.sh probe /path/to/staged-engines
+```
+
+Install the controller and agent roles on their respective hosts and the probe
+role on exit hosts. The installer
+creates separate service users, installs fixed engine paths and systemd units,
+verifies the staged checksum manifest and restricts the role's config permissions.
+The parent config directories must allow the service user to traverse them; keep
+the configuration and private key files themselves restricted. Ensure the configured certificate
+and key files are readable by the corresponding role, and the managed root and
+controller state file reside under their respective systemd state directories.
+Then enable the required service. Agent capabilities include raw sockets and
+privileged sockets for managed carriers; legacy externally managed systemd
+units require separately configured service permissions. No remote firewall or
+kernel settings are modified by the installer.
+
+## Create and revise a tunnel
+
+In **Tunnel deployments**, choose an enrolled entry and exit that advertise
+the desired engine, select a carrier, choose the pool size and set the exit
+tunnel port, entry service forward and its destination. Configure an additional
+loopback forward for the authenticated exit probe (see below). For WildGuard,
+choose individual loopback metrics ports on both nodes. WildPaqet TLS modes
+require the specified certificate and key on the exit. Native configurations
+can be supplied as a matched pair for advanced carriers and NIC-specific settings.
+
+The controller generates independent credentials, stages the exit, checks local
+ports and starts the engine, stages the entry, then verifies real application
+traffic. Only a verified tunnel becomes active. An unsuccessful deployment
+removes its newly created entry and exit instances. The controller resumes an
+interrupted transition from durable jobs. Pair lifecycle actions stop the entry
+before the exit, start the exit first and reverify, or remove both managed ends.
+
+For an editing operation, create a new revision using the existing settings and
+fresh tunnel, service-forward, probe-forward and metrics ports. The original
+instance remains available. Inspect native configuration and recent engine logs
+through the panel; sensitive values are redacted, and only the local allowlisted
+instance configuration and bounded log tail are accessible.
+
+Generated carriers: WildPaqet stealth/H2/direct TLS, WildGuard tcp-mux/tcp-tls/
+ws-mux/wss, WildSpeed tcp/tls/ws/wss/QUIC/QUICv2/KCP, and WildBack
+tcp/tcpmux/ws/wsmux/wss/wssmux. Matched native config
+editing covers engine-specific options (raw KCP, raw carriers, multiple native
+links, FEC, advanced routing). Native engine validation still applies. The
+managed integration tests run WildPaqet stealth, WildGuard tcp-tls, WildSpeed TCP,
+and all six WildBack carriers. Additional carrier and raw-NIC tests are required
+before their production use.
+
+## Management API
+
+Send the admin token as `Authorization: Bearer <token>`.
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/v1/nodes` | Node and engine inventory, status, telemetry |
+| GET | `/v1/metrics?node=entry&instance=wp` | Rolling metrics history and directional traffic rates |
+| POST | `/v1/nodes/enroll` | Generate a new node credential, returned once |
+| POST | `/v1/nodes/{id}/revoke` | Revoke a panel-enrolled identity and invalidate pending operations |
+| POST | `/v1/jobs` | JSON `{ "node":"entry", "instance":"wp", "action":"start" }` (or `stop` / `probe` / `inspect`) |
+| GET | `/v1/jobs` | Pending and completed jobs |
+| GET | `/v1/recommendations?source=entry&destination=exit&policy=balanced` | Latest comparable measurements, ranked by the selected policy |
+| POST | `/v1/optimize` | Compare paired trials, policy and scoring targets |
+| POST/GET | `/v1/tunnels` | Queue matched deployment or list tunnel lifecycle state |
+| POST | `/v1/tunnels/{id}/action` | Pair action `start`, `stop` or `remove` |
+| POST | `/v1/routes` | Create or revise a stable entry route with verified candidates |
+| POST | `/v1/routes/{id}/remove` | Remove a route on the specified node |
+
+The optimization API also supports inspecting operator-supplied paired trials.
+The agent performs automatic periodic route measurements and changes the
+selected candidate when the live route policy permits it.
+
+## Multi-server failover and automatic optimization
+
+Create at least two verified tunnels on one entry node with independent
+loopback service forwards that reach the same logical service. They may point
+to different exits or use different carriers, engines and pool profiles. Create
+a stable route listener from the panel and select TCP, UDP or both. A route can
+contain up to eight candidates. The entry agent owns the stable listener, so the
+controller is outside the packet path. The agent uses authenticated one-frame
+health checks and sequential full quality probes to avoid competing bulk tests.
+The default panel interval is 60 seconds; health checks run every five seconds.
+Two consecutive health failures trigger selection of a recently verified healthy
+backup. If no verified backup is available, the route stops accepting new flows.
+TCP flows on a healthy old candidate continue without replay. UDP mappings
+remain pinned while healthy and are recreated on the backup after a confirmed
+failure; application-level session continuity across an unavailable server is
+dependent on the application protocol. UDP service payloads are independently
+tested in the local lab; routine route health is the authenticated TCP probe.
+
+Enable automatic optimization to compare candidates with the selected policy.
+Three independent paired quality wins, at least three score points improvement,
+no extra loss, and explicit latency, jitter and bidirectional goodput tolerances
+are required. New flows switch to the candidate, then a fresh measurement checks
+it again. A failing or regressing verification restores the previous candidate;
+the previous instance is retained and a two-minute switch cooldown limits
+oscillation. Health failover bypasses that quality cooldown when a path fails.
+The UI reports active/previous path, reason, quality metrics and health. Route
+updates keep the existing listener when its address and protocol are unchanged.
+
+For a measured **Pool trial**, select the active generated tunnel of an
+optimization-enabled route, enter unused ports and the exit probe credential.
+The controller proposes a one-connection increase or reduction according to
+recent loss, latency, jitter, directional goodput and available host CPU
+measurements. It only creates a new isolated candidate when these measurements
+justify exploration, verifies it and attaches it to the route. The existing
+candidate remains available; automatic route optimization compares and rolls
+back as described above. The trial requires operator-provided spare ports and
+credential. Kernel sysctl changes are outside this optimization policy.
+
+## Common application probe
+
+Run an authenticated HTTPS probe endpoint on the exit node, preferably on
+loopback. Configure the candidate tunnel's TCP forward to that endpoint.
+
+```json
+{"listen":"127.0.0.1:25100","certificate":"/etc/wildcontrol/probe.crt","key":"/etc/wildcontrol/probe.key","token":"REPLACE_WITH_UNIQUE_RANDOM_PROBE_TOKEN"}
+```
+
+```sh
+wildcontrol probe-serve -config /etc/wildcontrol/probe-server.json
+```
+
+On entry, create a probe definition using the forwarded address and a hostname
+or IP matching the probe certificate. The entry must trust that certificate.
+
+```json
+{"url":"https://127.0.0.1:25102","token":"REPLACE_WITH_UNIQUE_RANDOM_PROBE_TOKEN","candidate_id":"wp","source":"entry","destination":"exit"}
+```
+
+Run `wildcontrol probe -config /etc/wildcontrol/probe-client.json` for an
+individual result, or add the same object as the `probe` property of the local
+instance in agent configuration. The panel's Test action queues the job and
+stores its measurement in controller state. Its source and candidate ID must
+match the node and instance IDs. Configure candidates on multiple nodes to
+measure each directed pair. Select a measured path and policy in the panel to
+compare candidates. Initial ranking targets are a 30-minute freshness window,
+24 samples, 5% application loss limit, 100 ms RTT, 20 ms jitter and 100 Mbps
+bidirectional goodput; these are calibration targets, not performance claims.
+
+The fixed workload checks 24 authenticated 1 KiB echo transfers, measures p95
+application RTT and jitter, then transfers and integrity-checks 1 MiB in each
+direction. The whole operation is bounded to 45 seconds. Each probe server has
+a four-request concurrency limit. It measures application-level performance
+rather than IP loss and does not saturate a production link for long periods.
+Durations below one millisecond use a conservative one-millisecond floor to
+avoid falsely precise or infinite loopback estimates.
+
+## Pool draft
+
+All engines expose native parallel connection settings:
+
+| Engine | Native setting |
+|---|---|
+| WildPaqet | `transport.conn` |
+| WildGuard | `[pool] size` |
+| WildSpeed | `lanes` |
+| WildBack | `connection_pool` (exit client), `wild_pool` (entry server) |
+
+Generate an isolated draft for a pool trial while preserving the other parsed
+settings. Config formatting and comments may be rewritten. The output must be
+a new file, and the tool never overwrites the running configuration.
+
+```sh
+wildcontrol pool-draft -engine wildguard -config config.toml -size 4 -output trial.toml
+```
+
+Validate the draft with the matching engine and run a controlled paired trial
+before deployment. A bigger pool may increase contention or latency; the
+optimizer therefore evaluates delivery, latency, jitter and both directions of
+goodput rather than automatically increasing the pool size.
+
+## Verification
+
+```sh
+go test -count=1 ./internal/control ./cmd/wildcontrol
+go vet ./internal/control ./cmd/wildcontrol
+```
+
+Local development tests cover HTTPS communication, credential isolation,
+inventory, job delivery and failure reporting, persistence, configuration mapping
+and optimization quality checks. In an isolated Ubuntu WSL network namespace,
+the real WildPaqet build, HopGuard v1 release and Rakhsh v0.2.0 release each
+passed all 24 application echoes and both integrity-checked transfers through
+their tunnel. WildGuard and WildSpeed also reported at least two active pool
+members. The actual controller and two agents subsequently discovered all three
+engines, queued three native tunnel probes, and ranked the three resulting
+measurements through the management API. Upstream release binaries were checked against the GitHub release
+asset SHA-256 digests before use. This was a loopback connectivity test; wide-area
+server-to-server validation and field calibration are pending.
+The expanded three-agent isolated lab generated and activated all three native
+engine pairs through the controller and transferred real TCP and UDP payloads.
+Each engine reported an active pool, including WildPaqet's newly instrumented
+status. Invalid entry configuration triggered paired rollback. A stable TCP/UDP
+route remained reachable after deliberately stopping its active exit engine and
+selected the other logical exit. A route revision kept the same listener and
+engine inspection returned redacted settings. With 120 ms controlled application
+delay, the controller proposed a smaller pool, staged and verified the new
+candidate and attached it to the existing route without interrupting the
+baseline. Separate deterministic tests exercise quality-switch rollback and
+UDP mapping preservation. In the lab, the logical nodes share one isolated
+Linux host; physical multi-server WAN behavior still needs site validation.
+The browser inventory, directed path selector and ranking display also passed a
+Playwright session against an isolated simulated fleet, with no browser console
+errors. The simulated numbers are UI fixtures, separate from native tunnel
+measurements. The control package passed twenty repeated tests after adding a
+conservative timing floor, plus Linux race tests and `go vet`.
+The final isolated lab run also exercised paired stop, start, re-verification
+and removal. A subsequent browser session against the controller fixture
+verified tunnel creation, TCP/UDP route creation, traffic history, node
+enrollment and revocation, with no console errors or warnings. Regression
+tests cover history bounds, directional rates, counter resets and credential
+revocation across controller restarts. A clean AMD64 staging run verified the
+four binary checksums in `SHA256SUMS` and executed the staged engine version
+commands. The controller was also cross-compiled for Linux ARM64.
+All three systemd unit definitions passed `systemd-analyze verify` against
+the locally compiled Linux controller/agent executable, using its temporary
+build path for `ExecStart` during verification.

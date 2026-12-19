@@ -2,10 +2,15 @@
 
 > **WildPaqet Core** — this tree is a forked upstream `paqet` core with a normal-kernel TCP transport using real HTTP/2 over TLS, authenticated resilient endpoint pools, and the hardened legacy raw-KCP transport. Module path remains `paqet`.
 
-[![Go Version](https://img.shields.io/badge/go-1.25+-blue.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/go-1.26.12-blue.svg)](https://golang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 WildPaqet can use either real HTTP/2/TLS over the host TCP stack (`transport.protocol: tls`) or the original raw-packet KCP transport (`transport.protocol: kcp`).
+
+V4 also builds `wildcontrol` from `cmd/wildcontrol`, which supervises WildPaqet,
+WildGuard, WildSpeed and WildBack. See the [V4 control-plane guide](../docs/V4-CONTROL.md).
+The optional `run --status-file` flag publishes private local JSON stream and
+pool counters without changing the data-plane wire format.
 
 ## WildPaqet HTTP/2/TLS transport
 

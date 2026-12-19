@@ -1,0 +1,21 @@
+# Use on a redundant management load balancer. Replace addresses and TLS paths.
+global
+    ssl-default-bind-options ssl-min-ver TLSv1.2
+    ssl-default-server-options ssl-min-ver TLSv1.2
+
+defaults
+    mode http
+    timeout connect 4s
+    timeout client 30s
+    timeout server 20s
+
+frontend wildcontrol_https
+    bind 10.20.0.100:443 ssl crt /etc/haproxy/certs/wildcontrol-panel.pem
+    default_backend wildcontrol_replicas
+
+backend wildcontrol_replicas
+    balance roundrobin
+    option httpchk GET /healthz
+    http-check expect status 204
+    server controller_a 10.20.0.11:8443 check ssl verify required ca-file /etc/haproxy/certs/controller-ca.crt verifyhost controller-a.example.com sni str(controller-a.example.com) check-sni controller-a.example.com
+    server controller_b 10.20.0.12:8443 check ssl verify required ca-file /etc/haproxy/certs/controller-ca.crt verifyhost controller-b.example.com sni str(controller-b.example.com) check-sni controller-b.example.com

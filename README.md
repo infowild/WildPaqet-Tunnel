@@ -2,25 +2,42 @@
 
 # WildPaqet Tunnel
 
-**Real HTTP/2-covered TLS tunnel with direct-TLS and raw-KCP compatibility**
+**V4 multi-engine tunnel management, monitoring and measured failover**
 
-[![Version](https://img.shields.io/badge/version-9.21--v3-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/tree/wild-paqet-v3)
-[![Core](https://img.shields.io/badge/core-v3.5.2--wildpaqet-1B4332?style=for-the-badge)](./core)
+[![Version](https://img.shields.io/badge/version-4.0.0--rc.2-0B6E4F?style=for-the-badge)](./docs/V4-CONTROL.md)
+[![Core](https://img.shields.io/badge/core-v4.0.0--rc.2-1B4332?style=for-the-badge)](./core)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 [![Platform](https://img.shields.io/badge/platform-Linux-2D6A4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 
-[فارسی](README.fa.md) · [Repository](https://github.com/infowild/WildPaqet-Tunnel) · [Core tree](./core) · [v3 install](docs/V3-INSTALL.md)
+[فارسی](README.fa.md) · [Repository](https://github.com/infowild/WildPaqet-Tunnel) · [V4 control and install](docs/V4-CONTROL.md) · [V4 architecture](docs/V4-ARCHITECTURE.md) · [v3 install](docs/V3-INSTALL.md)
 
 <br/>
 
-### Stable (main)
+### V4 deployment and high availability
+
+Download the public bundle from [Releases](https://github.com/infowild/WildPaqet-Tunnel/releases). The [first two-server tunnel](docs/V4-AUTOMATION.md#first-tunnel-with-two-servers) uses the [starter inventory](deploy/examples/fleet-first-tunnel.json) and installs required target-server packages with `--dependencies`.
+
+From a local V4 checkout on Linux amd64 or arm64:
+
+```bash
+bash scripts/package-v4-linux.sh ./wildpaqet-v4-linux.tar.gz
+```
+
+See [V4 control and installation](docs/V4-CONTROL.md) for Controller, Agent,
+engine configuration, TCP/UDP routes, health checks, pool trials and rollback.
+The [HA deployment guide](docs/V4-HA.md) covers shared-state controllers,
+redundant entry hosts, packaging and site acceptance. The [security review](docs/V4-SECURITY.md)
+records fixes, scan results and deployment trust boundaries.
+For unattended fleet installation use [the inventory-driven installer](docs/V4-AUTOMATION.md). The fourth engine, [WildBack](docs/V4-WILDBACK.md), adds managed reverse tunnels.
+
+### Stable legacy manager (main)
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/infowild/WildPaqet-Tunnel/main/wildpaqet.sh)
 ```
 
-### WildPaqet v3 (this branch)
+### WildPaqet v3 (legacy branch)
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/infowild/WildPaqet-Tunnel/wild-paqet-v3/wildpaqet.sh)
@@ -638,7 +655,9 @@ with a `protocol: tls` configuration.
 
 ## License
 
-MIT — aligned with upstream projects.
+WildPaqet core and management are MIT. Independent engine licenses and
+attribution remain with their respective projects. The modified WildBack
+source is distributed under [GNU AGPL v3](deploy/wildback/LICENSE).
 
 <div align="center">
 

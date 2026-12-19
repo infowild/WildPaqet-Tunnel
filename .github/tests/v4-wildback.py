@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Exercise packaged managed engines in a disposable Linux network namespace."""
+
+import json
+import os
+import pathlib
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+
+BIN = pathlib.Path(sys.argv[1]).resolve()
+ENGINES = ("wildpaqet", "wildguard", "wildspeed", "wildback")
+subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+
+
+def wait_for(check, timeout=150):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if value := check():
+                return value
+        except OSError:
+            pass
+        time.sleep(0.4)
+    raise RuntimeError("managed lab condition timed out")
+
+
+with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
+    root = pathlib.Path(tmp)
+    children, logs = [], []
+    cert, key = root / "cert.pem", root / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1,DNS:localhost",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    env = dict(os.environ, SSL_CERT_FILE=str(cert))
+    admin, probe, entry_token, exit_token = [secrets.token_hex(32) for _ in range(4)]
+    tls = ssl.create_default_context(cafile=str(cert))
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 26400))
+
+    def echo():
+        try:
+            while True:
+                data, source = udp.recvfrom(65536)
+                udp.sendto(data, source)
+        except OSError:
+            return
+
+    threading.Thread(target=echo, daemon=True).start()
+
+    def cfg(name, value):
+        path = root / (name + ".json")
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+        return path
+
+    def start(name, mode, config):
+        log = (root / (name + ".log")).open("w+")
+        logs.append(log)
+        process = subprocess.Popen(
+            [str(BIN / "wildcontrol"), mode, "-config", str(config)],
+            env=env,
+            stdout=log,
+            stderr=log,
+        )
+        children.append(process)
+
+    def api(path, payload=None):
+        req = urllib.request.Request(
+            "https://127.0.0.1:26401" + path,
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers={
+                "Authorization": "Bearer " + admin,
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, context=tls, timeout=12) as response:
+            return json.load(response)
+
+    def tunnel(identifier):
+        return next((t for t in api("/v1/tunnels") if t["id"] == identifier), None)
+
+    def verified(identifier):
+        t = tunnel(identifier)
+        if t and t["state"] == "failed":
+            raise RuntimeError(f"{identifier}: {t.get('error')}")
+        return t and t["state"] == "active"
+
+    def udp_test(port):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(10)
+            sock.connect(("127.0.0.1", port))
+            payload = secrets.token_bytes(1400)
+            sock.send(payload)
+            assert sock.recv(2048) == payload
+
+    try:
+        start(
+            "probe",
+            "probe-serve",
+            cfg(
+                "probe",
+                {
+                    "listen": "127.0.0.1:26400",
+                    "certificate": str(cert),
+                    "key": str(key),
+                    "token": probe,
+                },
+            ),
+        )
+        start(
+            "controller",
+            "controller",
+            cfg(
+                "controller",
+                {
+                    "listen": "127.0.0.1:26401",
+                    "certificate": str(cert),
+                    "key": str(key),
+                    "state_file": str(root / "state.json"),
+                    "admin_token": admin,
+                    "nodes": {"entry": entry_token, "exit": exit_token},
+                },
+            ),
+        )
+        wait_for(lambda: len(api("/v1/nodes")) == 2)
+        for node, token in (("entry", entry_token), ("exit", exit_token)):
+            start(
+                node,
+                "agent",
+                cfg(
+                    node,
+                    {
+                        "id": node,
+                        "token": token,
+                        "controller": "https://127.0.0.1:26401",
+                        "managed_root": str(root / node),
+                        "engine_binaries": {e: str(BIN / e) for e in ENGINES},
+                        "instances": [],
+                        "sync_interval_seconds": 2,
+                    },
+                ),
+            )
+        wait_for(
+            lambda: all(
+                n["online"] and len(n.get("engines", [])) == 4 for n in api("/v1/nodes")
+            )
+        )
+        print("PASS four managed engines advertised", flush=True)
+        cases = [
+            ("wb-tcp", "wildback", "tcp", "both"),
+            ("wb-tcpmux", "wildback", "tcpmux", "tcp"),
+            ("wb-ws", "wildback", "ws", "tcp"),
+            ("wb-wsmux", "wildback", "wsmux", "tcp"),
+            ("wb-wss", "wildback", "wss", "tcp"),
+            ("wb-wssmux", "wildback", "wssmux", "tcp"),
+            ("wp", "wildpaqet", "stealth", "both"),
+            ("wg", "wildguard", "tcp-tls", "both"),
+            ("ws", "wildspeed", "tcp", "both"),
+        ]
+        for index, (identifier, engine, carrier, protocol) in enumerate(cases):
+            base = 26500 + index * 10
+            req = {
+                "id": identifier,
+                "entry": "entry",
+                "exit": "exit",
+                "engine": engine,
+                "carrier": carrier,
+                "pool": 3,
+                "exit_host": "127.0.0.1",
+                "exit_bind": "127.0.0.1",
+                "entry_host": "127.0.0.1",
+                "entry_bind": "127.0.0.1",
+                "tunnel_port": base,
+                "entry_forward": f"127.0.0.1:{base + 1}",
+                "target": "127.0.0.1:26400",
+                "protocol": protocol,
+                "probe_forward": f"127.0.0.1:{base + 2}",
+                "probe_target": "127.0.0.1:26400",
+                "probe_url": f"https://127.0.0.1:{base + 2}",
+                "probe_token": probe,
+                "entry_metrics": f"127.0.0.1:{base + 3}",
+                "exit_metrics": f"127.0.0.1:{base + 4}",
+                "certificate": str(cert),
+                "key_file": str(key),
+                "ca_file": str(cert),
+            }
+            api("/v1/tunnels", req)
+            wait_for(lambda: verified(identifier))
+            if protocol == "both":
+                udp_test(base + 1)
+            if identifier == "wb-tcp":
+                # An unauthenticated connection from the same address must not
+                # enter the pool or obtain a forwarded destination.
+                with socket.create_connection(("127.0.0.1", base), timeout=3) as rogue:
+                    challenge = b""
+                    while len(challenge) < 32:
+                        fragment = rogue.recv(32 - len(challenge))
+                        assert fragment, "server closed before issuing a challenge"
+                        challenge += fragment
+                    assert len(challenge) == 32
+                    rogue.sendall(bytes(64))
+                    assert rogue.recv(8) == b""
+            print(f"PASS {identifier} verified native {protocol} traffic", flush=True)
+
+        bad_cert, bad_key = root / "untrusted.pem", root / "untrusted.key"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=Untrusted CA",
+                "-keyout",
+                str(bad_key),
+                "-out",
+                str(bad_cert),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        # A live, correctly configured WSS server must reject the exit's
+        # mismatched trust root and leave neither new instance deployed.
+        api(
+            "/v1/tunnels",
+            dict(
+                req,
+                id="bad-wss",
+                engine="wildback",
+                carrier="wss",
+                protocol="tcp",
+                ca_file=str(bad_cert),
+                tunnel_port=26620,
+                entry_forward="127.0.0.1:26621",
+                probe_forward="127.0.0.1:26622",
+                probe_url="https://127.0.0.1:26622",
+                entry_metrics="127.0.0.1:26623",
+                exit_metrics="127.0.0.1:26624",
+            ),
+        )
+        wait_for(lambda: tunnel("bad-wss")["state"] == "failed")
+        wait_for(
+            lambda: all(
+                i["id"] != "bad-wss"
+                for n in api("/v1/nodes")
+                for i in n.get("instances", [])
+            )
+        )
+        print(
+            "PASS WSS rejects untrusted server certificate and rolls back", flush=True
+        )
+
+        def telemetry():
+            all_nodes = api("/v1/nodes")
+            return [
+                i
+                for n in all_nodes
+                for i in n.get("instances", [])
+                if i["id"] == "wb-tcp"
+                and i.get("telemetry", {}).get("tx_bytes", 0) > 0
+                and i.get("telemetry", {}).get("rx_bytes", 0) > 0
+            ]
+
+        checks = wait_for(lambda: telemetry() if len(telemetry()) == 2 else None)
+        assert all(
+            i["telemetry"]["total_pool"] == 3
+            and 0 <= i["telemetry"]["healthy_pool"] <= 3
+            for i in checks
+        )
+        print(
+            "PASS WildBack directional telemetry, observed pool and target", flush=True
+        )
+        api(
+            "/v1/routes",
+            {
+                "id": "mixed",
+                "node": "entry",
+                "listen": "127.0.0.1:26650",
+                "protocol": "both",
+                "candidates": [{"instance": "wb-tcp"}, {"instance": "wp"}],
+                "policy": "balanced",
+                "optimize": True,
+                "interval_seconds": 15,
+            },
+        )
+        route = lambda: next(
+            (
+                r
+                for n in api("/v1/nodes")
+                if n["id"] == "entry"
+                for r in n.get("routes", [])
+                if r["id"] == "mixed"
+            ),
+            None,
+        )
+        active = wait_for(lambda: route() and route().get("active"))
+        udp_test(26650)
+        job = api("/v1/jobs", {"node": "exit", "instance": active, "action": "stop"})
+        wait_for(
+            lambda: any(
+                j["id"] == job["id"] and j["state"] == "succeeded"
+                for j in api("/v1/jobs")
+            )
+        )
+        wait_for(
+            lambda: route() and route().get("active") and route()["active"] != active
+        )
+        udp_test(26650)
+        print(
+            "PASS stable TCP/UDP route fails over between WildBack and WildPaqet",
+            flush=True,
+        )
+        remove = api("/v1/routes/mixed/remove", {"node": "entry"})
+        wait_for(
+            lambda: any(
+                j["id"] == remove["id"] and j["state"] == "succeeded"
+                for j in api("/v1/jobs")
+            )
+        )
+        wait_for(lambda: route() is None)
+        api("/v1/tunnels/wb-wss/action", {"action": "stop"})
+        wait_for(lambda: tunnel("wb-wss")["state"] == "stopped")
+        api("/v1/tunnels/wb-wss/action", {"action": "start"})
+        wait_for(lambda: verified("wb-wss"))
+        api("/v1/tunnels/wb-wss/action", {"action": "remove"})
+        wait_for(lambda: tunnel("wb-wss")["state"] == "removed")
+        print("PASS WildBack stop/start/reverify/remove", flush=True)
+    except Exception:
+        try:
+            print(
+                [(t["id"], t["state"], t.get("error")) for t in api("/v1/tunnels")],
+                flush=True,
+            )
+        except Exception:
+            pass
+        for path in root.glob("*/**/engine.log"):
+            text = path.read_text(errors="replace")[-1200:]
+            for secret in (admin, probe, entry_token, exit_token):
+                text = text.replace(secret, "[redacted]")
+            print(path.name, text, flush=True)
+        raise
+    finally:
+        udp.close()
+        for child in reversed(children):
+            if child.poll() is None:
+                child.terminate()
+        for child in reversed(children):
+            try:
+                child.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        for log in logs:
+            log.close()

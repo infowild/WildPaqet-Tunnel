@@ -4,14 +4,17 @@ import (
 	"log"
 	"paqet/internal/conf"
 	"paqet/internal/flog"
+	"paqet/internal/tnet"
 
 	"github.com/spf13/cobra"
 )
 
 var confPath string
+var statusFile string
 
 func init() {
 	Cmd.Flags().StringVarP(&confPath, "config", "c", "config.yaml", "Path to the configuration file.")
+	Cmd.Flags().StringVar(&statusFile, "status-file", "", "Write local JSON telemetry to this private file")
 }
 
 var Cmd = &cobra.Command{
@@ -24,6 +27,9 @@ var Cmd = &cobra.Command{
 			log.Fatalf("Failed to load configuration: %v", err)
 		}
 		initialize(cfg)
+		if statusFile != "" {
+			tnet.EnableTelemetry()
+		}
 
 		switch cfg.Role {
 		case "client":

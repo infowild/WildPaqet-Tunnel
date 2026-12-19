@@ -1,0 +1,506 @@
+package control
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/ipv4"
+)
+
+type RouteCandidate struct {
+	Instance string `json:"instance"`
+	Address  string `json:"address"`
+}
+type RouteSpec struct {
+	ID              string           `json:"id"`
+	Node            string           `json:"node"`
+	Listen          string           `json:"listen"`
+	Protocol        string           `json:"protocol,omitempty"`
+	Candidates      []RouteCandidate `json:"candidates"`
+	Policy          Policy           `json:"policy"`
+	Optimize        bool             `json:"optimize"`
+	IntervalSeconds int              `json:"interval_seconds"`
+}
+type RouteStatus struct {
+	ID              string          `json:"id"`
+	Active          string          `json:"active,omitempty"`
+	Previous        string          `json:"previous,omitempty"`
+	Reason          string          `json:"reason"`
+	Measurements    []Measurement   `json:"measurements,omitempty"`
+	Health          map[string]bool `json:"health,omitempty"`
+	HealthCheckedAt time.Time       `json:"health_checked_at,omitempty"`
+	Ready           bool            `json:"ready"`
+	VirtualIP       string          `json:"virtual_ip,omitempty"`
+	OwnsVirtualIP   bool            `json:"owns_virtual_ip,omitempty"`
+	Spec            *RouteSpec      `json:"spec,omitempty"`
+}
+type routeRuntime struct {
+	spec           RouteSpec
+	probes         map[string]ProbeConfig
+	mu             sync.RWMutex
+	status         RouteStatus
+	trials         map[string][]Trial
+	failures       map[string]int
+	healthFailures map[string]int
+	lastSwitch     time.Time
+	revision       uint64
+	listener       net.Listener
+	tcpReady       atomic.Bool
+	udp            *net.UDPConn
+	udp4           *ipv4.PacketConn
+	udpReady       atomic.Bool
+	udpMu          sync.Mutex
+	udpFlows       map[udpFlowKey]*udpFlow
+	cancel         context.CancelFunc
+}
+
+func (s RouteSpec) Validate() error {
+	if !validID(s.ID) || !validID(s.Node) || len(s.Candidates) < 2 || len(s.Candidates) > 8 || s.IntervalSeconds < 15 || s.IntervalSeconds > 3600 {
+		return fmt.Errorf("invalid route configuration")
+	}
+	if s.Policy != Balanced && s.Policy != Latency && s.Policy != Throughput {
+		return fmt.Errorf("invalid route policy")
+	}
+	if s.Protocol != "" && s.Protocol != "tcp" && s.Protocol != "udp" && s.Protocol != "both" {
+		return fmt.Errorf("invalid route protocol")
+	}
+	if host, _, err := splitEndpoint(s.Listen); err != nil || net.ParseIP(host) == nil {
+		return fmt.Errorf("route requires IP listen endpoint")
+	}
+	seen := make(map[string]bool)
+	addresses := make(map[string]bool)
+	for _, c := range s.Candidates {
+		host, _, err := splitEndpoint(c.Address)
+		if !validID(c.Instance) || seen[c.Instance] || addresses[c.Address] || err != nil || !net.ParseIP(host).IsLoopback() {
+			return fmt.Errorf("route candidates must be distinct local forwarding endpoints")
+		}
+		seen[c.Instance] = true
+		addresses[c.Address] = true
+	}
+	return nil
+}
+
+func startRoute(ctx context.Context, spec RouteSpec, probes map[string]ProbeConfig, client *http.Client) (*routeRuntime, error) {
+	if err := spec.Validate(); err != nil {
+		return nil, err
+	}
+	for _, c := range spec.Candidates {
+		if _, ok := probes[c.Instance]; !ok {
+			return nil, fmt.Errorf("route candidate has no authenticated probe")
+		}
+	}
+	var listener net.Listener
+	var datagrams *net.UDPConn
+	var udp4 *ipv4.PacketConn
+	var err error
+	if spec.Protocol != "udp" {
+		listener, err = net.Listen("tcp", spec.Listen)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if spec.Protocol == "udp" || spec.Protocol == "both" {
+		addr, err := net.ResolveUDPAddr("udp", spec.Listen)
+		if err == nil {
+			network := "udp"
+			if addr.IP.To4() != nil {
+				network = "udp4"
+			}
+			datagrams, err = net.ListenUDP(network, addr)
+			if err == nil && runtime.GOOS == "linux" && addr.IP.To4() != nil && addr.IP.IsUnspecified() {
+				udp4 = ipv4.NewPacketConn(datagrams)
+				err = udp4.SetControlMessage(ipv4.FlagDst, true)
+			}
+		}
+		if err != nil {
+			if datagrams != nil {
+				datagrams.Close()
+			}
+			if listener != nil {
+				listener.Close()
+			}
+			return nil, err
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	r := &routeRuntime{spec: spec, probes: probes, status: RouteStatus{ID: spec.ID, Reason: "awaiting verified measurements"}, trials: make(map[string][]Trial), failures: make(map[string]int), healthFailures: make(map[string]int), listener: listener, udp: datagrams, udp4: udp4, udpFlows: make(map[udpFlowKey]*udpFlow), cancel: cancel}
+	if listener != nil {
+		r.tcpReady.Store(true)
+		go r.accept(ctx)
+	}
+	if datagrams != nil {
+		r.udpReady.Store(true)
+		go r.serveDatagrams(ctx)
+	}
+	go r.monitor(ctx, client)
+	go r.healthMonitor(ctx, client)
+	return r, nil
+}
+
+func (r *routeRuntime) snapshot() RouteStatus {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	s := r.status
+	s.Ready = r.readyLocked(time.Now())
+	spec := r.spec
+	s.Spec = &spec
+	s.Measurements = append([]Measurement(nil), s.Measurements...)
+	s.Health = make(map[string]bool, len(r.status.Health))
+	for k, v := range r.status.Health {
+		s.Health[k] = v
+	}
+	return s
+}
+func (r *routeRuntime) stop() {
+	r.tcpReady.Store(false)
+	r.udpReady.Store(false)
+	r.cancel()
+	if r.listener != nil {
+		_ = r.listener.Close()
+	}
+	if r.udp != nil {
+		_ = r.udp.Close()
+	}
+	r.udpMu.Lock()
+	defer r.udpMu.Unlock()
+	for _, flow := range r.udpFlows {
+		_ = flow.conn.Close()
+	}
+}
+
+func (r *routeRuntime) settings() (RouteSpec, map[string]ProbeConfig, uint64) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.spec, r.probes, r.revision
+}
+func (r *routeRuntime) replace(spec RouteSpec, probes map[string]ProbeConfig) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	unchanged := make(map[string]bool)
+	for _, candidate := range spec.Candidates {
+		for _, old := range r.spec.Candidates {
+			if candidate == old && probes[candidate.Instance] == r.probes[candidate.Instance] {
+				unchanged[candidate.Instance] = true
+				break
+			}
+		}
+	}
+	health := make(map[string]bool)
+	for id, healthy := range r.status.Health {
+		if unchanged[id] {
+			health[id] = healthy
+		}
+	}
+	measurements := make([]Measurement, 0, len(r.status.Measurements))
+	for _, measurement := range r.status.Measurements {
+		if unchanged[measurement.CandidateID] {
+			measurements = append(measurements, measurement)
+		}
+	}
+	r.spec, r.probes = spec, probes
+	r.revision++
+	clear(r.trials)
+	clear(r.failures)
+	clear(r.healthFailures)
+	r.status.Health, r.status.Measurements = health, measurements
+	if !unchanged[r.status.Active] {
+		r.status.HealthCheckedAt = time.Time{}
+		r.status.Previous = r.status.Active
+		r.status.Active = ""
+	}
+	r.status.Reason = "route configuration updated; verifying candidates"
+}
+
+func (r *routeRuntime) accept(ctx context.Context) {
+	defer r.tcpReady.Store(false)
+	defer r.listener.Close()
+	context.AfterFunc(ctx, func() { _ = r.listener.Close() })
+	slots := make(chan struct{}, 512)
+	for {
+		conn, err := r.listener.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			go func() { defer func() { <-slots }(); r.relay(ctx, conn) }()
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func (r *routeRuntime) relay(ctx context.Context, local net.Conn) {
+	defer local.Close()
+	r.mu.RLock()
+	status, spec := r.status, r.spec
+	r.mu.RUnlock()
+	if status.Active == "" {
+		return
+	}
+	var remote net.Conn
+	// Retry only a failed connection setup. Established streams remain on their
+	// original candidate and application bytes are never replayed.
+	order := []string{status.Active}
+	for _, m := range status.Measurements {
+		up, observed := status.Health[m.CandidateID]
+		if m.CandidateID != status.Active && (!observed || up) && m.Verified && m.Received == m.Sent && time.Since(m.MeasuredAt) < time.Duration(spec.IntervalSeconds*3)*time.Second {
+			order = append(order, m.CandidateID)
+		}
+	}
+	for _, id := range order {
+		for _, c := range spec.Candidates {
+			if c.Instance == id {
+				dialer := net.Dialer{Timeout: 3 * time.Second}
+				candidate, err := dialer.DialContext(ctx, "tcp", c.Address)
+				if err == nil {
+					remote = candidate
+				}
+				break
+			}
+		}
+		if remote != nil {
+			break
+		}
+	}
+	if remote == nil {
+		return
+	}
+	defer remote.Close()
+	stop := context.AfterFunc(ctx, func() { _ = local.Close(); _ = remote.Close() })
+	defer stop()
+	done := make(chan struct{}, 2)
+	copyHalf := func(dst, src net.Conn) {
+		_, _ = io.Copy(dst, src)
+		if half, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = half.CloseWrite()
+		}
+		done <- struct{}{}
+	}
+	go copyHalf(local, remote)
+	go copyHalf(remote, local)
+	<-done
+	<-done
+}
+
+func (r *routeRuntime) monitor(ctx context.Context, client *http.Client) {
+	for {
+		spec, probes, revision := r.settings()
+		var measurements []Measurement
+		// Run bulk measurements sequentially to avoid competing synthetic
+		// transfers on shared server interfaces. Health probes run separately.
+		for _, c := range spec.Candidates {
+			cfg := probes[c.Instance]
+			var m Measurement
+			if CheckProbe(ctx, client, cfg) {
+				m, _ = Measure(ctx, client, cfg)
+			} else {
+				m = Measurement{CandidateID: cfg.CandidateID, Source: cfg.Source, Destination: cfg.Destination, Workload: ProbeWorkload, MeasuredAt: time.Now(), Sent: 1}
+			}
+			measurements = append(measurements, m)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		r.evaluate(ctx, client, measurements, time.Now(), revision)
+		timer := time.NewTimer(time.Duration(spec.IntervalSeconds) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *routeRuntime) healthMonitor(ctx context.Context, client *http.Client) {
+	for {
+		spec, probes, revision := r.settings()
+		health := make(map[string]bool)
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		limit := make(chan struct{}, 3)
+		for _, candidate := range spec.Candidates {
+			cfg := probes[candidate.Instance]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case limit <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				ok := CheckProbe(ctx, client, cfg)
+				<-limit
+				mu.Lock()
+				health[cfg.CandidateID] = ok
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return
+		}
+		r.applyHealth(health, revision, time.Now())
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *routeRuntime) applyHealth(health map[string]bool, revision uint64, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revision != revision {
+		return
+	}
+	r.status.Health = health
+	r.status.HealthCheckedAt = now
+	for id, ok := range health {
+		if ok {
+			r.healthFailures[id] = 0
+		} else {
+			r.healthFailures[id]++
+		}
+	}
+	active := r.status.Active
+	if active == "" || r.healthFailures[active] < 2 {
+		return
+	}
+	var measurements []Measurement
+	for _, m := range r.status.Measurements {
+		if health[m.CandidateID] && m.CandidateID != active {
+			m.Destination = "route-" + r.spec.ID
+			measurements = append(measurements, m)
+		}
+	}
+	ranked, err := Rank(measurements, r.spec.Policy, routeTargets(r.spec.IntervalSeconds), now)
+	if err != nil {
+		return
+	}
+	r.status.Previous = active
+	r.status.Active = ""
+	r.status.Reason = "active health check failed; no verified backup"
+	for _, candidate := range ranked {
+		if candidate.Eligible {
+			r.status.Active = candidate.CandidateID
+			r.status.Reason = "health-check failover"
+			break
+		}
+	}
+	r.lastSwitch = now
+	clear(r.trials)
+}
+
+func routeTargets(interval int) Targets {
+	return Targets{MaxAge: max(2*time.Minute, time.Duration(interval*4+60)*time.Second), MinSamples: 24, MaxLoss: .05, TargetRTTMS: 100, TargetJitterMS: 20, TargetMbps: 100}
+}
+
+// The route declares equivalent service destinations. Normalize only for
+// comparing these explicitly associated candidates; keep original measurements.
+func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measurements []Measurement, now time.Time, revision uint64) {
+	r.mu.Lock()
+	if r.revision != revision {
+		r.mu.Unlock()
+		return
+	}
+	spec, probes := r.spec, r.probes
+	byID := make(map[string]Measurement)
+	normalized := make([]Measurement, 0, len(measurements))
+	for _, m := range measurements {
+		byID[m.CandidateID] = m
+		m.Destination = "route-" + spec.ID
+		normalized = append(normalized, m)
+	}
+	ranked, err := Rank(normalized, spec.Policy, routeTargets(spec.IntervalSeconds), now)
+	if err != nil {
+		r.mu.Unlock()
+		return
+	}
+	eligible := make(map[string]bool)
+	best := ""
+	for _, rec := range ranked {
+		up, observed := r.status.Health[rec.CandidateID]
+		eligible[rec.CandidateID] = rec.Eligible && (!observed || up)
+		if eligible[rec.CandidateID] && best == "" {
+			best = rec.CandidateID
+		}
+	}
+	r.status.Measurements = measurements
+	active := r.status.Active
+	for _, c := range r.spec.Candidates {
+		if eligible[c.Instance] {
+			r.failures[c.Instance] = 0
+		} else {
+			r.failures[c.Instance]++
+		}
+	}
+	if active == "" || r.failures[active] >= 2 {
+		if best == "" {
+			r.status.Active = ""
+			r.status.Reason = "no verified route candidate"
+		} else {
+			r.status.Previous = active
+			r.status.Active = best
+			r.status.Reason = "verified failover"
+			r.lastSwitch = now
+		}
+		clear(r.trials)
+		r.mu.Unlock()
+		return
+	}
+	if !r.spec.Optimize || !eligible[active] || best == "" || best == active || now.Sub(r.lastSwitch) < 2*time.Minute {
+		r.mu.Unlock()
+		return
+	}
+	b, c := byID[active], byID[best]
+	b.Destination, c.Destination = "route-"+r.spec.ID, "route-"+r.spec.ID
+	for id := range r.trials {
+		if id != best {
+			delete(r.trials, id)
+		}
+	}
+	r.trials[best] = append(r.trials[best], Trial{Baseline: b, Candidate: c})
+	if len(r.trials[best]) > 3 {
+		r.trials[best] = r.trials[best][len(r.trials[best])-3:]
+	}
+	decision, _ := Optimize(r.trials[best], spec.Policy, routeTargets(spec.IntervalSeconds), now)
+	if !decision.Improve {
+		r.mu.Unlock()
+		return
+	}
+	// Switch only new flows, then immediately recheck quality. If the trial
+	// regresses, restore the previous candidate atomically; it was kept warm.
+	r.status.Previous = active
+	r.status.Active = best
+	r.status.Reason = "optimization trial"
+	r.mu.Unlock()
+	verified, probeErr := Measure(ctx, client, probes[best])
+	verified.Destination = "route-" + spec.ID
+	post, rankErr := Rank([]Measurement{b, verified}, spec.Policy, routeTargets(spec.IntervalSeconds), time.Now())
+	good := probeErr == nil && rankErr == nil && len(post) == 2 && post[0].CandidateID == best && post[0].Eligible && verified.Received >= b.Received && verified.P95RTTMS <= b.P95RTTMS*1.05 && verified.JitterMS <= b.JitterMS*1.05+1 && verified.UploadMbps >= b.UploadMbps*.95 && verified.DownloadMbps >= b.DownloadMbps*.95
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revision != revision || r.status.Active != best {
+		return
+	}
+	if !good {
+		r.status.Active = active
+		r.status.Reason = "optimization rolled back after verification"
+	} else {
+		r.status.Reason = "optimization verified"
+	}
+	r.lastSwitch = now
+	clear(r.trials)
+}

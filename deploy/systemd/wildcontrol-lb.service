@@ -1,0 +1,17 @@
+[Unit]
+Description=WildControl verified HTTPS management load balancer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/haproxy -W -db -f /etc/wildcontrol/haproxy.cfg
+Restart=on-failure
+RestartSec=3s
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

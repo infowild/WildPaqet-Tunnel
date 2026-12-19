@@ -1,0 +1,13 @@
+[Unit]
+Description=WildControl entry VIP failover
+After=network-online.target wildcontrol-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/keepalived -n -l -P -f /etc/wildcontrol/keepalived.conf -p /run/wildcontrol-vrrp.pid -r /run/wildcontrol-vrrp-child.pid
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

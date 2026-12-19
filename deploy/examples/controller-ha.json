@@ -1,0 +1,11 @@
+{
+  "listen": "10.20.0.11:8443",
+  "certificate": "/etc/wildcontrol/panel.crt",
+  "key": "/etc/wildcontrol/panel.key",
+  "admin_token": "REPLACE_WITH_RANDOM_SHARED_ADMIN_TOKEN",
+  "nodes": {},
+  "database": {
+    "cluster": "wild-v4",
+    "dsn": "postgres://wildcontrol:REPLACE_WITH_ENCODED_PASSWORD@db-a.example.com:5432,db-b.example.com:5432/wildcontrol?sslmode=verify-full&sslrootcert=/etc/wildcontrol/database-ca.crt&target_session_attrs=read-write"
+  }
+}

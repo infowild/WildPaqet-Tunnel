@@ -1,0 +1,6 @@
+{
+  "listen": "127.0.0.1:25100",
+  "certificate": "/etc/wildcontrol/probe.crt",
+  "key": "/etc/wildcontrol/probe.key",
+  "token": "REPLACE_WITH_UNIQUE_RANDOM_PROBE_TOKEN"
+}

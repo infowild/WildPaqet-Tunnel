@@ -9,6 +9,7 @@ import (
 	"paqet/internal/conf"
 	"paqet/internal/flog"
 	"paqet/internal/server"
+	"paqet/internal/tnet"
 )
 
 func startServer(cfg *conf.Conf) {
@@ -23,6 +24,7 @@ func startServer(cfg *conf.Conf) {
 	if err := server.Start(ctx); err != nil {
 		flog.Fatalf("Server encountered an error: %v", err)
 	}
+	startTelemetry(ctx, cfg, func() (int, int) { n := tnet.ServerSessions(); return n, n })
 
 	<-ctx.Done()
 	fmt.Println("Shutdown signal received, shutting down...")

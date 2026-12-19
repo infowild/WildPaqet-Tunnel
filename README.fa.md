@@ -2,24 +2,40 @@
 
 # WildPaqet Tunnel
 
-**تونل پوششی HTTP/2 واقعی روی TLS با سازگاری Direct-TLS و Raw-KCP**
+**مدیریت چهار هسته تونل، مانیتورینگ و Failover مبتنی بر اندازه‌گیری در V4**
 
-[![Version](https://img.shields.io/badge/version-9.21--v3-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/tree/wild-paqet-v3)
-[![Core](https://img.shields.io/badge/core-v3.5.2--wildpaqet-1B4332?style=for-the-badge)](./core)
+[![Version](https://img.shields.io/badge/version-4.0.0--rc.2-0B6E4F?style=for-the-badge)](docs/V4-CONTROL.md)
+[![Core](https://img.shields.io/badge/core-v4.0.0--rc.2-1B4332?style=for-the-badge)](./core)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 
-[English](README.md) · [مخزن](https://github.com/infowild/WildPaqet-Tunnel) · [هسته v3](./core) · [نصب v3](docs/V3-INSTALL.md)
+[English](README.md) · [مخزن](https://github.com/infowild/WildPaqet-Tunnel) · [راهنمای نصب و پنل V4](docs/V4-CONTROL.md) · [معماری V4](docs/V4-ARCHITECTURE.md) · [نصب v3](docs/V3-INSTALL.md)
 
 <br/>
 
-### پایدار (main)
+### نصب و افزونگی V4
+
+بسته‌های آماده را از [Releases](https://github.com/infowild/WildPaqet-Tunnel/releases) دریافت کنید و برای شروع روی دو سرور ایران و خارج از [راهنمای اولین تانل](docs/V4-AUTOMATION.md#first-tunnel-with-two-servers) و [نمونه Inventory دو سرور](deploy/examples/fleet-first-tunnel.json) استفاده کنید. اسکریپت نصب با `--dependencies` پیش‌نیازهای لازم سرورها را نیز نصب می‌کند.
+
+از پوشه همین پروژه در لینوکس amd64 یا arm64:
+
+```bash
+bash scripts/package-v4-linux.sh ./wildpaqet-v4-linux.tar.gz
+```
+
+راهنمای [Controller، Agent، نصب و مدیریت مسیرها](docs/V4-CONTROL.md) شامل ساخت تونل، Failover، Pool Trial و Rollback است.
+
+برای نصب چند Controller با وضعیت مشترک PostgreSQL، افزونگی ورودی با IP مجازی، انتقال سرویس و آزمایش خرابی در سرور واقعی، از [راهنمای استقرار HA](docs/V4-HA.md) و [گزارش بررسی امنیت](docs/V4-SECURITY.md) استفاده کنید.
+
+برای نصب خودکار همه میزبان‌ها با Inventory مشترک از [راهنمای نصب خودکار V4](docs/V4-AUTOMATION.md) استفاده کنید. [WildBack](docs/V4-WILDBACK.md) هسته چهارم برای تانل معکوس است.
+
+### منیجر پایدار قبلی (main)
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/infowild/WildPaqet-Tunnel/main/wildpaqet.sh)
 ```
 
-### WildPaqet v3 (این برنچ)
+### WildPaqet v3 (برنچ قبلی)
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/infowild/WildPaqet-Tunnel/wild-paqet-v3/wildpaqet.sh)
@@ -552,7 +568,7 @@ OS جدیدتر یا بیلد از سورس؛ برای پورت: `ss -tuln` / `l
 
 ## لایسنس
 
-MIT
+هسته WildPaqet و مدیریت آن MIT هستند. هسته‌های مستقل مجوز خودشان را دارند و سورس تغییریافته WildBack تحت [GNU AGPL v3](deploy/wildback/LICENSE) منتشر می‌شود.
 
 <div align="center">
 

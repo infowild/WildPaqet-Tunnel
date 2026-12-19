@@ -61,6 +61,8 @@ func (s *Server) listen(ctx context.Context, listener tnet.Listener) {
 		flog.Infof("accepted new connection from %s (local: %s)", conn.RemoteAddr(), conn.LocalAddr())
 
 		go func() {
+			tnet.SessionOpened()
+			defer tnet.SessionClosed()
 			defer conn.Close()
 			defer s.listener.DeleteClientTCPF(conn.RemoteAddr())
 			s.handleConn(ctx, conn)

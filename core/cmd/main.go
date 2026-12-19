@@ -14,7 +14,7 @@ import (
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "paqet",
+	Use:   "wildpaqet",
 	Short: "KCP transport over raw TCP packet.",
 	Long:  `paqet is a bidirectional packet-level proxy using KCP and raw socket transport with encryption.`,
 }

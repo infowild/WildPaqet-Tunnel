@@ -1,0 +1,10 @@
+{
+  "interface": "eth0",
+  "source_ip": "10.30.0.11",
+  "peers": ["10.30.0.12"],
+  "virtual_ip": "10.30.0.100/24",
+  "router_id": 42,
+  "priority": 150,
+  "health_address": "127.0.0.1:26000",
+  "route_id": "public-service"
+}

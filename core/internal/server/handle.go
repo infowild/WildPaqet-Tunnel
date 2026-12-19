@@ -15,6 +15,7 @@ func (s *Server) handleConn(ctx context.Context, conn tnet.Conn) {
 			flog.Errorf("failed to accept stream on %s: %v", conn.RemoteAddr(), err)
 			return
 		}
+		strm = tnet.TrackStream(strm)
 		go func() {
 			defer strm.Close()
 			s.handleStrm(ctx, strm)

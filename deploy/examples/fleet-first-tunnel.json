@@ -1,0 +1,16 @@
+{
+  "cluster": "first-tunnel",
+  "controller_port": 8443,
+  "probe_port": 25100,
+  "hosts": [
+    {"id":"iran","ssh":"root@192.0.2.10","address":"192.0.2.10","roles":["controller","agent"]},
+    {"id":"kharej","ssh":"root@198.51.100.20","address":"198.51.100.20","roles":["agent","probe"]}
+  ],
+  "tunnels": [
+    {"id":"first-wp","entry":"iran","exit":"kharej","engine":"wildpaqet","carrier":"stealth","pool":2,"tunnel_port":27100,"entry_forward":"127.0.0.1:18101","target":"127.0.0.1:443","protocol":"tcp","probe_forward":"127.0.0.1:18102"},
+    {"id":"first-wg","entry":"iran","exit":"kharej","engine":"wildguard","carrier":"tcp-tls","pool":2,"tunnel_port":27110,"entry_forward":"127.0.0.1:18111","target":"127.0.0.1:443","protocol":"tcp","probe_forward":"127.0.0.1:18112","entry_metrics":"127.0.0.1:19113","exit_metrics":"127.0.0.1:19114"}
+  ],
+  "routes": [
+    {"id":"first-service","node":"iran","listen":"0.0.0.0:8444","protocol":"tcp","policy":"balanced","interval_seconds":60,"optimize":true,"candidates":[{"instance":"first-wp"},{"instance":"first-wg"}]}
+  ]
+}

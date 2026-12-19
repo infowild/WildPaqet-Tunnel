@@ -25,6 +25,7 @@ func startClient(cfg *conf.Conf) {
 	if err := client.Start(ctx); err != nil {
 		flog.Fatalf("Client encountered an error: %v", err)
 	}
+	startTelemetry(ctx, cfg, client.PoolHealth)
 
 	for _, ss := range cfg.SOCKS5 {
 		s, err := socks.New(client)

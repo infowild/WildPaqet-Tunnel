@@ -1,0 +1,196 @@
+# V4 automated fleet deployment
+
+`scripts/setup-v4.sh` is the installation entry point for a fleet of Debian or
+Ubuntu Linux servers. It prepares a reusable private deployment plan, generates
+per-host TLS certificates and role configurations, transfers the selected
+architecture's verified archive over SSH, installs and starts the services,
+provisions native tunnel pairs and route groups through the Controller, and
+waits for authenticated path verification and HA readiness.
+
+## Requirements
+
+- An operator workstation with Bash, Python 3, OpenSSL, OpenSSH, curl, tar and a trusted
+  copy of the V4 deployment archive and checksum. SSH host keys must already be
+  verified, and each SSH target must allow key-based login as root or passwordless
+  `sudo` for the installation. Targets must run Debian or Ubuntu with systemd
+  and access to their configured apt package repositories.
+- A working management network and the service-specific addresses/ports in the
+  inventory. For HA controllers, provision one fenced, synchronous PostgreSQL
+  cluster with its TLS CA, database and least-privilege application login. The
+  installer can initialize the state schema and grants through an explicit DBA
+  connection, while PostgreSQL promotion and fencing remain the responsibility
+  of the database infrastructure. See [V4 HA](V4-HA.md).
+- For VRRP, all entry peers must share a suitable private IPv4 network, with
+  the expected source addresses, compatible provider networking and firewall
+  rules permitting only the intended unicast VRRP peers. The script validates
+  the topology and installs a dedicated Keepalived service. For cross-site
+  entries use the infrastructure's redundant TCP/UDP load balancer or fenced
+  floating address. The `lb` role optionally provisions an HTTPS management
+  load balancer with verified backend TLS. A single LB is one fault domain.
+
+## Prepare and deploy
+
+Build or obtain the archive for the target architecture. `package-v4-linux.sh`
+builds for the current Linux architecture. A mixed architecture fleet can
+provide one archive per architecture using `--extra-archive`.
+
+The public GitHub release contains the WildPaqet, WildControl and WildBack
+executables, including the corresponding modified WildBack source and license.
+Fetch the two unmodified upstream engines directly from their official releases
+and verify them against the pinned manifest before using the local installer:
+
+```sh
+sha256sum --check wildpaqet-v4-linux-amd64.tar.gz.sha256
+tar -xzf wildpaqet-v4-linux-amd64.tar.gz
+bash wildpaqet-v4/scripts/complete-v4-bundle.sh ./wildpaqet-v4-local-linux-amd64.tar.gz
+```
+
+Use the resulting `wildpaqet-v4-local-linux-amd64.tar.gz` and its adjacent
+checksum as the archive in the installation commands below. The ARM64 version
+follows the same procedure using its architecture-specific release asset.
+
+### First tunnel with two servers
+
+Copy `deploy/examples/fleet-first-tunnel.json` from the extracted release.
+Replace the example Iran and Kharej addresses and SSH targets with real values.
+This profile has one controller on the Iran host and one agent on each host;
+it requires no PostgreSQL. It provisions WildPaqet and WildGuard as two
+verified TCP paths to the same application on Kharej port 443, and exposes a
+stable Iran TCP listener on port 8444 with measured route optimization.
+Adjust `target` on both candidates to the actual service address and port.
+Make controller TCP 8443 reachable only from the operator and enrolled agents,
+Kharej TCP 27100 and 27110 reachable from Iran, and Iran TCP 8444 reachable
+from intended service clients. Probe and native forward ports stay on loopback.
+
+```sh
+cp wildpaqet-v4/deploy/examples/fleet-first-tunnel.json inventory.json
+chmod 600 inventory.json
+bash wildpaqet-v4/scripts/setup-v4.sh install inventory.json ./wildpaqet-v4-local-linux-amd64.tar.gz --plan-dir ./private-fleet --dependencies
+```
+
+The installer prints the Controller URL and location of the private admin
+credential. Import `private-fleet/ca/ca.crt` into the administrator's browser
+trust store and open the Controller HTTPS address, then connect with the admin
+token. The tunnel rows should be active, and the `first-service` route should
+have a verified active candidate before connecting clients to Iran port 8444.
+
+### Build a local deployment archive from source
+
+```sh
+bash scripts/package-v4-linux.sh ./wildpaqet-v4-linux-amd64.tar.gz
+cp deploy/examples/fleet.json inventory.json
+chmod 600 inventory.json
+```
+
+Edit the inventory before deployment. Each host has a unique `id`, an `ssh`
+target or SSH-config alias, its reachable management `address`, and a list of
+roles (`controller`, `agent`, `probe`, or `lb`). An optional `tunnel_host`
+overrides the management address used by tunnel peers. The `tunnels` objects
+are the same fields accepted by the Controller's tunnel API. Probe URLs and
+per-exit secrets are populated by the plan. Native loopback forwarding, common
+entry listener addresses, duplicate bind ports, candidate ownership, and
+consistent VRRP membership, addresses, IDs and peer sets are validated before
+SSH deployment. A node's entry group route ID must match its VRRP route ID.
+
+For an optional `lb` host, set `panel_host` to the DNS name clients will use
+and `panel_port` (default 443). The installer generates its certificate and
+an HAProxy configuration targeting all Controllers with verified certificates.
+The controller names in that generated backend configuration are authenticated
+through their generated certificate SANs. Configure DNS/routing for the panel
+address on the intended network. For an existing provider-managed load balancer,
+omit the `lb` role and configure its HTTPS readiness checks for `/healthz`.
+
+Example optional member for the `hosts` array:
+
+```json
+{"id":"panel","ssh":"root@panel","address":"10.20.0.15","roles":["lb"],"panel_host":"panel.example.com","panel_port":443}
+```
+
+Make sure the database DSN has `sslmode=verify-full` and
+`target_session_attrs=read-write`, and its `ca_file` names the local trusted CA
+file. The plan copies that CA certificate to the Controller profiles and sets
+the correct installed path. An existing standalone deployment configuration
+can use one Controller and omit `database`. HA requires the shared database.
+
+```sh
+bash scripts/setup-v4.sh plan inventory.json ./private-fleet
+bash scripts/setup-v4.sh deploy ./private-fleet ./wildpaqet-v4-linux-amd64.tar.gz --dependencies
+```
+
+The same operation can be issued as one command. It creates a new private plan
+if needed and otherwise reuses the exact inventory-matching plan:
+
+```sh
+bash scripts/setup-v4.sh install inventory.json ./wildpaqet-v4-linux-amd64.tar.gz --plan-dir ./private-fleet --dependencies
+```
+
+If the PostgreSQL login/database already exist but the WildControl schema or
+grants have not yet been initialized, add
+`--schema-admin-dsn-file /secure/path/dba-dsn.txt`. The file must contain the
+DBA connection URI and have private permissions. PostgreSQL client tools must
+be installed on the workstation. The application login is granted only schema
+usage and table select, insert and update. Provision and fence the DB cluster
+using your infrastructure before executing this command.
+
+The script checks all SSH identities, remote privilege and architecture before
+installing on any host. With `--dependencies`, it bootstraps Python, tar, gzip
+and core utilities before uploading to minimal targets that lack them. It installs
+the runtime packages (OpenSSL, CA certificates, libpcap, account/service tools,
+iproute2 and iptables) noninteractively, plus Keepalived or HAProxy on corresponding
+hosts. It checks the required commands before service installation. Systemd must
+already be the host service manager and SSH access must be configured.
+It transfers host-specific profiles and the archive
+into a private remote temporary directory. The archive's SHA-256 is verified
+both on the workstation and remotely. Controller roles are installed first,
+then the other hosts. `--dependencies` installs the required Debian/Ubuntu
+runtime packages. The installer uses dedicated service accounts, checks configs
+under their own identities, adds fleet CA trust only to the Agent service and
+its native child processes, enables services, tests controller readiness and
+authenticated probe echoes, and validates Keepalived/HAProxy configurations.
+It checks live Agent heartbeats through the Controller and waits for each
+tunnel's paired verification, the configured routes, all entry group members
+and exactly one VIP owner for groups that use VRRP.
+
+The `private-fleet` directory contains the fleet CA private key, the admin token,
+the initial static node credentials, the per-host TLS keys and tunnel probe
+credentials. Preserve it securely and do not publish it. Only a host's own
+profile is transferred to that host. Initial static node credentials are shared
+between the Controllers for repeatable unattended deployment. Dynamic node
+enrollment and revocation can still be performed through the panel for later
+hosts. Rotate static credentials with the coordinated HA procedure.
+
+The script can be run again with the same inventory plan and archive after a
+recoverable error. Different existing role configurations are rejected before
+installation. For unchanged configurations the script can reconcile previously
+queued jobs. A failed tunnel deployment is reported and must be investigated or
+revised using a new tunnel ID. Do not regenerate the fleet CA or credentials to
+retry an existing deployment. Upgrade/migration from an older live fleet needs
+a planned maintenance window and its existing credentials and state. The fleet
+installer rejects a different executable set while any local WildControl role
+is running.
+
+## Local installation and provisioning
+
+When SSH orchestration is unavailable, transfer the archive and each host's own
+profile over a trusted channel, verify the archive checksum, extract it, and run:
+
+```sh
+sudo bash wildpaqet-v4/scripts/setup-v4.sh apply /private/profile-directory --dependencies
+```
+
+When all hosts are installed, the operator can provision and verify the routes
+using the same plan:
+
+```sh
+bash scripts/setup-v4.sh provision ./private-fleet
+bash scripts/setup-v4.sh verify ./private-fleet
+```
+
+The script does not change firewalls, kernel TCP settings, or existing service
+configurations. Restrict management, tunnel and VRRP ports using the site's
+network policy. Starting VRRP before tunnels are verified is safe because its
+mandatory local health check does not permit entry ownership until the routes
+are ready. Initial commissioning must still include external client TCP/UDP
+payloads, controlled Controller and entry outage scenarios and WAN quality tests.
+The automated checks use the common tunnel probe workload and observed entry
+health. They cannot certify an unrelated application at the destination.

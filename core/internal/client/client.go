@@ -89,3 +89,18 @@ func formatServerAddrs(s conf.Server) string {
 	}
 	return strings.Join(parts, ", ")
 }
+
+// PoolHealth is called after Start has published the immutable slot list.
+// Busy slots are excluded from the ready count until observed again.
+func (c *Client) PoolHealth() (int, int) {
+	ready := 0
+	for _, slot := range c.iter.Items {
+		if slot.mu.TryLock() {
+			if slot.conn != nil && !slot.conn.IsClosed() {
+				ready++
+			}
+			slot.mu.Unlock()
+		}
+	}
+	return ready, len(c.iter.Items)
+}

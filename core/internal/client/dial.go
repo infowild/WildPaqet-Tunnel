@@ -108,6 +108,6 @@ func (c *Client) newStrm(ctx context.Context) (tnet.Strm, error) {
 			_ = strm.Close()
 			return nil, err
 		}
-		return strm, nil
+		return tnet.TrackStream(strm), nil
 	}
 }

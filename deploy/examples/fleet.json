@@ -1,0 +1,24 @@
+{
+  "cluster": "wild-v4",
+  "controller_port": 8443,
+  "probe_port": 25100,
+  "database": {
+    "dsn": "postgres://wildcontrol:REPLACE_PASSWORD@db-a.example.com:5432,db-b.example.com:5432/wildcontrol?sslmode=verify-full&target_session_attrs=read-write",
+    "ca_file": "/path/to/verified-database-ca.crt"
+  },
+  "hosts": [
+    {"id":"controller-a","ssh":"root@controller-a","address":"10.20.0.11","roles":["controller"]},
+    {"id":"controller-b","ssh":"root@controller-b","address":"10.20.0.12","roles":["controller"]},
+    {"id":"entry-a","ssh":"root@entry-a","address":"10.30.0.11","roles":["agent"],"vrrp":[{"interface":"eth0","source_ip":"10.30.0.11","peers":["10.30.0.12"],"virtual_ip":"10.30.0.100/24","router_id":42,"priority":150,"route_id":"service"}]},
+    {"id":"entry-b","ssh":"root@entry-b","address":"10.30.0.12","roles":["agent"],"vrrp":[{"interface":"eth0","source_ip":"10.30.0.12","peers":["10.30.0.11"],"virtual_ip":"10.30.0.100/24","router_id":42,"priority":100,"route_id":"service"}]},
+    {"id":"exit-a","ssh":"root@exit-a","address":"10.30.0.21","roles":["agent","probe"]},
+    {"id":"exit-b","ssh":"root@exit-b","address":"10.30.0.22","roles":["agent","probe"]}
+  ],
+  "tunnels": [
+    {"id":"a-wp","entry":"entry-a","exit":"exit-a","engine":"wildpaqet","carrier":"stealth","pool":2,"tunnel_port":27100,"entry_forward":"127.0.0.1:27101","target":"127.0.0.1:443","protocol":"both","probe_forward":"127.0.0.1:27102"},
+    {"id":"a-wg","entry":"entry-a","exit":"exit-b","engine":"wildguard","carrier":"tcp-tls","pool":2,"tunnel_port":27110,"entry_forward":"127.0.0.1:27111","target":"127.0.0.1:443","protocol":"both","probe_forward":"127.0.0.1:27112","entry_metrics":"127.0.0.1:27113","exit_metrics":"127.0.0.1:27114"},
+    {"id":"b-ws","entry":"entry-b","exit":"exit-a","engine":"wildspeed","carrier":"tcp","pool":2,"tunnel_port":27120,"entry_forward":"127.0.0.1:27121","target":"127.0.0.1:443","protocol":"both","probe_forward":"127.0.0.1:27122"},
+    {"id":"b-wb","entry":"entry-b","exit":"exit-b","engine":"wildback","carrier":"tcp","pool":2,"tunnel_port":27130,"entry_forward":"127.0.0.1:27131","target":"127.0.0.1:443","protocol":"both","probe_forward":"127.0.0.1:27132"}
+  ],
+  "entry_groups":[{"id":"service","listen":"0.0.0.0:18443","protocol":"both","policy":"balanced","interval_seconds":30,"optimize":true,"members":[{"node":"entry-a","candidates":[{"instance":"a-wp"},{"instance":"a-wg"}]},{"node":"entry-b","candidates":[{"instance":"b-ws"},{"instance":"b-wb"}]}]}]
+}

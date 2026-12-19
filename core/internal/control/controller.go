@@ -1,0 +1,537 @@
+package control
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed web/index.html web/panel.js
+var panelFiles embed.FS
+
+type Job struct {
+	ID          string       `json:"id"`
+	Node        string       `json:"node"`
+	Instance    string       `json:"instance"`
+	Action      string       `json:"action"`
+	State       string       `json:"state"`
+	Error       string       `json:"error,omitempty"`
+	Measurement *Measurement `json:"measurement,omitempty"`
+	Deployment  *Deployment  `json:"deployment,omitempty"`
+	Parent      string       `json:"parent,omitempty"`
+	Route       *RouteSpec   `json:"route,omitempty"`
+	Inspection  *Inspection  `json:"inspection,omitempty"`
+	CreatedAt   time.Time    `json:"created_at"`
+	CompletedAt *time.Time   `json:"completed_at,omitempty"`
+}
+
+type Report struct {
+	Instances   []InstanceStatus `json:"instances"`
+	Result      *Job             `json:"result,omitempty"`
+	Engines     []Engine         `json:"engines,omitempty"`
+	Routes      []RouteStatus    `json:"routes,omitempty"`
+	Resources   *NodeResources   `json:"resources,omitempty"`
+	EntryHealth bool             `json:"entry_health,omitempty"`
+}
+
+type NodeStatus struct {
+	ID            string           `json:"id"`
+	LastSeen      time.Time        `json:"last_seen"`
+	Online        bool             `json:"online"`
+	Instances     []InstanceStatus `json:"instances"`
+	Engines       []Engine         `json:"engines,omitempty"`
+	Routes        []RouteStatus    `json:"routes,omitempty"`
+	Resources     *NodeResources   `json:"resources,omitempty"`
+	PanelEnrolled bool             `json:"panel_enrolled"`
+	EntryHealth   bool             `json:"entry_health,omitempty"`
+}
+
+type Controller struct {
+	mu          sync.Mutex
+	admin       string
+	tokens      map[string]string
+	enrolled    map[string]string
+	revoked     map[string]bool
+	nodes       map[string]NodeStatus
+	jobs        map[string]Job
+	tunnels     map[string]Tunnel
+	metrics     map[string]map[string][]MetricSample
+	entryGroups map[string]EntryGroup
+	statePath   string
+}
+
+type controllerState struct {
+	Jobs        map[string]Job                       `json:"jobs"`
+	Tunnels     map[string]Tunnel                    `json:"tunnels"`
+	Enrolled    map[string]string                    `json:"enrolled,omitempty"`
+	Revoked     map[string]bool                      `json:"revoked,omitempty"`
+	Nodes       map[string]NodeStatus                `json:"nodes,omitempty"`
+	Metrics     map[string]map[string][]MetricSample `json:"metrics,omitempty"`
+	EntryGroups map[string]EntryGroup                `json:"entry_groups,omitempty"`
+}
+
+func NewController(admin string, nodes map[string]string) (*Controller, error) {
+	if !validCredential(admin) {
+		return nil, fmt.Errorf("admin and node credentials must contain at least 32 characters")
+	}
+	c := &Controller{admin: admin, tokens: make(map[string]string), enrolled: make(map[string]string), revoked: make(map[string]bool), nodes: make(map[string]NodeStatus), jobs: make(map[string]Job), tunnels: make(map[string]Tunnel), metrics: make(map[string]map[string][]MetricSample), entryGroups: make(map[string]EntryGroup)}
+	seen := map[string]bool{admin: true}
+	for id, token := range nodes {
+		if !validID(id) || !validCredential(token) || seen[token] {
+			return nil, fmt.Errorf("invalid or duplicate node credentials")
+		}
+		seen[token] = true
+		c.tokens[id] = token
+		c.nodes[id] = NodeStatus{ID: id}
+	}
+	return c, nil
+}
+
+func validCredential(token string) bool {
+	if len(token) < 32 || len(token) > 256 || strings.HasPrefix(token, "REPLACE_WITH_") {
+		return false
+	}
+	for _, char := range token {
+		if char < 33 || char > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+// NewPersistentController restores queued and completed operations before
+// accepting agent traffic. Inventory is refreshed by agent heartbeats.
+func NewPersistentController(admin string, nodes map[string]string, path string) (*Controller, error) {
+	c, err := NewController(admin, nodes)
+	if err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, fmt.Errorf("state file is required")
+	}
+	c.statePath = path
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		if err := c.saveJobs(); err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := c.restoreState(data); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// restoreState is used once per shared-store transaction and during local
+// recovery. A completed transition is replayed if a previous save was interrupted.
+func (c *Controller) restoreState(data []byte) error {
+	var saved controllerState
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return err
+	}
+	if saved.Jobs != nil {
+		c.jobs = saved.Jobs
+		if saved.Tunnels != nil {
+			c.tunnels = saved.Tunnels
+		}
+		if saved.EntryGroups != nil {
+			c.entryGroups = saved.EntryGroups
+		}
+		for id, digest := range saved.Enrolled {
+			raw, err := hex.DecodeString(digest)
+			if err != nil || len(raw) != 32 || !validID(id) || c.tokens[id] != "" {
+				return fmt.Errorf("invalid enrollment state")
+			}
+			c.enrolled[id] = digest
+			c.nodes[id] = NodeStatus{ID: id}
+		}
+		for id, revoked := range saved.Revoked {
+			if !validID(id) || !revoked || c.enrolled[id] != "" || c.tokens[id] != "" {
+				return fmt.Errorf("invalid revocation state")
+			}
+			c.revoked[id] = true
+		}
+		for id, node := range saved.Nodes {
+			if _, ok := c.nodes[id]; ok && node.ID == id {
+				c.nodes[id] = node
+			}
+		}
+		for id, history := range saved.Metrics {
+			if _, ok := c.nodes[id]; ok {
+				c.metrics[id] = history
+			}
+		}
+	} else if err := json.Unmarshal(data, &c.jobs); err != nil || c.jobs == nil {
+		return fmt.Errorf("invalid controller state")
+	}
+	for id, job := range c.jobs {
+		if id != job.ID || id == "" || job.Instance == "" || (job.Action != "start" && job.Action != "stop" && job.Action != "probe" && job.Action != "deploy" && job.Action != "remove" && job.Action != "route" && job.Action != "route-remove" && job.Action != "inspect") || (job.State != "pending" && job.State != "succeeded" && job.State != "failed") {
+			return fmt.Errorf("invalid stored job")
+		}
+	}
+	for _, t := range c.tunnels {
+		if t.CurrentJob != "" {
+			job, ok := c.jobs[t.CurrentJob]
+			if !ok {
+				return fmt.Errorf("missing tunnel transition job")
+			}
+			if job.State != "pending" {
+				if err := c.advanceTunnel(job); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Controller) marshalState(shared bool) ([]byte, error) {
+	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, EntryGroups: c.entryGroups}
+	if shared {
+		state.Nodes, state.Metrics = c.nodes, c.metrics
+	}
+	return json.Marshal(state)
+}
+
+func (c *Controller) saveJobs() error {
+	if c.statePath == "" {
+		return nil
+	}
+	state, err := c.marshalState(false)
+	if err != nil {
+		return err
+	}
+	return atomicFile(c.statePath, state)
+}
+
+func authorized(r *http.Request, token string) bool {
+	if token == "" {
+		return false
+	}
+	want := sha256.Sum256([]byte("Bearer " + token))
+	got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+	return subtle.ConstantTimeCompare(want[:], got[:]) == 1
+}
+
+func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		http.Error(w, "invalid request", 400)
+		return false
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		http.Error(w, "invalid request", 400)
+		return false
+	}
+	return true
+}
+
+func respond(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func (c *Controller) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", servePanel("web/index.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("GET /panel.js", servePanel("web/panel.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("POST /v1/nodes/{id}/report", c.report)
+	mux.HandleFunc("GET /v1/nodes", c.adminOnly(c.inventory))
+	mux.HandleFunc("GET /v1/metrics", c.adminOnly(c.metricHistory))
+	mux.HandleFunc("POST /v1/nodes/enroll", c.adminOnly(c.enrollNode))
+	mux.HandleFunc("POST /v1/nodes/{id}/revoke", c.adminOnly(c.revokeNode))
+	mux.HandleFunc("POST /v1/jobs", c.adminOnly(c.enqueue))
+	mux.HandleFunc("GET /v1/jobs", c.adminOnly(c.listJobs))
+	mux.HandleFunc("POST /v1/optimize", c.adminOnly(c.optimize))
+	mux.HandleFunc("GET /v1/recommendations", c.adminOnly(c.recommend))
+	mux.HandleFunc("POST /v1/tunnels", c.adminOnly(c.createTunnel))
+	mux.HandleFunc("GET /v1/tunnels", c.adminOnly(c.listTunnels))
+	mux.HandleFunc("POST /v1/tunnels/{id}/action", c.adminOnly(c.tunnelAction))
+	mux.HandleFunc("POST /v1/routes", c.adminOnly(c.createRoute))
+	mux.HandleFunc("POST /v1/routes/{id}/remove", c.adminOnly(c.removeRoute))
+	mux.HandleFunc("GET /v1/entry-groups", c.adminOnly(c.listEntryGroups))
+	mux.HandleFunc("POST /v1/entry-groups", c.adminOnly(c.createEntryGroup))
+	mux.HandleFunc("POST /v1/entry-groups/{id}/remove", c.adminOnly(c.removeEntryGroup))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func servePanel(path, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := panelFiles.ReadFile(path)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+		_, _ = w.Write(data)
+	}
+}
+
+func (c *Controller) adminOnly(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(r, c.admin) {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		handler(w, r)
+	}
+}
+
+func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	c.mu.Lock()
+	allowed := c.authorizedNodeLocked(r, id)
+	c.mu.Unlock()
+	if !allowed {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	var report Report
+	if !decode(w, r, &report) {
+		return
+	}
+	if len(report.Instances) > 256 || len(report.Routes) > 128 || len(report.Engines) > 4 {
+		http.Error(w, "report exceeds inventory limits", 400)
+		return
+	}
+	seen := make(map[string]bool)
+	for _, i := range report.Instances {
+		if !validID(i.ID) || seen[i.ID] || len(i.State) > 64 || len(i.Error) > 2048 || (i.Telemetry != nil && len(i.Telemetry.Carrier) > 128) || !validEngine(i.Engine) {
+			http.Error(w, "invalid instance", 400)
+			return
+		}
+		seen[i.ID] = true
+	}
+	clear(seen)
+	for _, route := range report.Routes {
+		if !validID(route.ID) || seen[route.ID] || len(route.Measurements) > 8 || len(route.Health) > 8 || len(route.Reason) > 2048 || (route.Spec != nil && (route.Spec.ID != route.ID || route.Spec.Node != id || route.Spec.Validate() != nil)) || (route.VirtualIP != "" && !validEntryIP(route.VirtualIP)) || (route.OwnsVirtualIP && route.VirtualIP == "") {
+			http.Error(w, "invalid route status", 400)
+			return
+		}
+		seen[route.ID] = true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.authorizedNodeLocked(r, id) {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	if result := report.Result; result != nil {
+		if !validID(result.ID) || len(result.Error) > 8192 || (result.Inspection != nil && (len(result.Inspection.Config) > 64<<10 || len(result.Inspection.Logs) > 64<<10)) {
+			http.Error(w, "invalid job result", 400)
+			return
+		}
+		job, ok := c.jobs[result.ID]
+		if (ok && job.Node != id) || (result.State != "succeeded" && result.State != "failed") {
+			http.Error(w, "invalid job result", 400)
+			return
+		}
+		if ok && job.State == "pending" {
+			if result.Measurement != nil && (job.Action != "probe" || result.Measurement.Source != id || result.Measurement.CandidateID != job.Instance) {
+				http.Error(w, "invalid measurement", 400)
+				return
+			}
+			if job.Action == "probe" && result.State == "succeeded" && (result.Measurement == nil || !result.Measurement.Verified) {
+				http.Error(w, "missing verified measurement", 400)
+				return
+			}
+			old := job
+			job.State, job.Error = result.State, result.Error
+			completed := time.Now().UTC()
+			job.CompletedAt = &completed
+			job.Measurement = result.Measurement
+			if job.Action == "inspect" {
+				job.Inspection = result.Inspection
+			}
+			if job.Action == "deploy" {
+				job.Deployment = nil
+			}
+			c.jobs[job.ID] = job
+			if err := c.saveJobs(); err != nil {
+				c.jobs[job.ID] = old
+				http.Error(w, "could not persist job result", 500)
+				return
+			}
+		}
+		if ok && job.Parent != "" {
+			if err := c.advanceTunnel(c.jobs[job.ID]); err != nil {
+				http.Error(w, "could not persist tunnel transition", 500)
+				return
+			}
+		}
+	}
+	now := time.Now().UTC()
+	c.recordMetrics(id, report.Instances, now)
+	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources, EntryHealth: report.EntryHealth}
+	for _, job := range c.jobs {
+		if job.Node == id && job.State == "pending" {
+			respond(w, &job)
+			return
+		}
+	}
+	respond(w, nil)
+}
+
+func (c *Controller) inventory(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	nodes := make([]NodeStatus, 0, len(c.nodes))
+	for _, node := range c.nodes {
+		node.Online = !node.LastSeen.IsZero() && time.Since(node.LastSeen) < time.Minute
+		node.PanelEnrolled = c.enrolled[node.ID] != ""
+		nodes = append(nodes, node)
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
+	respond(w, nodes)
+}
+
+func (c *Controller) enqueue(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Node     string `json:"node"`
+		Instance string `json:"instance"`
+		Action   string `json:"action"`
+	}
+	if !decode(w, r, &request) {
+		return
+	}
+	if request.Action != "start" && request.Action != "stop" && request.Action != "probe" && request.Action != "inspect" {
+		http.Error(w, "unsupported job", 400)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, ok := c.nodes[request.Node]
+	if !ok || node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute {
+		http.Error(w, "node unavailable", 409)
+		return
+	}
+	known := false
+	for _, i := range node.Instances {
+		if i.ID == request.Instance {
+			if request.Action == "probe" && !i.ProbeAvailable {
+				http.Error(w, "probe unavailable", 409)
+				return
+			}
+			known = true
+			break
+		}
+	}
+	if !known {
+		http.Error(w, "unknown instance", 404)
+		return
+	}
+	for _, j := range c.jobs {
+		if j.Node == request.Node && j.State == "pending" {
+			http.Error(w, "node has a pending operation", 409)
+			return
+		}
+	}
+	job, err := c.newJob(request.Node, request.Instance, request.Action, "", nil)
+	if err != nil {
+		http.Error(w, "job ID unavailable", 500)
+		return
+	}
+	c.jobs[job.ID] = job
+	if err := c.saveJobs(); err != nil {
+		delete(c.jobs, job.ID)
+		http.Error(w, "could not persist job", 500)
+		return
+	}
+	respond(w, job)
+}
+
+func (c *Controller) listJobs(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	jobs := make([]Job, 0, len(c.jobs))
+	for _, job := range c.jobs {
+		job.Deployment = nil
+		jobs = append(jobs, job)
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		if !jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
+			return jobs[i].CreatedAt.After(jobs[j].CreatedAt)
+		}
+		return jobs[i].ID < jobs[j].ID
+	})
+	respond(w, jobs)
+}
+
+func (c *Controller) optimize(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Trials  []Trial `json:"trials"`
+		Policy  Policy  `json:"policy"`
+		Targets Targets `json:"targets"`
+	}
+	if !decode(w, r, &request) {
+		return
+	}
+	decision, err := Optimize(request.Trials, request.Policy, request.Targets, time.Now())
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	respond(w, decision)
+}
+
+// recommend ranks the latest recorded common-workload probe for each
+// candidate on a directed path. These initial policy targets are configurable
+// in the optimizer API and will be calibrated by field trials.
+func (c *Controller) recommend(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	source, destination := q.Get("source"), q.Get("destination")
+	if source == "" || destination == "" || source == destination {
+		http.Error(w, "select a directed path", 400)
+		return
+	}
+	policy := Policy(q.Get("policy"))
+	if policy == "" {
+		policy = Balanced
+	}
+	latest := make(map[string]Measurement)
+	c.mu.Lock()
+	for _, job := range c.jobs {
+		if m := job.Measurement; m != nil && m.Source == source && m.Destination == destination && m.Workload == ProbeWorkload {
+			if old, ok := latest[m.CandidateID]; !ok || m.MeasuredAt.After(old.MeasuredAt) {
+				latest[m.CandidateID] = *m
+			}
+		}
+	}
+	c.mu.Unlock()
+	measurements := make([]Measurement, 0, len(latest))
+	for _, m := range latest {
+		measurements = append(measurements, m)
+	}
+	targets := Targets{MaxAge: 30 * time.Minute, MinSamples: 24, MaxLoss: .05, TargetRTTMS: 100, TargetJitterMS: 20, TargetMbps: 100}
+	results, err := Rank(measurements, policy, targets, time.Now())
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	respond(w, results)
+}

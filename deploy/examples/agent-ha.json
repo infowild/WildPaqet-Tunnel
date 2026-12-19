@@ -1,0 +1,17 @@
+{
+  "id": "entry-a",
+  "token": "REPLACE_WITH_UNIQUE_RANDOM_NODE_TOKEN",
+  "controllers": ["https://controller-a.example.com:8443", "https://controller-b.example.com:8443"],
+  "controller_cluster": "wild-v4",
+  "managed_root": "/var/lib/wildcontrol-agent/instances",
+  "health_listen": "127.0.0.1:26000",
+  "entry_vips": {"public-service": "10.30.0.100"},
+  "engine_binaries": {
+    "wildpaqet": "/usr/local/libexec/wildpaqet/wildpaqet",
+    "wildguard": "/usr/local/libexec/wildpaqet/wildguard",
+    "wildspeed": "/usr/local/libexec/wildpaqet/wildspeed",
+    "wildback": "/usr/local/libexec/wildpaqet/wildback"
+  },
+  "instances": [],
+  "sync_interval_seconds": 5
+}

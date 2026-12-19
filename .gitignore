@@ -12,6 +12,9 @@ tests/
 !.github/tests/
 !.github/tests/pairing-code.sh
 !.github/tests/cert-sync.sh
+!.github/tests/v4-ha-postgres.sh
+!.github/tests/v4-wildback.py
+!.github/tests/v4-automation-plan.py
 
 # Security-critical v3 transport tests are part of the published source.
 !core/internal/client/endpoint_pool_test.go
@@ -33,6 +36,7 @@ Thumbs.db
 # Local scratch / review artifacts
 _review_*
 .tmp-go-cache/
+/dist-v4/
 *.local.md
 .env
 .env.*
@@ -61,3 +65,13 @@ _review_*
 !core/internal/conf/forward_test.go
 !core/internal/tnet/tls/resilience_test.go
 !core/third_party/smux/*_test.go
+
+# V4 production control-plane regression tests (synthetic data only).
+!core/internal/control/ranking_test.go
+!core/internal/control/integration_test.go
+!core/internal/control/managed_test.go
+!core/internal/control/ha_test.go
+!core/internal/control/ha_linux_test.go
+!core/internal/control/wildback_test.go
+!deploy/wildback/auth_test.go
+__pycache__/

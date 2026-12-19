@@ -1,0 +1,277 @@
+package control
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestControllerAgent(t *testing.T) {
+	admin, token, other := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	controller, err := NewController(admin, map[string]string{"one": token, "two": other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(controller.Handler())
+	defer server.Close()
+	client := server.Client()
+	for _, path := range []string{"/", "/panel.js"} {
+		res, err := client.Get(server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 200 || res.Header.Get("Content-Security-Policy") == "" {
+			t.Fatalf("panel asset failed: %s %d", path, res.StatusCode)
+		}
+	}
+	request := func(method, path, credential, body string, status int) []byte {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+path, bytes.NewBufferString(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+credential)
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var raw json.RawMessage
+		if res.StatusCode != status {
+			t.Fatalf("%s %s: expected %d, got %d", method, path, status, res.StatusCode)
+		}
+		if status == 200 {
+			if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return raw
+	}
+	request("GET", "/v1/nodes", token, "", 401)
+	request("POST", "/v1/nodes/two/report", token, `{"instances":[]}`, 401)
+	agent := Agent{ID: "one", Token: token, Controller: server.URL, Instances: []Instance{{ID: "test", Engine: WildGuard, Binary: "missing-engine", Config: "missing"}}}
+	if err := agent.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.Sync(context.Background(), client); err != nil {
+		t.Fatal(err)
+	}
+	var nodes []NodeStatus
+	if err := json.Unmarshal(request("GET", "/v1/nodes", admin, "", 200), &nodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || !nodes[0].Online || nodes[1].Online || nodes[0].Instances[0].Installed {
+		t.Fatalf("wrong status: %+v", nodes)
+	}
+	request("POST", "/v1/jobs", admin, `{"node":"one","instance":"test","action":"start"}`, 200)
+	request("POST", "/v1/jobs", admin, `{"node":"one","instance":"test","action":"stop"}`, 409)
+	for range 2 {
+		if err := agent.Sync(context.Background(), client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var jobs []Job
+	if err := json.Unmarshal(request("GET", "/v1/jobs", admin, "", 200), &jobs); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].State != "failed" {
+		t.Fatalf("unexpected job result: %+v", jobs)
+	}
+}
+
+func TestNativePoolSettings(t *testing.T) {
+	for _, test := range []struct {
+		engine Engine
+		config string
+		size   int
+	}{
+		{WildPaqet, "transport:\n  conn: 4\n", 4},
+		{WildGuard, "[pool]\nsize = 6\n", 6},
+		{WildSpeed, "lanes = 8\n", 8},
+	} {
+		size, err := PoolSize(test.engine, []byte(test.config))
+		if err != nil || size != test.size {
+			t.Fatalf("%s: %d %v", test.engine, size, err)
+		}
+		draft, err := RenderPool(test.engine, []byte(test.config), 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := PoolSize(test.engine, draft)
+		if err != nil || got != 3 {
+			t.Fatalf("%s draft: %d %v", test.engine, got, err)
+		}
+	}
+	if _, err := PoolSize(WildGuard, []byte("[pool]\nsize = 17\n")); err == nil {
+		t.Fatal("accepted invalid pool size")
+	}
+}
+
+func TestPersistentController(t *testing.T) {
+	admin, token := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	c, err := NewPersistentController(admin, map[string]string{"one": token}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.jobs["job"] = Job{ID: "job", Node: "one", Instance: "instance", Action: "start", State: "pending"}
+	if err := c.saveJobs(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := NewPersistentController(admin, map[string]string{"one": token}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.jobs["job"] != c.jobs["job"] {
+		t.Fatal("job not restored")
+	}
+}
+
+func TestOptimizerProtectsQuality(t *testing.T) {
+	now := time.Now()
+	targets := Targets{MaxAge: 10 * time.Minute, MinSamples: 20, MaxLoss: 0.1, TargetRTTMS: 50, TargetJitterMS: 10, TargetMbps: 100}
+	trials := make([]Trial, 3)
+	for i := range trials {
+		b := Measurement{CandidateID: "current", Source: "a", Destination: "b", Workload: "bulk", MeasuredAt: now.Add(time.Duration(i-3) * time.Minute), Verified: true, Sent: 100, Received: 100, P95RTTMS: 100, JitterMS: 10, UploadMbps: 30, DownloadMbps: 30}
+		c := b
+		c.CandidateID = "candidate"
+		c.UploadMbps = 100
+		c.DownloadMbps = 100
+		c.P95RTTMS = 50
+		trials[i] = Trial{Baseline: b, Candidate: c}
+	}
+	decision, err := Optimize(trials, Balanced, targets, now)
+	if err != nil || !decision.Improve {
+		t.Fatalf("expected improvement: %+v %v", decision, err)
+	}
+	trials[1].Candidate.JitterMS = 30
+	decision, err = Optimize(trials, Balanced, targets, now)
+	if err != nil || decision.Improve {
+		t.Fatalf("accepted degraded jitter: %+v %v", decision, err)
+	}
+}
+
+func TestCommonProbe(t *testing.T) {
+	token := strings.Repeat("p", 32)
+	handler, err := ProbeHandler(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewTLSServer(handler)
+	defer s.Close()
+	cfg := ProbeConfig{URL: s.URL, Token: token, CandidateID: "test", Source: "a", Destination: "b"}
+	result, err := Measure(context.Background(), s.Client(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Verified || result.Sent != 24 || result.Received != 24 || result.UploadMbps <= 0 || result.DownloadMbps <= 0 {
+		t.Fatalf("invalid probe result: %+v", result)
+	}
+	cfg.Token = strings.Repeat("x", 32)
+	result, err = Measure(context.Background(), s.Client(), cfg)
+	if err == nil || result.Verified || result.Received != 0 {
+		t.Fatal("invalid credential accepted")
+	}
+}
+
+func TestProbeJobAndRecommendation(t *testing.T) {
+	token, admin, probeToken := strings.Repeat("n", 32), strings.Repeat("a", 32), strings.Repeat("p", 32)
+	handler, err := ProbeHandler(probeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := httptest.NewTLSServer(handler)
+	defer probe.Close()
+	c, err := NewController(admin, map[string]string{"source": token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(c.Handler())
+	defer server.Close()
+	client := server.Client()
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfg, []byte("lanes = 2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := Agent{ID: "source", Token: token, Controller: server.URL, Instances: []Instance{{ID: "candidate", Engine: WildSpeed, Binary: bin, Config: cfg,
+		Probe: &ProbeConfig{URL: probe.URL, Token: probeToken, CandidateID: "candidate", Source: "source", Destination: "target"}}}}
+	if err := a.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(context.Background(), client); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/jobs", strings.NewReader(`{"node":"source","instance":"candidate","action":"probe"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+admin)
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("queue probe: HTTP %d", res.StatusCode)
+	}
+	for range 2 {
+		if err := a.Sync(context.Background(), client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err = http.NewRequest(http.MethodGet, server.URL+"/v1/recommendations?source=source&destination=target&policy=balanced", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+admin)
+	res, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var recommendations []Recommendation
+	if err := json.NewDecoder(res.Body).Decode(&recommendations); err != nil {
+		t.Fatal(err)
+	}
+	if len(recommendations) != 1 || !recommendations[0].Eligible || recommendations[0].CandidateID != "candidate" {
+		t.Fatalf("unexpected recommendation: %+v", recommendations)
+	}
+}
+
+func TestWildGuardTelemetryRedactsSecrets(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/status" {
+			t.Error("wrong path")
+		}
+		_, _ = w.Write([]byte(`{"active_transport":"wss","pool_healthy":2,"pool_size":4,"active_conns":3,"bytes_tx":100,"bytes_rx":200,"pairing_token":"sensitive-token"}`))
+	}))
+	defer s.Close()
+	i := Instance{Engine: WildGuard, StatusEndpoint: strings.TrimPrefix(s.URL, "http://")}
+	got, err := i.nativeStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HealthyPool != 2 || got.TotalPool != 4 || got.Carrier != "wss" {
+		t.Fatalf("wrong telemetry: %+v", got)
+	}
+	data, err := json.Marshal(got)
+	if err != nil || bytes.Contains(data, []byte("sensitive-token")) {
+		t.Fatal("unexpected secret in telemetry")
+	}
+	i.StatusEndpoint = "203.0.113.1:9090"
+	if _, err := i.nativeStatus(context.Background()); err == nil {
+		t.Fatal("accepted nonlocal endpoint")
+	}
+}
