@@ -8,8 +8,9 @@ if ! command -v python3 >/dev/null; then
         if [[ $argument == --dependencies ]]; then dependencies=true; fi
     done
     if [[ ${1:-} == apply && $EUID -eq 0 ]] && "$dependencies" && command -v apt-get >/dev/null; then
-        apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+        apt_options=(-o Acquire::Retries=1 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+        apt-get update "${apt_options[@]}"
+        DEBIAN_FRONTEND=noninteractive apt-get install "${apt_options[@]}" -y --no-install-recommends python3
     else
         echo 'Python 3 is required. On the target, use apply --dependencies to install it automatically.' >&2
         exit 2

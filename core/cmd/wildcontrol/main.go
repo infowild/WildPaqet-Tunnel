@@ -117,7 +117,7 @@ func readConfig(path string, dst any) error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
-		fmt.Println("WildControl v4.0.0-rc.3")
+		fmt.Println("WildControl v4.0.0-rc.4")
 		return
 	}
 	if len(os.Args) < 2 {

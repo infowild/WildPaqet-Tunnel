@@ -10,6 +10,7 @@ if [[ $# -ne 1 || $1 != *.tar.gz ]]; then
 fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 archive=$(realpath -m -- "$1")
+cache=$(realpath -m -- "${WILDPAQET_DOWNLOAD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/wildpaqet/engines}")
 if [[ -e $archive || -e $archive.sha256 || ! -d $(dirname -- "$archive") ]]; then
     echo 'Choose a new archive in an existing directory' >&2
     exit 2
@@ -37,10 +38,48 @@ if [[ $(wc -l < SHA256SUMS) -ne 5 ]]; then
     exit 2
 fi
 grep -E '^[0-9a-f]{64}  (wildcontrol|wildpaqet|wildback)$' SHA256SUMS | sha256sum --check --strict
-curl --fail --location --silent --show-error --max-time 180 \
-    -o wildguard "https://github.com/SamNet-dev/hopguard/releases/download/v1/hopguard-${asset}-unknown-linux-musl"
-curl --fail --location --silent --show-error --max-time 180 \
-    -o wildspeed "https://github.com/CluvexStudio/rakhsh/releases/download/v0.2.0/rakhsh-${asset}-unknown-linux-musl"
+install -d -m 0700 "$cache"
+fetch_engine() {
+    local binary=$1 url=$2 expected file status=0
+    expected=$(awk -v name="$binary" '$2 == name {print $1}' SHA256SUMS)
+    file="$cache/$binary-$asset-$expected"
+    if [[ -f $file ]] && [[ $(sha256sum "$file" | cut -d' ' -f1) == "$expected" ]]; then
+        echo "Using verified cached $binary"
+    else
+        rm -f -- "$file"
+        if [[ -f $file.part ]] && [[ $(sha256sum "$file.part" | cut -d' ' -f1) == "$expected" ]]; then
+            mv -- "$file.part" "$file"
+        else
+            local options=(--fail --location --show-error --progress-bar --connect-timeout 15 --speed-limit 512 --speed-time 45 --max-time 1200)
+            if [[ ${WILDPAQET_IPV4_ONLY:-0} == 1 ]]; then options+=(-4); fi
+            echo "Downloading $binary..."
+            if [[ -s $file.part ]]; then
+                echo "Resuming $binary..."
+                curl "${options[@]}" --continue-at - -o "$file.part" "$url" || status=$?
+                if [[ $status == 33 || $status == 36 ]]; then
+                    rm -f -- "$file.part"
+                    status=0
+                    curl "${options[@]}" -o "$file.part" "$url" || status=$?
+                fi
+            else
+                curl "${options[@]}" -o "$file.part" "$url" || status=$?
+            fi
+            if (( status != 0 )); then
+                echo "Download failed for $binary (curl $status). Retry to resume, or prepare a bundle on a connected host." >&2
+                return "$status"
+            fi
+            if [[ $(sha256sum "$file.part" | cut -d' ' -f1) != "$expected" ]]; then
+                rm -f -- "$file.part"
+                echo "Checksum mismatch for $binary" >&2
+                return 1
+            fi
+            mv -- "$file.part" "$file"
+        fi
+    fi
+    cp -- "$file" "$binary"
+}
+fetch_engine wildguard "https://github.com/SamNet-dev/hopguard/releases/download/v1/hopguard-${asset}-unknown-linux-musl"
+fetch_engine wildspeed "https://github.com/CluvexStudio/rakhsh/releases/download/v0.2.0/rakhsh-${asset}-unknown-linux-musl"
 sha256sum --check --strict SHA256SUMS
 chmod 0755 wildguard wildspeed
 tar --owner=0 --group=0 --numeric-owner -czf "$work/package.tar.gz" -C "$work" wildpaqet-v4

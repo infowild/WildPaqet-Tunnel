@@ -48,6 +48,11 @@ RUNTIME_PACKAGES = (
     "tar",
     "gzip",
 )
+APT_OPTIONS = (
+    "-o", "Acquire::Retries=1",
+    "-o", "Acquire::http::Timeout=30",
+    "-o", "Acquire::https::Timeout=30",
+)
 
 
 def run(*args, capture=False, env=None, quiet=False):
@@ -808,10 +813,12 @@ def apply(directory, dependencies):
             packages.append("haproxy")
         if acme:
             packages.append("certbot")
-        run("apt-get", "update")
+        print("Updating target package repositories...", flush=True)
+        run("apt-get", "update", *APT_OPTIONS)
         run(
             "apt-get",
             "install",
+            *APT_OPTIONS,
             "-y",
             "--no-install-recommends",
             *packages,
@@ -1283,6 +1290,7 @@ def ssh_architectures(hosts):
     architectures = {}
     for node in hosts:
         name, target = identity(node["id"]), ssh_target(node["ssh"])
+        print(f"Checking SSH access and architecture for {name}...", file=sys.stderr, flush=True)
         remote_arch = run(
             "ssh",
             *SSH_FLAGS,
@@ -1418,11 +1426,12 @@ def remote_prerequisites_command(dependencies):
     command = 'set -eu; command -v systemctl >/dev/null || { echo "systemd is required on the target" >&2; exit 2; }; '
     command += 'missing=0; for tool in python3 tar gzip sha256sum mktemp; do command -v "$tool" >/dev/null || missing=1; done; '
     if dependencies:
+        options = shlex.join(APT_OPTIONS)
         command += (
             'command -v apt-get >/dev/null || { echo "--dependencies requires Debian or Ubuntu apt-get" >&2; exit 2; }; '
             'if [ "$missing" -ne 0 ]; then '
-            'if [ "$(id -u)" -eq 0 ]; then apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 tar gzip coreutils; '
-            "else sudo -n apt-get update; sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 tar gzip coreutils; fi; fi; "
+            f'if [ "$(id -u)" -eq 0 ]; then apt-get update {options}; DEBIAN_FRONTEND=noninteractive apt-get install {options} -y --no-install-recommends python3 tar gzip coreutils; '
+            f"else sudo -n apt-get update {options}; sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install {options} -y --no-install-recommends python3 tar gzip coreutils; fi; fi; "
         )
     command += 'for tool in python3 tar gzip sha256sum mktemp; do command -v "$tool" >/dev/null || { echo "Missing target command: $tool (use --dependencies)" >&2; exit 2; }; done'
     return command
@@ -1450,10 +1459,12 @@ def deploy(plan, archives, dependencies, schema_admin):
     # Bootstrap transfer and Python prerequisites only after every SSH target
     # has passed identity, privilege, and architecture preflight.
     for n in ordered:
+        print(f"Checking prerequisites on {n['id']}...", flush=True)
         run("ssh", *ssh_flags, n["ssh"], remote_prerequisites_command(dependencies))
     if schema_admin:
         initialize_schema(schema_admin, cfg.get("database_user", ""))
     for n in ordered:
+        print(f"Transferring and installing on {n['id']}...", flush=True)
         target = n["ssh"]
         identity(n["id"])
         if not re.fullmatch(

@@ -36,7 +36,7 @@ On a Linux management workstation or server that can connect to the target
 servers over SSH, run:
 
 ```sh
-bash <(curl -fsSL https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.3/easy-install-v4.sh)
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.4/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The wizard asks for the first server's IP or DNS name, SSH login, node name,
@@ -52,13 +52,32 @@ can be selected as entry or exit in the panel. If SSH keys have not been set up,
 the wizard offers interactive `ssh-copy-id`; verify the host fingerprint with
 your provider before accepting it. Root login or passwordless sudo is required.
 
-The installer detects every server architecture, downloads the appropriate
+The installer fetches a small setup archive before starting the wizard. It detects every server architecture, downloads the appropriate
 public release assets, checks their hashes, retrieves the two official upstream
 engines, and installs the runtime packages, services, per-host TLS certificates
 and private probe credentials. It creates no tunnel, route or public service
 listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
-directory as the single script argument to install a different fleet.
+directory as the single script argument to install a different fleet. Downloads
+show progress, have connection and low-speed timeouts, and resume from the
+private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.4` (or the directory set by
+`WILDPAQET_DOWNLOAD_CACHE`). Set `WILDPAQET_IPV4_ONLY=1` to restrict the
+installer's downloads to IPv4.
+
+If the entry server has limited access to GitHub, run the wizard on a connected
+management server and enter the entry server's SSH address first. All engine
+downloads occur on the management server and the verified bundle is transferred
+over SSH. Alternatively, prepare an offline directory on a connected Linux host:
+
+```sh
+WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh --prepare-offline ./wild-v4-offline amd64
+```
+
+Use `arm64` or `both` if the target fleet requires those architectures. Copy
+the whole directory to the management host and run `bash easy-install-v4.sh
+--offline-dir .` from inside it. This mode uses the verified complete archives
+without contacting GitHub. Target apt repositories must still be reachable
+when system packages need installation.
 
 After the nodes are online:
 
