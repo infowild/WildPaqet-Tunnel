@@ -118,6 +118,24 @@ Controllers, VRRP and provider load balancers use the advanced inventory-driven
 workflow below. Existing RC2 fleets require a planned migration before installing
 a new executable set; an easy install of a new fleet needs no RC2 configuration.
 
+### Remove a V4 installation
+
+Run `scripts/uninstall-v4.sh --dry-run` as root on each Linux node to list the
+removal operations. Run `scripts/uninstall-v4.sh --apply` to stop and disable
+all five V4 unit types, delete the dedicated ACME certificate lineage and renewal
+hook, remove configurations, engines, managed runtime state and V4 service
+accounts, and verify cleanup. Use `--operator-data` on the management host
+after removing the other nodes to also delete its default private plan and
+release download cache. Use `--plan /path/to/plan` for a custom plan directory.
+This permanently removes local V4 configuration and tunnel state.
+
+RC3 and RC4 did not record the package or SSH state preceding installation.
+Shared apt packages, SSH keys and authorization, the system journal and unrelated
+firewall rules remain available. Restoring the entire OS to its exact previous
+state requires a pre-installation snapshot or individually verified package and
+SSH history. For an HA fleet, arrange removal of the dedicated PostgreSQL state
+with the database administrator after stopping every Controller.
+
 ### Download and complete a public bundle manually
 
 Build or obtain the archive for the target architecture. `package-v4-linux.sh`

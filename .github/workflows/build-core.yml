@@ -90,8 +90,12 @@ jobs:
         run: |
           bash -n scripts/easy-install-v4.sh
           bash -n scripts/complete-v4-bundle.sh
+          bash -n scripts/uninstall-v4.sh
           bash scripts/easy-install-v4.sh --help
           bash .github/tests/v4-easy-install.sh
+
+      - name: Test V4 removal in an isolated mount namespace
+        run: sudo unshare --mount --propagation private bash .github/tests/v4-uninstall.sh
 
       - name: Validate panel certificate hook and renewal
         if: github.ref == 'refs/heads/wild-paqet-v4' || startsWith(github.ref, 'refs/tags/core-v4')
@@ -347,9 +351,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/core-v4')
         run: |
           install -m 0755 scripts/easy-install-v4.sh dist/easy-install-v4.sh
+          install -m 0755 scripts/uninstall-v4.sh dist/uninstall-v4.sh
           tar --owner=0 --group=0 --numeric-owner -czf dist/wildpaqet-v4-setup.tar.gz scripts/setup-v4.sh scripts/setup-v4.py deploy/postgres/schema.sql
           cd dist
           sha256sum easy-install-v4.sh > easy-install-v4.sh.sha256
+          sha256sum uninstall-v4.sh > uninstall-v4.sh.sha256
           sha256sum wildpaqet-v4-setup.tar.gz > wildpaqet-v4-setup.tar.gz.sha256
           sha256sum --check wildpaqet-v4-setup.tar.gz.sha256
 

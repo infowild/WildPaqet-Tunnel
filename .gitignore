@@ -17,6 +17,7 @@ tests/
 !.github/tests/v4-automation-plan.py
 !.github/tests/v4-acme.sh
 !.github/tests/v4-easy-install.sh
+!.github/tests/v4-uninstall.sh
 
 # Security-critical v3 transport tests are part of the published source.
 !core/internal/client/endpoint_pool_test.go
