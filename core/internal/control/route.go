@@ -218,6 +218,42 @@ func (r *routeRuntime) replace(spec RouteSpec, probes map[string]ProbeConfig) {
 	r.status.Reason = "route configuration updated; verifying candidates"
 }
 
+// A native configuration edit preserves the listener and candidate identity,
+// but measurements from the former configuration must not guide optimization.
+func (r *routeRuntime) editedCandidate(id string, fresh *Measurement) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.probes[id]; !exists {
+		return
+	}
+	r.revision++
+	clear(r.trials)
+	delete(r.failures, id)
+	delete(r.healthFailures, id)
+	delete(r.status.Health, id)
+	measurements := r.status.Measurements[:0]
+	for _, m := range r.status.Measurements {
+		if m.CandidateID != id {
+			measurements = append(measurements, m)
+		}
+	}
+	r.status.Measurements = measurements
+	if fresh == nil || !fresh.Verified || fresh.Received != fresh.Sent || fresh.Sent == 0 {
+		r.status.Reason = "native configuration changed; awaiting fresh measurement"
+		return
+	}
+	r.status.Measurements = append(r.status.Measurements, *fresh)
+	if r.status.Health == nil {
+		r.status.Health = make(map[string]bool)
+	}
+	r.status.Health[id] = true
+	r.status.HealthCheckedAt = time.Now()
+	if r.status.Active == "" {
+		r.status.Active = id
+	}
+	r.status.Reason = "edited path verified"
+}
+
 func (r *routeRuntime) accept(ctx context.Context) {
 	defer r.tcpReady.Store(false)
 	defer r.listener.Close()

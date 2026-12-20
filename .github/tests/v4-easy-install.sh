@@ -18,6 +18,9 @@ case "$1" in
     easy-plan) mkdir -p "$2"; printf '{"admin_token":"fixture"}\n' > "$2/fleet.json" ;;
     architectures) echo linux/amd64 ;;
     deploy) [[ -f $3 && $4 == --dependencies ]] ;;
+    enrollment-prepare) printf '{"id":"fixture","architecture":"linux/amd64"}\n' > "$3" ;;
+    enrollment-deploy) [[ -f $3 && -f $4 ]] ;;
+    upgrade) [[ -f $2/fleet.json && -f $3 ]] ;;
     *) exit 2 ;;
 esac
 EOF
@@ -74,4 +77,13 @@ export BLOCK_DOWNLOADS=1
 script -qec 'bash "$EASY_SCRIPT" --offline-dir "$TEST_WORK/offline" "$TEST_WORK/offline-plan"' /dev/null
 grep -q '^deploy$' "$EVENT_LOG"
 ! grep -q '^download ' "$EVENT_LOG"
-echo 'Easy installer download, resumption, cache and offline deployment tests passed.'
+: > "$EVENT_LOG"
+script -qec 'bash "$EASY_SCRIPT" --add-server --offline-dir "$TEST_WORK/offline" "$TEST_WORK/plan"' /dev/null
+grep -q '^enrollment-prepare$' "$EVENT_LOG"
+grep -q '^enrollment-deploy$' "$EVENT_LOG"
+! grep -q '^download ' "$EVENT_LOG"
+: > "$EVENT_LOG"
+script -qec 'bash "$EASY_SCRIPT" --upgrade --offline-dir "$TEST_WORK/offline" "$TEST_WORK/plan"' /dev/null
+grep -q '^upgrade$' "$EVENT_LOG"
+! grep -q '^download ' "$EVENT_LOG"
+echo 'Easy installer download, resumption, cache, offline enrollment and upgrade tests passed.'

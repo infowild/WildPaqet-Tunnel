@@ -18,10 +18,10 @@
 نصب آسان و کانفیگ از طریق وب‌پنل. روی سیستم مدیریت لینوکسی اجرا کن:
 
 ```bash
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.5/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.6/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
-نصب‌کننده پورت پنل، دامنه اختیاری، آدرس سرورها و دسترسی SSH را می‌پرسد و معماری، پیش‌نیازها، چهار هسته، Controller، Agentها، سرویس تست و گواهی‌ها را آماده می‌کند. گواهی معتبر دامنه عمومی و تمدید آن خودکار است. پس از ورود به پنل می‌توان تانل و سرویس‌های چندلوکیشن و چندپورت ساخت. [راهنمای نصب آسان](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration)
+نصب‌کننده ابتدا Controller، Agent و سرویس تست همان سرور را همراه چهار هسته و گواهی اختیاری پنل آماده می‌کند. سرورهای بعدی را از بخش Servers با کد یک‌بارمصرف و دستور `--add-server` روی سرور مدیریت اضافه کنید. برای ارتقای نصب موجود V4 با فایل‌های خصوصی همان نصب، از `--upgrade` استفاده کنید. [راهنمای نصب آسان](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration)
 
 بسته‌های آماده را از [Releases](https://github.com/infowild/WildPaqet-Tunnel/releases) دریافت کنید و برای شروع روی دو سرور ایران و خارج از [راهنمای اولین تانل](docs/V4-AUTOMATION.md#first-tunnel-with-two-servers) و [نمونه Inventory دو سرور](deploy/examples/fleet-first-tunnel.json) استفاده کنید. اسکریپت نصب با `--dependencies` پیش‌نیازهای لازم سرورها را نیز نصب می‌کند.
 

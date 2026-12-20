@@ -119,10 +119,14 @@ func (c *Controller) removeNode(w http.ResponseWriter, r *http.Request) {
 	}
 	oldJobs := maps.Clone(c.jobs)
 	digest := c.enrolled[id]
+	profile, hasProfile := c.profiles[id]
+	profileEdit, hasEdit := c.profileEdits[id]
 	if c.tokens[id] != "" {
 		c.detached[id] = true
 	} else {
 		delete(c.enrolled, id)
+		delete(c.profiles, id)
+		delete(c.profileEdits, id)
 		c.revoked[id] = true
 	}
 	delete(c.nodes, id)
@@ -138,6 +142,12 @@ func (c *Controller) removeNode(w http.ResponseWriter, r *http.Request) {
 		delete(c.revoked, id)
 		if digest != "" {
 			c.enrolled[id] = digest
+		}
+		if hasProfile {
+			c.profiles[id] = profile
+		}
+		if hasEdit {
+			c.profileEdits[id] = profileEdit
 		}
 		http.Error(w, "could not persist server removal", 500)
 		return
@@ -156,7 +166,11 @@ func (c *Controller) revokeNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old := c.nodes[id]
+	profile, hasProfile := c.profiles[id]
+	profileEdit, hasEdit := c.profileEdits[id]
 	delete(c.enrolled, id)
+	delete(c.profiles, id)
+	delete(c.profileEdits, id)
 	delete(c.nodes, id)
 	c.revoked[id] = true
 	// Invalidate outstanding operations for this identity and any paired
@@ -199,6 +213,12 @@ func (c *Controller) revokeNode(w http.ResponseWriter, r *http.Request) {
 	if err := c.saveJobs(); err != nil {
 		c.enrolled[id] = digest
 		c.nodes[id] = old
+		if hasProfile {
+			c.profiles[id] = profile
+		}
+		if hasEdit {
+			c.profileEdits[id] = profileEdit
+		}
 		delete(c.revoked, id)
 		for jobID, job := range oldJobs {
 			c.jobs[jobID] = job

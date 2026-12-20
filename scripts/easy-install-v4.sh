@@ -2,18 +2,25 @@
 set -euo pipefail
 umask 077
 
-tag=core-v4.0.0-rc.5
+tag=core-v4.0.0-rc.6
 base="https://github.com/infowild/WildPaqet-Tunnel/releases/download/$tag"
 usage() {
     cat <<'EOF'
 Usage: easy-install-v4.sh [PRIVATE_FLEET_DIRECTORY]
+       easy-install-v4.sh --add-server [PRIVATE_FLEET_DIRECTORY]
+       easy-install-v4.sh --add-server --offline-dir DIRECTORY [PRIVATE_FLEET_DIRECTORY]
+       easy-install-v4.sh --upgrade [PRIVATE_FLEET_DIRECTORY]
        easy-install-v4.sh --offline-dir DIRECTORY [PRIVATE_FLEET_DIRECTORY]
        easy-install-v4.sh --prepare-offline DIRECTORY [amd64|arm64|both]
 EOF
 }
 mode=online
+add_server=false
+upgrade=false
 offline=''
 selection=amd64
+if [[ ${1:-} == --add-server ]]; then add_server=true; shift; fi
+if [[ ${1:-} == --upgrade ]]; then upgrade=true; shift; fi
 case ${1:-} in
     --help|-h) usage; exit 0 ;;
     --offline-dir)
@@ -160,8 +167,30 @@ else
     coordinator="$work/coordinator/scripts/setup-v4.sh"
 fi
 if [[ ! -r /dev/tty ]]; then echo 'Run this installer in an interactive terminal.' >&2; exit 2; fi
+if "$add_server"; then
+    bash "$coordinator" enrollment-prepare "$plan" "$work/join.json" </dev/tty
+    arch=$(python3 - "$work/join.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["architecture"].split("/")[1])
+PY
+)
+    case $arch in amd64|arm64) ;; *) echo 'Unsupported architecture' >&2; exit 2 ;; esac
+    if [[ $mode == offline ]]; then
+        archive="$offline/wildpaqet-v4-local-linux-$arch.tar.gz"
+        verify "$archive" || { echo "Missing verified offline bundle for $arch" >&2; exit 2; }
+    else
+        complete_archive "$arch"
+        archive="$cache/wildpaqet-v4-local-linux-$arch.tar.gz"
+    fi
+    bash "$coordinator" enrollment-deploy "$plan" "$work/join.json" "$archive"
+    exit 0
+fi
 echo 'Preparing the private fleet and SSH access...'
-bash "$coordinator" easy-plan "$plan" </dev/tty
+if "$upgrade"; then
+    [[ -f $plan/fleet.json ]] || { echo 'Original private fleet plan is required.' >&2; exit 2; }
+else
+    bash "$coordinator" easy-plan "$plan" </dev/tty
+fi
 echo 'Detecting server architectures...'
 architectures=$(bash "$coordinator" architectures "$plan")
 archives=()
@@ -181,13 +210,15 @@ while IFS= read -r platform; do
     archives+=("$archive")
 done <<< "$architectures"
 (( ${#archives[@]} > 0 ))
-args=(deploy "$plan" "${archives[0]}" --dependencies)
+if "$upgrade"; then args=(upgrade "$plan" "${archives[0]}"); else args=(deploy "$plan" "${archives[0]}" --dependencies); fi
 for archive in "${archives[@]:1}"; do args+=(--extra-archive "$archive"); done
 echo 'Installing services on the selected servers over SSH...'
 bash "$coordinator" "${args[@]}"
+if "$upgrade"; then exit 0; fi
 echo "Open the Controller URL above and copy only admin_token from $plan/fleet.json."
 echo "If you chose a private certificate instead of a public DNS domain, import the fleet CA at $plan/ca/ca.crt."
 echo 'Create and test your first tunnel in the web panel, then publish its service route.'
+echo 'Add additional servers from the Servers page using a temporary enrollment code.'
 if [[ -t 1 ]]; then
     python3 - "$plan/fleet.json" > /dev/tty <<'PY'
 import json, sys

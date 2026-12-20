@@ -69,6 +69,7 @@ document.addEventListener("click", event => {
   if (!Object.hasOwn(pages, page)) return;
   event.preventDefault(); navigate(page);
   if (link.dataset.openForm) {
+    if (link.dataset.openForm === "quick-tunnel-form") resetQuickForm();
     const form = $(link.dataset.openForm);
     form.closest("details").open = true;
     form.scrollIntoView({block: "nearest"});
@@ -322,6 +323,8 @@ async function submitMutation(form, path, payload, message, onSuccess = () => {}
   }
 }
 const engineNames = {wildpaqet: "WildPaqet", wildguard: "WildGuard", wildspeed: "WildSpeed", wildback: "WildBack"};
+const formatProbeSpeed = value => Number.isFinite(value) ? (value / 8).toFixed(2) + " MB/s" : "—";
+const poolLabel = engine => engine === "wildback" ? "idle connections" : "healthy lanes";
 function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasData = false) {
   const engines = $("engine-health"); engines.replaceChildren();
   for (const [engine, name] of Object.entries(engineNames)) {
@@ -335,7 +338,7 @@ function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasDat
     title.textContent = name;
     state.textContent = !hasData ? "Awaiting connection" : !instances.length ? "No instances" : `${active}/${instances.length} active`;
     state.classList.add(active > 0 ? "online" : "muted");
-    detail.textContent = reporting.length ? `${healthy}/${lanes} healthy lanes · ${reporting.length} reporting` : "No native telemetry reported";
+    detail.textContent = reporting.length ? `${healthy}/${lanes} ${poolLabel(engine)} · ${reporting.length} reporting` : "No native telemetry reported";
     row.append(title, state, detail); engines.append(row);
   }
   const routes = nodes.flatMap(node => node.routes || []);
@@ -346,7 +349,7 @@ function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasDat
   const pending = jobs.filter(j => j.state === "pending").length;
   $("nav-pending").textContent = pending;
   $("nav-pending").hidden = !pending;
-  const online=nodes.filter(n=>n.online).length, lanes=nodes.flatMap(n=>n.online?(n.instances||[]):[]).reduce((sum,i)=>sum+(i.telemetry?.healthy_pool||0),0);
+  const online=nodes.filter(n=>n.online).length, lanes=nodes.flatMap(n=>n.online?(n.instances||[]):[]).filter(i=>i.engine!=="wildback").reduce((sum,i)=>sum+(i.telemetry?.healthy_pool||0),0);
   $("flow-nodes").textContent=hasData?`${online}/${nodes.length}`:"—";$("flow-lanes").textContent=hasData?lanes:"—";$("flow-state").textContent=hasData?"Reporting":"Awaiting data";
   $("network-flow").dataset.flow=hasData&&online>0&&lanes>0&&$("polling").value!=="0"?"active":"idle";
 }
@@ -361,16 +364,16 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   const pendingNodes = new Set(jobs.filter(j => j.state === "pending").map(j => j.node));
   const resources=$("resources");resources.replaceChildren();
   for (const node of nodes) {
-    const resourceRow=resources.insertRow(),resource=node.online?node.resources:null;cell(resourceRow,node.id);cell(resourceRow,node.online?"online":"offline",node.online?"online":"muted");cell(resourceRow,resource?.cpu_percent!=null?`${resource.cpu_percent.toFixed(1)}%`:"—");cell(resourceRow,resource?.memory_total?`${(100*(1-resource.memory_available/resource.memory_total)).toFixed(1)}%`:"—");cell(resourceRow,resource?resource.load_1.toFixed(2):"—");cell(resourceRow,node.last_seen&&new Date(node.last_seen).getFullYear()>2000?new Date(node.last_seen).toLocaleTimeString():"—");const controls=resourceRow.insertCell();controls.className="actions";actionButton(controls,"Delete server",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/remove`,{},`Delete ${node.id} from the management panel? All its tunnels, listeners and services must be removed first. For OS-level Agent cleanup, use the V4 uninstaller on that server.`),true);if(node.panel_enrolled)actionButton(controls,"Emergency revoke",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`,{},`Revoke ${node.id} management credentials? Existing engines may continue running.`),true);
+    const resourceRow=resources.insertRow(),resource=node.online?node.resources:null;cell(resourceRow,node.display_name?`${node.display_name} (${node.id})`:node.id);cell(resourceRow,node.tunnel_host||"—");cell(resourceRow,node.online?"online":"offline",node.online?"online":"muted");cell(resourceRow,resource?.cpu_percent!=null?`${resource.cpu_percent.toFixed(1)}%`:"—");cell(resourceRow,resource?.memory_total?`${(100*(1-resource.memory_available/resource.memory_total)).toFixed(1)}%`:"—");cell(resourceRow,resource?resource.load_1.toFixed(2):"—");cell(resourceRow,node.last_seen&&new Date(node.last_seen).getFullYear()>2000?new Date(node.last_seen).toLocaleTimeString():"—");const controls=resourceRow.insertCell();controls.className="actions";if(node.tunnel_host&&node.online)actionButton(controls,"Edit",()=>editServer(node));actionButton(controls,"Delete server",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/remove`,{},`Delete ${node.id} from the management panel? All its tunnels, listeners and services must be removed first. For OS-level Agent cleanup, use the V4 uninstaller on that server.`),true);if(node.panel_enrolled)actionButton(controls,"Emergency revoke",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`,{},`Revoke ${node.id} management credentials? Existing engines may continue running.`),true);
     if (!node.instances?.length) {
       const row = inventory.insertRow(); cell(row, node.id, node.online ? "online" : "muted"); cell(row, node.online ? "No instances" : "Offline").colSpan = 8;
     }
     for (const instance of node.instances || []) {
       instances++; const live = node.online ? instance.telemetry : null;
-      if (live) { telemetry++; healthy += live.healthy_pool; total += live.total_pool; }
+      if (live && instance.engine !== "wildback") { telemetry++; healthy += live.healthy_pool; total += live.total_pool; }
       const row = inventory.insertRow(); cell(row, node.id, node.online ? "online" : "muted"); cell(row, instance.id); cell(row, instance.engine);
       cell(row, node.online ? (instance.error || instance.state) : "offline", instance.error ? "failed" : "");
-      cell(row, instance.pool || "engine default"); cell(row, live ? `${live.healthy_pool}/${live.total_pool}` : "—"); cell(row, live?.carrier || "—");
+      cell(row, instance.pool || "engine default"); cell(row, live ? `${live.healthy_pool}/${live.total_pool} ${instance.engine === "wildback" ? "idle" : "healthy"}` : "—"); cell(row, live?.carrier || "—");
       cell(row,live?`${live.active_streams} / ${live.tx_bytes.toLocaleString()} / ${live.rx_bytes.toLocaleString()}`:"—");
       const actions = row.insertCell(); actions.className = "actions";
       for (const action of ["start", "stop", "probe","inspect"]) {
@@ -388,11 +391,13 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
     }
   }
   if (!nodes.length) emptyRow(inventory, 9, "No nodes enrolled.");
-  if (!nodes.length) emptyRow(resources, 7, "No servers enrolled.");
+  if (!nodes.length) emptyRow(resources, 8, "No servers enrolled.");
   tunnelInventory=tunnels;
   const rows=$("tunnels");rows.replaceChildren();for(const t of tunnels){const row=rows.insertRow();for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.settings?.tunnel_port||"—",t.forward,t.deleting?"Deleting":t.state,t.error||"—"])cell(row,value);const actions=row.insertCell();actions.className="actions";
     if(t.deleting){actionButton(actions,"View deletion",()=>navigate("operations"));continue;}
-    if(t.settings)actionButton(actions,"New revision",()=>t.settings.auto_setup?editQuickTunnel(t):editTunnel(t));
+    if(t.settings&&t.state==="active"&&t.settings.auto_setup&&!t.advanced)actionButton(actions,"Edit",()=>editQuickTunnel(t,"",true));
+    if(t.settings&&!t.current_job)actionButton(actions,"Clone",()=>t.settings.auto_setup?editQuickTunnel(t):editTunnel(t));
+    if(["edit_rollback_failed","edit_cleanup_failed"].includes(t.state))actionButton(actions,"Retry edit recovery",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"retry-edit"}, "Retry configuration recovery?"));
     if(!t.current_job&&t.state==="active")actionButton(actions,"Publish service",()=>publishTunnel(t));
     if(!t.current_job&&t.state==="active")actionButton(actions,"Stop",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"stop"},`Stop both ends of ${t.id}?`));
     if(!t.current_job&&t.state==="stopped")actionButton(actions,"Start",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"start"},`Start and verify ${t.id}?`));
@@ -400,7 +405,7 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   }
   if(!tunnels.length)emptyRow(rows,10,"No managed deployments.");
   const routeRows=$("routes"),healthRows=$("route-health");routeRows.replaceChildren();healthRows.replaceChildren();for(const node of nodes)for(const route of node.routes||[]){const row=routeRows.insertRow();for(const value of [node.id,route.id,route.spec?.listen||"—",route.active||"—",route.previous||"—",route.reason])cell(row,value);const actions=row.insertCell();actions.className="actions";const pendingRemoval=removals.some(p=>p.routes.some(r=>r.node===node.id&&r.id===route.id));const group=groups.find(g=>g.id===route.id&&g.members.includes(node.id));if(pendingRemoval){actionButton(actions,"View deletion",()=>navigate("operations"));}else{if(route.spec)actionButton(actions,"Edit",()=>editRoute(route.spec));const baseline=tunnels.find(t=>t.id===route.active&&!t.deleting&&!t.advanced&&t.settings);if(route.spec?.optimize&&baseline)actionButton(actions,"Pool trial",()=>{if(baseline.settings.auto_setup){editQuickTunnel(baseline,route.id);return;}editTunnel(baseline);$("tunnel-form").elements.trial_route.value=route.id;$("tunnel-form").elements.trial_baseline.value=baseline.id;notice("Choose spare ports and probe credentials. The controller will select a candidate pool size from recent measurements.");});if(group)actionButton(actions,"Manage HA",()=>navigate("failover"));else actionButton(actions,"Delete port",()=>perform(`/v1/routes/${encodeURIComponent(route.id)}/remove`,{node:node.id},`Delete public listener ${route.id}? If it belongs to a multi-location service, the service-owned tunnel pairs will also be removed.`),true);}
-    for(const m of route.measurements||[]){const r=healthRows.insertRow();for(const value of [route.id,m.candidate_id,m.destination,route.health?.[m.candidate_id]?"healthy":"unhealthy",`${m.p95_rtt_ms.toFixed(1)} ms`,`${m.jitter_ms.toFixed(1)} ms`,m.sent?`${(100*(1-m.received/m.sent)).toFixed(1)}%`:"—",`${m.upload_mbps.toFixed(1)} Mbps`,`${m.download_mbps.toFixed(1)} Mbps`])cell(r,value);}}
+    for(const m of route.measurements||[]){const r=healthRows.insertRow();for(const value of [route.id,m.candidate_id,m.destination,route.health?.[m.candidate_id]?"healthy":"unhealthy",`${m.p95_rtt_ms.toFixed(1)} ms`,`${m.jitter_ms.toFixed(1)} ms`,m.sent?`${(100*(1-m.received/m.sent)).toFixed(1)}%`:"—",formatProbeSpeed(m.upload_mbps),formatProbeSpeed(m.download_mbps)])cell(r,value);}}
   if(!routeRows.rows.length)emptyRow(routeRows,7,"No service routes.");if(!healthRows.rows.length)emptyRow(healthRows,9,"No route measurements yet.");
   for (const id of ["entry", "exit", "route-node"]) {
     replaceOptions($(id), [["", "Select node"], ...nodes.filter(n => n.online && n.engines?.length).map(n => [n.id, n.id])]);
@@ -420,8 +425,8 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
     const row = operations.insertRow(); cell(row, job.node); cell(row, job.instance); cell(row, job.action);
     cell(row, job.state, job.state === "failed" ? "failed" : "");
     const m = job.measurement;
-    const resultCell=cell(row, job.error || (m ? `${m.received}/${m.sent} · RTT p95 ${m.p95_rtt_ms.toFixed(1)} ms · ↑ ${m.upload_mbps.toFixed(1)} ↓ ${m.download_mbps.toFixed(1)} Mbps` : "—"));
-    if(job.inspection){resultCell.replaceChildren();const details=document.createElement("details"),summary=document.createElement("summary"),pre=document.createElement("pre");details.dataset.job=job.id;details.open=openInspections.has(job.id);summary.textContent="Redacted settings & logs";pre.textContent=job.inspection.config+(job.inspection.logs?"\n\n"+job.inspection.logs:"");details.append(summary,pre);resultCell.append(details);}
+    const resultCell=cell(row, job.error || (m ? `${m.received}/${m.sent} · RTT p95 ${m.p95_rtt_ms.toFixed(1)} ms · ↑ ${formatProbeSpeed(m.upload_mbps)} ↓ ${formatProbeSpeed(m.download_mbps)}` : "—"));
+    if(job.inspection){resultCell.replaceChildren();if(job.error){const message=document.createElement("p");message.textContent=job.error;resultCell.append(message);}const details=document.createElement("details"),summary=document.createElement("summary"),pre=document.createElement("pre");details.dataset.job=job.id;details.open=openInspections.has(job.id);summary.textContent="Redacted settings & logs";pre.textContent=job.inspection.config+(job.inspection.logs?"\n\n"+job.inspection.logs:"");details.append(summary,pre);resultCell.append(details);}
     const actions=row.insertCell();actions.className="actions";if(job.state!=="pending"&&!job.protected)actionButton(actions,"Delete record",()=>perform(`/v1/jobs/${encodeURIComponent(job.id)}/remove`,{},`Permanently delete this ${job.action} operation record?`),true);
   }
   if (!jobs.length) emptyRow(operations, 6, "No operations yet.");
@@ -523,7 +528,28 @@ function updateQuickProtocol() {
   const protocol = $("quick-tunnel-form").elements.protocol;
   for (const option of protocol.options) option.disabled = $("quick-engine").value === "wildback" && (option.value === "udp" || (option.value === "both" && $("quick-carrier").value !== "tcp"));
   if (protocol.selectedOptions[0]?.disabled) protocol.value = "tcp";
+  updateQuickTLS();
 }
+function updateQuickTLS() {
+  const form = $("quick-tunnel-form"), engine = form.elements.engine.value, carrier = form.elements.carrier.value;
+  const direction = form.elements.direction;
+  $("quick-direction-label").hidden = engine !== "wildspeed";
+  direction.disabled = engine !== "wildspeed";
+  const certificates = (engine === "wildpaqet" && ["h2","direct"].includes(carrier)) || (engine === "wildback" && ["wss","wssmux"].includes(carrier));
+  const sni = certificates && engine !== "wildback" || engine === "wildguard" && ["tcp-tls","wss"].includes(carrier) || engine === "wildspeed" && ["tls","wss","quic","quicv2"].includes(carrier);
+  $("quick-sni-label").hidden = !sni;
+  form.elements.server_name.disabled = !sni;
+  $("quick-cert-mode-label").hidden = !certificates;
+  form.elements.tls_mode.disabled = !certificates;
+  const custom = certificates && form.elements.tls_mode.value === "custom";
+  $("quick-custom-tls").hidden = !custom;
+  for (const key of ["certificate","key_file","ca_file"]) form.elements[key].disabled = !custom;
+  form.elements.certificate.required = custom;
+  form.elements.key_file.required = custom;
+  $("quick-tls-help").textContent = (engine === "wildback" || engine === "wildspeed" && direction.value === "reverse" ? "Exit connects back to the entry server. " : "Entry connects to the exit server. ") + (certificates ? "The DNS name must match the listening server certificate. Fleet certificates cover the installed server address." : "This carrier uses its native authentication.");
+}
+$("quick-cert-mode").addEventListener("change", updateQuickTLS);
+$("quick-direction").addEventListener("change", updateQuickTLS);
 function updateQuickCarriers() {
   const engine = $("quick-engine").value;
   const choices = carriers[engine].filter(carrier => !(engine === "wildpaqet" && carrier === "kcp") && carrier !== "native");
@@ -536,36 +562,50 @@ $("quick-engine").addEventListener("change", updateQuickCarriers);
 $("quick-carrier").addEventListener("change", updateQuickProtocol);
 updateQuickCarriers();
 function resetQuickForm() {
-  $("quick-tunnel-form").reset();
+  const form = $("quick-tunnel-form");
+  form.reset();
+  form.elements.trial_route.value = "";
+  form.elements.trial_baseline.value = "";
+  setQuickEditMode(form, "");
   updateQuickCarriers();
   formFeedback($("quick-tunnel-form"), "");
 }
 $("quick-reset").addEventListener("click", resetQuickForm);
-function editQuickTunnel(tunnel, route = "") {
+function setQuickEditMode(form, id) {
+  form.dataset.editId = id;
+  form.elements.id.readOnly = !!id;
+  for (const field of ["entry","exit","protocol"]) form.elements[field].disabled = !!id;
+  form.querySelector('button[type="submit"]').textContent = id ? "Save and verify changes" : "Create and test tunnel";
+}
+function editQuickTunnel(tunnel, route = "", inPlace = false) {
   navigate("tunnels");
   const form = $("quick-tunnel-form");
   form.closest("details").open = true;
   form.elements.engine.value = tunnel.engine;
   updateQuickCarriers();
   for (const [key, value] of Object.entries(tunnel.settings)) if (form.elements[key] && key !== "engine") form.elements[key].value = value ?? "";
-  form.elements.id.value = tunnel.id.slice(0, 60) + "-r";
-  form.elements.tunnel_port.value = "";
+  setQuickEditMode(form, inPlace ? tunnel.id : "");
+  form.elements.id.value = inPlace ? tunnel.id : tunnel.id.slice(0, 60) + "-r";
+  if (!inPlace) form.elements.tunnel_port.value = "";
   form.elements.trial_route.value = route;
   form.elements.trial_baseline.value = route ? tunnel.id : "";
   updateQuickProtocol();
   form.scrollIntoView({block:"start"});
   form.elements.tunnel_port.focus();
-  notice(route ? "Choose a spare tunnel port. The Controller proposes a pool trial and measures it against the active tunnel." : "Choose a spare tunnel port for the new revision.");
+  notice(inPlace ? "Edit the carrier, pool, connection port, destination or TLS settings. Both native instances will restart and the previous configuration will be restored if verification fails." : route ? "Choose a spare tunnel port. The Controller proposes a pool trial and measures it against the active tunnel." : "Choose a spare tunnel port for the new revision.");
 }
 $("quick-tunnel-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!token || !connected) return;
   const payload = Object.fromEntries(new FormData(event.target));
+  const editId = event.target.dataset.editId;
+  if (editId) for (const field of ["entry","exit","protocol"]) payload[field] = event.target.elements[field].value;
   payload.auto_setup = true;
   payload.pool = Number(payload.pool);
   payload.tunnel_port = Number(payload.tunnel_port);
   if (payload.entry === payload.exit) { formFeedback(event.target, "Select different entry and exit servers.", "error"); return; }
-  await submitMutation(event.target, "/v1/tunnels", payload, "Tunnel deployment queued. Wait for verification before publishing the service.", resetQuickForm);
+  if (editId && !await confirmAction("Apply these settings to the existing tunnel? The engines will briefly restart.")) return;
+  await submitMutation(event.target, editId ? `/v1/tunnels/${encodeURIComponent(editId)}/edit` : "/v1/tunnels", payload, editId ? "Edit queued. Operations will show verification or automatic rollback." : "Tunnel deployment queued. Wait for verification before publishing the service.", resetQuickForm);
 });
 function publishTunnel(tunnel) {
   navigate("services");
@@ -589,6 +629,17 @@ function updateServiceProtocols() {
     for (const option of protocol.options) option.disabled = back && (option.value === "udp" || (option.value === "both" && $("service-carrier").value !== "tcp"));
     if (protocol.selectedOptions[0]?.disabled) protocol.value = "tcp";
   }
+  const form = $("service-form"), engine = form.elements.engine.value, carrier = form.elements.carrier.value;
+  const certificates = (engine === "wildpaqet" && ["h2","direct"].includes(carrier)) || (engine === "wildback" && ["wss","wssmux"].includes(carrier));
+  $("service-direction-label").hidden = engine !== "wildspeed";
+  form.elements.direction.disabled = engine !== "wildspeed";
+  $("service-tls").hidden = !certificates;
+  form.elements.tls_mode.disabled = !certificates;
+  const custom = certificates && form.elements.tls_mode.value === "custom";
+  $("service-custom-tls").hidden = !custom;
+  for (const field of ["certificate","key_file","ca_file"]) form.elements[field].disabled = !custom;
+  form.elements.certificate.required = custom;
+  form.elements.key_file.required = custom;
 }
 function updateServiceCarriers() {
   const engine = $("service-engine").value;
@@ -626,6 +677,7 @@ function updateServiceExits() {
 }
 $("service-engine").addEventListener("change", updateServiceCarriers);
 $("service-carrier").addEventListener("change", updateServiceProtocols);
+$("service-cert-mode").addEventListener("change", updateServiceProtocols);
 $("service-entry").addEventListener("change", updateServiceExits);
 $("add-service-port").addEventListener("click", addServicePort);
 resetServiceForm();
@@ -730,7 +782,27 @@ $("entry-group-form").addEventListener("submit", async event => {
   payload.interval_seconds = Number(payload.interval_seconds); payload.optimize = form.has("optimize");
   await submitMutation(event.target, "/v1/entry-groups", payload, "Entry group submitted. Check its member readiness.");
 });
-$("enroll-form").addEventListener("submit",async e=>{e.preventDefault();if(!token||!connected)return;await submitMutation(e.target,"/v1/nodes/enroll",Object.fromEntries(new FormData(e.target)),"Enrollment token generated.",enrolled=>{$("enrollment").textContent=`Node ${enrolled.id} · use this token in its agent configuration: ${enrolled.token}`;});});
+$("enroll-form").addEventListener("submit",async e=>{e.preventDefault();if(!token||!connected)return;$("enrollment").textContent="";await submitMutation(e.target,"/v1/onboarding",Object.fromEntries(new FormData(e.target)),"Enrollment code generated.",enrolled=>{$("enrollment").textContent=`Node ${enrolled.id} · expires ${new Date(enrolled.expires).toLocaleTimeString()} · Code: ${enrolled.code}`;});});
+function editServer(node) {
+  const form = $("server-edit-form"), section = $("server-edit");
+  for (const field of ["id","display_name","tunnel_host"]) form.elements[field].value = node[field] || "";
+  section.hidden = false;
+  section.open = true;
+  form.elements.display_name.focus();
+  section.scrollIntoView({block:"nearest"});
+}
+$("server-edit-cancel").addEventListener("click", () => { $("server-edit").hidden = true; $("server-edit-form").reset(); });
+$("server-edit-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!token || !connected) return;
+  const payload = Object.fromEntries(new FormData(event.target));
+  const id = payload.id;
+  delete payload.id;
+  await submitMutation(event.target, `/v1/nodes/${encodeURIComponent(id)}/profile`, payload, "Server settings saved.", () => {
+    $("server-edit").hidden = true;
+    event.target.reset();
+  });
+});
 
 function updateMetricTargets(nodes) {
   replaceOptions($("metric-target"), [["", "Select a tunnel instance"], ...nodes.flatMap(node => (node.instances || []).map(instance => [JSON.stringify([node.id, instance.id]), `${node.id} · ${instance.id} (${instance.engine})`]))]);
@@ -751,10 +823,13 @@ async function refreshMetrics() {
 function drawMetrics(samples) {
   metricSamples = samples;
   const last = samples.at(-1);
-  const mbps = value => Number.isFinite(value) ? `${(value * 8 / 1e6).toFixed(2)} Mbps` : "—";
-  $("metric-tx").textContent = `TX ${mbps(last?.tx_bytes_per_second)}`;
-  $("metric-rx").textContent = `RX ${mbps(last?.rx_bytes_per_second)}`;
-  $("metric-caption").textContent = samples.length ? `${samples.length} recent samples · last seen ${new Date(last.at).toLocaleTimeString()} · ${last.telemetry.healthy_pool}/${last.telemetry.total_pool} healthy lanes · ${last.telemetry.active_streams} streams` : $("metric-target").value ? "No recent telemetry for the selected instance." : "Select an instance to view its recent telemetry.";
+  const speed = value => Number.isFinite(value) ? `${(value / 1e6).toFixed(2)} MB/s` : "—";
+  $("metric-tx").textContent = `TX ${speed(last?.tx_bytes_per_second)}`;
+  $("metric-rx").textContent = `RX ${speed(last?.rx_bytes_per_second)}`;
+  const selected = $("metric-target").value;
+  const [node, id] = selected ? JSON.parse(selected) : [];
+  const engine = availableNodes.find(n => n.id === node)?.instances?.find(i => i.id === id)?.engine;
+  $("metric-caption").textContent = samples.length ? `${samples.length} recent samples · last seen ${new Date(last.at).toLocaleTimeString()} · ${last.telemetry.healthy_pool}/${last.telemetry.total_pool} ${poolLabel(engine)} · ${last.telemetry.active_streams} streams` : selected ? "No recent telemetry for the selected instance." : "Select an instance to view its recent telemetry.";
   const canvas = $("traffic-chart"), width = canvas.clientWidth, height = canvas.clientHeight;
   if (!width || !height) return;
   const ratio = Math.min(window.devicePixelRatio || 1, 3);
@@ -774,9 +849,9 @@ function drawMetrics(samples) {
   for (let tick = 0; tick <= 4; tick++) {
     const rate = peak * tick / 4, line = y(rate);
     ctx.beginPath(); ctx.moveTo(left, line); ctx.lineTo(right, line); ctx.stroke();
-    ctx.fillText(`${(rate * 8 / 1e6).toFixed(2)}`, 6, line + 3);
+    ctx.fillText(`${(rate / 1e6).toFixed(2)}`, 6, line + 3);
   }
-  ctx.fillText("Mbps", 6, bottom + 18);
+  ctx.fillText("MB/s", 6, bottom + 18);
   ctx.fillText(new Date(first).toLocaleTimeString(), left, height - 8);
   const endLabel = new Date(end).toLocaleTimeString(); ctx.fillText(endLabel, right - ctx.measureText(endLabel).width, height - 8);
   for (const [key, color] of [["tx", "--accent"], ["rx", "--blue"]]) {

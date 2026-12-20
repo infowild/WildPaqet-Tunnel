@@ -14,7 +14,7 @@ func proposePool(current, limit int, m Measurement, cpu *float64) (int, error) {
 		return 0, fmt.Errorf("baseline lacks a valid quality measurement")
 	}
 	loss := float64(m.Sent-m.Received) / float64(m.Sent)
-	if loss > .01 || m.P95RTTMS > 100 || m.JitterMS > 20 || (cpu != nil && *cpu > 85) {
+	if loss > .01 || m.JitterMS > 20 || (cpu != nil && *cpu > 85) {
 		if current > 1 {
 			return current - 1, nil
 		}

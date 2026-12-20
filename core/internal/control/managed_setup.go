@@ -3,23 +3,27 @@ package control
 import (
 	"fmt"
 	"net"
+	"path"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // NodeProfile is provided by the fleet installer and remains server-side. The
 // probe credential is never returned as part of the node inventory.
 type NodeProfile struct {
-	TunnelHost    string `json:"tunnel_host"`
-	ProbePort     int    `json:"probe_port,omitempty"`
-	ProbeToken    string `json:"probe_token,omitempty"`
-	ReservedPorts []int  `json:"reserved_ports,omitempty"`
+	TunnelHost      string `json:"tunnel_host"`
+	CertificateHost string `json:"certificate_host,omitempty"`
+	DisplayName     string `json:"display_name,omitempty"`
+	ProbePort       int    `json:"probe_port,omitempty"`
+	ProbeToken      string `json:"probe_token,omitempty"`
+	ReservedPorts   []int  `json:"reserved_ports,omitempty"`
 }
 
 var profileHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
 
 func validProfile(p NodeProfile) bool {
-	if !profileHost.MatchString(p.TunnelHost) {
+	if !profileHost.MatchString(p.TunnelHost) || (p.CertificateHost != "" && !profileHost.MatchString(p.CertificateHost)) || len(p.DisplayName) > 80 || strings.ContainsAny(p.DisplayName, "\r\n\x00") {
 		return false
 	}
 	seen := make(map[int]bool)
@@ -38,16 +42,20 @@ func validProfile(p NodeProfile) bool {
 // managedTunnelRequest fills only the generated configuration workflow. The
 // caller holds the controller lock, so pending deployments and reservations
 // are visible to simultaneous requests, including shared-controller replicas.
-func (c *Controller) managedTunnelRequest(r TunnelRequest) (TunnelRequest, error) {
+func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRequest) (TunnelRequest, error) {
 	if r.EntryConfig != "" || r.ExitConfig != "" {
 		return r, fmt.Errorf("automatic setup requires generated configurations")
 	}
 	if r.TrialBaseline != "" {
 		baseline, ok := c.tunnels[r.TrialBaseline]
-		if !ok || baseline.Settings == nil || baseline.Advanced {
-			return r, fmt.Errorf("managed pool trial requires a generated baseline")
+		if !ok {
+			return r, fmt.Errorf("pool trial baseline no longer exists; clear the form or choose an active route candidate")
+		}
+		if baseline.Settings == nil || baseline.Advanced {
+			return r, fmt.Errorf("pool trial requires a generated baseline; choose an active tunnel created using installed servers")
 		}
 		r.Entry, r.Exit, r.Engine, r.Carrier, r.Protocol, r.Target = baseline.Entry, baseline.Exit, baseline.Engine, baseline.Carrier, baseline.Protocol, baseline.Target
+		r.Direction = baseline.Settings.Direction
 	}
 	entry, entryOK := c.profiles[r.Entry]
 	exit, exitOK := c.profiles[r.Exit]
@@ -65,10 +73,20 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest) (TunnelRequest, error
 	}
 	used := c.reservedPorts()
 	listener := r.Exit
-	if r.Engine == WildBack {
+	if r.Engine == WildBack || r.Direction == "reverse" {
 		listener = r.Entry
 	}
-	if used[listener][r.TunnelPort] {
+	reusingPort := false
+	var reuse *TunnelRequest
+	if len(previous) == 1 {
+		reuse = previous[0]
+		oldListener := reuse.Exit
+		if reuse.Engine == WildBack || reuse.Direction == "reverse" {
+			oldListener = reuse.Entry
+		}
+		reusingPort = listener == oldListener && r.TunnelPort == reuse.TunnelPort
+	}
+	if used[listener][r.TunnelPort] && !reusingPort {
 		return r, fmt.Errorf("the selected tunnel port is already reserved on the listening node")
 	}
 	used[listener][r.TunnelPort] = true
@@ -83,33 +101,103 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest) (TunnelRequest, error
 		return "", fmt.Errorf("no available managed loopback port on %s", node)
 	}
 	var err error
-	r.EntryForward, err = allocate(r.Entry)
-	if err != nil {
-		return r, err
-	}
-	r.ProbeForward, err = allocate(r.Entry)
-	if err != nil {
-		return r, err
+	if reuse == nil {
+		r.EntryForward, err = allocate(r.Entry)
+		if err != nil {
+			return r, err
+		}
+		r.ProbeForward, err = allocate(r.Entry)
+		if err != nil {
+			return r, err
+		}
+	} else {
+		r.EntryForward, r.ProbeForward = reuse.EntryForward, reuse.ProbeForward
 	}
 	if r.Engine == WildGuard {
-		r.EntryMetrics, err = allocate(r.Entry)
-		if err != nil {
-			return r, err
+		if reuse != nil && reuse.Engine == WildGuard {
+			r.EntryMetrics, r.ExitMetrics = reuse.EntryMetrics, reuse.ExitMetrics
+		} else {
+			r.EntryMetrics, err = allocate(r.Entry)
+			if err != nil {
+				return r, err
+			}
+			r.ExitMetrics, err = allocate(r.Exit)
+			if err != nil {
+				return r, err
+			}
 		}
-		r.ExitMetrics, err = allocate(r.Exit)
-		if err != nil {
-			return r, err
-		}
+	} else {
+		r.EntryMetrics, r.ExitMetrics = "", ""
 	}
 	r.EntryHost, r.ExitHost = entry.TunnelHost, exit.TunnelHost
+	if r.DialHost != "" {
+		if !profileHost.MatchString(r.DialHost) {
+			return r, fmt.Errorf("tunnel address must be an IPv4 address or DNS hostname")
+		}
+		if r.Engine == WildBack || r.Direction == "reverse" {
+			r.EntryHost = r.DialHost
+		} else {
+			r.ExitHost = r.DialHost
+		}
+	}
 	r.EntryBind, r.ExitBind = "0.0.0.0", "0.0.0.0"
 	r.ProbeTarget = net.JoinHostPort("127.0.0.1", strconv.Itoa(exit.ProbePort))
 	r.ProbeURL, r.ProbeToken = "https://"+r.ProbeForward, exit.ProbeToken
-	if r.Engine == WildPaqet || r.Engine == WildBack {
-		r.Certificate, r.KeyFile, r.CAFile = "/etc/wildcontrol/engine.crt", "/etc/wildcontrol/engine.key", "/etc/wildcontrol/fleet-ca.crt"
-		r.ServerName = exit.TunnelHost
+	if r.ServerName != "" && !profileHost.MatchString(r.ServerName) {
+		return r, fmt.Errorf("invalid TLS server name")
+	}
+	usesCertificate := r.Engine == WildPaqet && (r.Carrier == "h2" || r.Carrier == "direct") ||
+		r.Engine == WildBack && (r.Carrier == "wss" || r.Carrier == "wssmux")
+	if r.TLSMode != "" && r.TLSMode != "fleet" && r.TLSMode != "custom" {
+		return r, fmt.Errorf("invalid TLS certificate mode")
+	}
+	if r.TLSMode == "custom" && !usesCertificate {
+		return r, fmt.Errorf("select an engine/carrier supporting custom verified certificates")
+	}
+	if usesCertificate {
+		listenerHost := r.ExitHost
+		certProfile := exit
+		if r.Engine == WildBack {
+			listenerHost = r.EntryHost
+			certProfile = entry
+		}
+		if r.ServerName == "" {
+			r.ServerName = listenerHost
+			if r.Engine == WildPaqet && r.TLSMode != "custom" {
+				r.ServerName = certProfile.TunnelHost
+				if certProfile.CertificateHost != "" {
+					r.ServerName = certProfile.CertificateHost
+				}
+			}
+		}
+		if r.Engine == WildBack && r.ServerName != listenerHost {
+			return r, fmt.Errorf("WildBack uses the tunnel address as its TLS name")
+		}
+		if r.TLSMode == "custom" {
+			if !managedTLSPath(r.Certificate) || !managedTLSPath(r.KeyFile) || (r.CAFile != "" && !managedTLSPath(r.CAFile)) {
+				return r, fmt.Errorf("custom certificate, private key and optional CA must use files under /etc/wildcontrol/tls/")
+			}
+		} else {
+			if r.Engine == WildBack {
+				certHost := certProfile.CertificateHost
+				if certHost == "" {
+					certHost = certProfile.TunnelHost
+				}
+				if listenerHost != certHost {
+					return r, fmt.Errorf("WildBack fleet certificate covers %s; use that address or install a custom certificate for %s", certHost, listenerHost)
+				}
+			}
+			r.TLSMode = "fleet"
+			r.Certificate, r.KeyFile, r.CAFile = "/etc/wildcontrol/engine.crt", "/etc/wildcontrol/engine.key", "/etc/wildcontrol/fleet-ca.crt"
+		}
+	} else {
+		r.Certificate, r.KeyFile, r.CAFile = "", "", ""
 	}
 	return r, nil
+}
+
+func managedTLSPath(value string) bool {
+	return value == path.Clean(value) && strings.HasPrefix(value, "/etc/wildcontrol/tls/") && !strings.ContainsAny(value, "\r\n\x00")
 }
 
 func (c *Controller) reservedPorts() map[string]map[int]bool {
@@ -138,16 +226,20 @@ func (c *Controller) reservedPorts() map[string]map[int]bool {
 		if (tunnel.State == "removed" && !c.tunnelRemoving(tunnel.ID)) || tunnel.Settings == nil {
 			continue
 		}
-		s := tunnel.Settings
-		listener := s.Exit
-		if s.Engine == WildBack {
-			listener = s.Entry
+		for _, s := range []*TunnelRequest{tunnel.Settings, tunnel.EditSettings} {
+			if s == nil {
+				continue
+			}
+			listener := s.Exit
+			if s.Engine == WildBack || s.Direction == "reverse" {
+				listener = s.Entry
+			}
+			reservePort(listener, s.TunnelPort)
+			reserveAddress(s.Entry, s.EntryForward)
+			reserveAddress(s.Entry, s.ProbeForward)
+			reserveAddress(s.Entry, s.EntryMetrics)
+			reserveAddress(s.Exit, s.ExitMetrics)
 		}
-		reservePort(listener, s.TunnelPort)
-		reserveAddress(s.Entry, s.EntryForward)
-		reserveAddress(s.Entry, s.ProbeForward)
-		reserveAddress(s.Entry, s.EntryMetrics)
-		reserveAddress(s.Exit, s.ExitMetrics)
 		if tunnel.TrialSpec != nil {
 			reserveAddress(tunnel.TrialSpec.Node, tunnel.TrialSpec.Listen)
 		}

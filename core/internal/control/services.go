@@ -21,6 +21,11 @@ type ServiceRequest struct {
 	Exits           []string         `json:"exits"`
 	Engine          Engine           `json:"engine"`
 	Carrier         string           `json:"carrier"`
+	Direction       string           `json:"direction,omitempty"`
+	TLSMode         string           `json:"tls_mode,omitempty"`
+	Certificate     string           `json:"certificate,omitempty"`
+	KeyFile         string           `json:"key_file,omitempty"`
+	CAFile          string           `json:"ca_file,omitempty"`
 	Pool            int              `json:"pool"`
 	TunnelPort      int              `json:"tunnel_port"`
 	ListenHost      string           `json:"listen_host"`
@@ -148,7 +153,7 @@ func (c *Controller) planService(req ServiceRequest) (ServicePlan, int, error) {
 		mapping := &plan.Ports[index]
 		for location, exit := range req.Exits {
 			identifier := fmt.Sprintf("%s-x%d", mapping.Route.ID, location+1)
-			tunnel, job, status, err := c.planTunnel(TunnelRequest{ID: identifier, Entry: req.Entry, Exit: exit, Engine: req.Engine, Carrier: req.Carrier, Pool: req.Pool, TunnelPort: req.TunnelPort + index*len(req.Exits) + location, Target: mapping.Target, Protocol: mapping.Route.Protocol, AutoSetup: true})
+			tunnel, job, status, err := c.planTunnel(TunnelRequest{ID: identifier, Entry: req.Entry, Exit: exit, Engine: req.Engine, Carrier: req.Carrier, Direction: req.Direction, TLSMode: req.TLSMode, Certificate: req.Certificate, KeyFile: req.KeyFile, CAFile: req.CAFile, Pool: req.Pool, TunnelPort: req.TunnelPort + index*len(req.Exits) + location, Target: mapping.Target, Protocol: mapping.Route.Protocol, AutoSetup: true})
 			if err != nil {
 				return ServicePlan{}, status, fmt.Errorf("%s: %w", identifier, err)
 			}

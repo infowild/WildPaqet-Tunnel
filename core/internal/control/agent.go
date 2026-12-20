@@ -153,7 +153,7 @@ func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []
 		if err != nil {
 			continue
 		}
-		if job != nil && (job.Node != a.ID || job.State != "pending" || job.ID == "") {
+		if job != nil && (job.Node != a.ID || job.State != "pending" || !validID(job.ID) || !validID(job.Instance) || (job.Parent != "" && !validID(job.Parent))) {
 			return nil, fmt.Errorf("invalid controller job")
 		}
 		a.preferredController = index
@@ -270,7 +270,7 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 		a.result = job
 		return nil
 	}
-	if a.managed != nil && (job.Action == "deploy" || job.Action == "remove" || a.managed.instances[job.Instance] != nil) {
+	if a.managed != nil && (job.Action == "deploy" || job.Action == "remove" || job.Action == "replace" || job.Action == "edit-rollback" || job.Action == "edit-commit" || a.managed.instances[job.Instance] != nil) {
 		var err error
 		switch job.Action {
 		case "deploy":
@@ -279,16 +279,36 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 			} else {
 				err = a.managed.deploy(ctx, job.Instance, *job.Deployment)
 			}
+		case "replace":
+			if job.Deployment == nil {
+				err = fmt.Errorf("missing replacement configuration")
+			} else {
+				a.routesMu.RLock()
+				for _, route := range a.routes {
+					route.editedCandidate(job.Instance, nil)
+				}
+				a.routesMu.RUnlock()
+				err = a.managed.replace(ctx, job.Instance, *job.Deployment)
+			}
+		case "edit-rollback":
+			a.routesMu.RLock()
+			for _, route := range a.routes {
+				route.editedCandidate(job.Instance, nil)
+			}
+			a.routesMu.RUnlock()
+			err = a.managed.rollbackEdit(ctx, job.Instance)
+		case "edit-commit":
+			err = a.managed.commitEdit(job.Instance)
 		case "probe":
 			i := a.managed.instances[job.Instance]
 			if i == nil || i.Probe == nil {
 				err = fmt.Errorf("probe unavailable")
 			} else {
-				// Reverse clients can be running before the entry listener is
-				// installed. Wait for authenticated forwarding before measuring
-				// a newly paired WildBack path; unavailable time isn't quality data.
-				if i.Engine == WildBack && job.Parent != "" {
-					readyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				// Native status can become available before the authenticated
+				// forwarding path has finished connecting or recovering.
+				// Wait for the actual probe endpoint before measuring any pair.
+				if job.Parent != "" {
+					readyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 					ready := false
 					for readyCtx.Err() == nil {
 						if CheckProbe(readyCtx, client, *i.Probe) {
@@ -302,13 +322,20 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 					}
 					cancel()
 					if !ready {
-						err = fmt.Errorf("reverse path did not become ready")
+						err = fmt.Errorf("authenticated tunnel path did not become ready")
 						break
 					}
 				}
 				var m Measurement
 				m, err = Measure(ctx, client, *i.Probe)
 				job.Measurement = &m
+				if err == nil && job.Parent != "" {
+					a.routesMu.RLock()
+					for _, route := range a.routes {
+						route.editedCandidate(job.Instance, &m)
+					}
+					a.routesMu.RUnlock()
+				}
 			}
 		default:
 			if job.Action == "remove" {
@@ -332,6 +359,9 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 			job.Error = ""
 		} else {
 			job.Error = err.Error()
+			if instance := a.managed.instances[job.Instance]; instance != nil && (job.Action == "deploy" || job.Action == "replace" || job.Action == "start" || job.Action == "probe" || job.Action == "edit-rollback") {
+				job.Inspection, _ = instance.inspect(filepath.Join(filepath.Dir(instance.Config), "engine.log"))
+			}
 		}
 		a.result = job
 		return nil

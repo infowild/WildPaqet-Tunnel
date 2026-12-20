@@ -23,6 +23,7 @@ type Tunnel struct {
 	CurrentJob      string         `json:"current_job,omitempty"`
 	EntryDeployment *Deployment    `json:"entry_deployment,omitempty"`
 	Settings        *TunnelRequest `json:"settings,omitempty"`
+	EditSettings    *TunnelRequest `json:"edit_settings,omitempty"`
 	TrialSpec       *RouteSpec     `json:"trial_spec,omitempty"`
 	Advanced        bool           `json:"advanced"`
 	Deleting        bool           `json:"deleting,omitempty"`
@@ -367,6 +368,16 @@ func (c *Controller) tunnelAction(w http.ResponseWriter, r *http.Request) {
 	old := t
 	var node, state string
 	switch request.Action {
+	case "retry-edit":
+		switch t.State {
+		case "edit_rollback_failed":
+			node, state, request.Action = t.Exit, "editing_rollback_exit", "edit-rollback"
+		case "edit_cleanup_failed":
+			node, state, request.Action = t.Entry, "editing_commit_entry", "edit-commit"
+		default:
+			http.Error(w, "no failed edit to retry", 409)
+			return
+		}
 	case "start":
 		if t.State != "stopped" {
 			http.Error(w, "tunnel is not stopped", 409)
@@ -427,6 +438,9 @@ func (c *Controller) advanceTunnel(completed Job) error {
 	t, ok := c.tunnels[completed.Parent]
 	if !ok || t.CurrentJob != completed.ID || completed.State == "pending" {
 		return nil
+	}
+	if t.EditSettings != nil {
+		return c.advanceTunnelEdit(t, completed)
 	}
 	old := t
 	var next Job

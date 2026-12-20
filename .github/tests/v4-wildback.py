@@ -229,6 +229,32 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             "PASS panel-first multi-port service publishes verified TCP/UDP routes",
             flush=True,
         )
+        edit_id = "quick-p26750-x1"
+        def edited_tunnel():
+            return next(t for t in api("/v1/tunnels") if t["id"] == edit_id)
+        original = edited_tunnel()["settings"]
+        api(f"/v1/tunnels/{edit_id}/edit", {**original, "pool": 4})
+        wait_for(lambda: edited_tunnel()["state"] == "active" and edited_tunnel()["settings"]["pool"] == 4, timeout=180)
+        wait_for(lambda: len(quick_routes()) == 2)
+        udp_test(26750)
+        assert edited_tunnel()["forward"] == original["entry_forward"]
+        assert all(not (root / node / edit_id / "edit-backup.json").exists() for node in ("entry", "exit"))
+        print("PASS in-place pool edit keeps tunnel ID, forwarding port and published route", flush=True)
+        # A valid request with unavailable certificate files must fail on the
+        # Agent and restore the previous verified native pair.
+        broken = {**edited_tunnel()["settings"], "carrier": "h2", "tls_mode": "custom",
+                  "certificate": "/etc/wildcontrol/tls/nonexistent.crt",
+                  "key_file": "/etc/wildcontrol/tls/nonexistent.key"}
+        api(f"/v1/tunnels/{edit_id}/edit", broken)
+        try:
+            wait_for(lambda: edited_tunnel()["state"] == "active" and "previous configuration verified" in edited_tunnel().get("error", ""), timeout=180)
+        except RuntimeError:
+            print([(j["node"], j["action"], j["state"], j.get("error", "")) for j in api("/v1/jobs") if j["instance"] == edit_id], flush=True)
+            raise
+        assert edited_tunnel()["carrier"] == "stealth" and edited_tunnel()["settings"]["pool"] == 4
+        wait_for(lambda: len(quick_routes()) == 2)
+        udp_test(26750)
+        print("PASS failed in-place carrier edit restores previous configuration and route", flush=True)
         # Deleting one published port must remove only its listener and native
         # pair, then release both public and native connection ports.
         api("/v1/services/quick/remove", {"port": 26750})
@@ -257,6 +283,7 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             ("wp", "wildpaqet", "stealth", "both"),
             ("wg", "wildguard", "tcp-tls", "both"),
             ("ws", "wildspeed", "tcp", "both"),
+            ("ws-reverse", "wildspeed", "tcp", "both"),
         ]
         for index, (identifier, engine, carrier, protocol) in enumerate(cases):
             base = 26500 + index * 10
@@ -267,6 +294,7 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                 "engine": engine,
                 "carrier": carrier,
                 "pool": 3,
+                **({"direction": "reverse"} if identifier == "ws-reverse" else {}),
                 "exit_host": "127.0.0.1",
                 "exit_bind": "127.0.0.1",
                 "entry_host": "127.0.0.1",

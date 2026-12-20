@@ -36,12 +36,11 @@ On a Linux management workstation or server that can connect to the target
 servers over SSH, run:
 
 ```sh
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.5/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.6/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The wizard asks for the first server's IP or DNS name, SSH login, node name,
-web panel HTTPS port and optional public panel domain, then the additional
-server addresses. For a public domain it also asks for the Let's Encrypt account
+web panel HTTPS port and optional public panel domain. For a public domain it also asks for the Let's Encrypt account
 email and obtains a trusted certificate with Certbot using HTTP-01 on TCP 80.
 Point the domain's public IPv4 DNS record to the Controller and permit inbound TCP 80
 before installation. The installer enables certificate renewal and installs a
@@ -60,7 +59,7 @@ listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
 directory as the single script argument to install a different fleet. Downloads
 show progress, have connection and low-speed timeouts, and resume from the
-private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.5` (or the directory set by
+private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.6` (or the directory set by
 `WILDPAQET_DOWNLOAD_CACHE`). Set `WILDPAQET_IPV4_ONLY=1` to restrict the
 installer's downloads to IPv4.
 
@@ -79,6 +78,40 @@ the whole directory to the management host and run `bash easy-install-v4.sh
 without contacting GitHub. Target apt repositories must still be reachable
 when system packages need installation.
 
+### Add a server from the panel
+
+Open **Servers → Add a server securely** and enter a unique server ID, its
+public tunnel IP or DNS name, and its SSH login (or a configured SSH alias).
+Create a one-time code, then run on the original management host as root,
+using the original private plan:
+
+```sh
+bash /tmp/wild-install.sh --add-server /root/wildpaqet-fleet
+```
+
+Paste the code at the private prompt. Codes expire after 30 minutes and are
+consumed when the generated Agent credentials are registered. The installer
+verifies SSH host keys, detects architecture, copies the verified package and
+generates a dedicated Agent and probe configuration. New servers do not require
+GitHub access. If direct HTTPS to the Controller fails, the installer verifies
+a loopback-only reverse SSH link and persists it as a reconnecting systemd
+service on the management host. The remote Agent validates the original
+Controller certificate through a service-scoped hostname mapping. For an
+interrupted setup, enter its server ID at the same prompt to resume. Offline
+enrollment accepts `--add-server --offline-dir DIRECTORY PLAN`.
+
+For an existing V4 installation, wait for pending operations to finish and
+upgrade the fleet from the original management host:
+
+```sh
+bash /tmp/wild-install.sh --upgrade /root/wildpaqet-fleet
+```
+
+The installer replaces the verified binaries, starts the existing services and
+checks Agent heartbeats and previously ready service routes. An activation
+failure restores the previous binaries on the affected host. Engine restarts
+can interrupt connections briefly.
+
 After the nodes are online:
 
 1. If private CA mode was selected, import `wildpaqet-fleet/ca/ca.crt` into the management browser's trust store. A public Let's Encrypt domain uses normal browser trust.
@@ -88,11 +121,24 @@ After the nodes are online:
    engine, carrier, connection port, pool, service destination and protocol.
    The Controller uses the installed profiles for peer addresses, certificates,
    authenticated probes and allocation of internal loopback ports.
+   The tunnel address and TLS section supports a DNS override, SNI for supported
+   carriers, and custom certificate/key paths for WildPaqet direct/H2 and
+   WildBack WSS/WSSMux. Custom certificate files must be placed in
+   `/etc/wildcontrol/tls/` on the listening server and be readable by
+   `wildcontrol-agent`. Private CA files belong on the dialing server. The
+   default fleet certificate uses the installed server identity.
 4. After the tunnel state is `active`, select **Publish service** to open **Services** and enter a
    public listener such as `0.0.0.0:8444`. Create the route. It can start with one
    verified tunnel; add more verified candidates from the panel to enable
    failover and measured optimization. The underlying service on the exit must
    already be listening at the chosen destination.
+5. Use **Edit** on an active generated tunnel to change its engine, pool,
+   carrier, connection port, target or TLS settings with the same node identities
+   and forwarding protocol. The Controller restarts the pair, verifies the
+   authenticated probe, and restores the previous native configurations if
+   verification fails. Published route addresses and the tunnel ID are retained.
+   Use **Edit** on a server to change its display name or address for new
+   configurations. The panel displays transfer rates in decimal MB/s.
 
 For multi-location and multi-port service setup, open **Services** and select **Create a service with
 multiple exits and ports**. Select one entry, up to eight exit locations, the

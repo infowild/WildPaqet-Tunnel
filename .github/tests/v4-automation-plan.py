@@ -18,6 +18,60 @@ spec.loader.exec_module(setup)
 
 
 class PlanTest(unittest.TestCase):
+    def test_panel_enrollment_builds_verified_profile_and_relay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            inventory = base / "inventory.json"
+            plan = base / "fleet"
+            setup.write(inventory, {
+                "cluster": "test-join", "controller_port": 10443, "probe_port": 25100,
+                "panel_domain": "panel.example.com", "panel_email": "user@example.com",
+                "hosts": [{"id": "usa", "address": "192.0.2.10", "ssh": "root@192.0.2.10", "roles": ["controller", "agent", "probe"]}],
+            })
+            setup.prepare(inventory, plan)
+            cfg = setup.load(plan / "fleet.json")
+            selection = base / "selection.json"
+            claim = {}
+            def api(path, payload=None):
+                if path == "/v1/onboarding/inspect":
+                    return {"id": "iran", "tunnel_host": "iran.example.com", "ssh": "root@198.51.100.1"}
+                if path == "/v1/onboarding/claim":
+                    claim.update(payload)
+                    return {"id": "iran"}
+                if path == "/v1/nodes":
+                    return [{"id": "iran", "online": True, "probe_configured": True}]
+                self.fail(f"unexpected API call {path}")
+            def transfer(node, profile, archive, digest, dependencies):
+                self.assertEqual(node["id"], "iran")
+                self.assertEqual(setup.load(profile / "agent.json")["controller"], "https://panel.example.com:49152")
+                self.assertEqual(setup.load(profile / "profile.json")["management_hostname"], "panel.example.com")
+                self.assertEqual(setup.load(profile / "probe-server.json")["token"], claim["profile"]["probe_token"])
+                self.assertTrue((profile / "engine.key").is_file())
+                self.assertFalse((profile / "join.json").exists())
+            actual_run = setup.run
+            def remote_run(*args, **kwargs):
+                if args[0] == "ssh":
+                    return ""
+                return actual_run(*args, **kwargs)
+            with (
+                mock.patch.object(setup.os, "geteuid", return_value=0),
+                mock.patch.object(setup, "api_client", return_value=(cfg, api)),
+                mock.patch.object(setup.getpass, "getpass", return_value="a" * 64),
+                mock.patch.object(setup, "ensure_ssh_access"),
+                mock.patch.object(setup, "ssh_architectures", return_value={"iran": "linux/amd64"}),
+                mock.patch.object(setup, "archive_metadata", return_value=("linux/amd64", "digest")),
+                mock.patch.object(setup, "run", side_effect=remote_run),
+                mock.patch.object(setup, "management_health", return_value=False),
+                mock.patch.object(setup, "management_link") as relay,
+                mock.patch.object(setup, "transfer_profile", side_effect=transfer),
+            ):
+                setup.enrollment_prepare(plan, selection)
+                setup.enrollment_deploy(plan, selection, base / "archive")
+                relay.assert_called_once()
+            self.assertEqual(claim["profile"]["reserved_ports"], [49152])
+            self.assertEqual({n["id"] for n in setup.load(plan / "fleet.json")["hosts"]}, {"usa", "iran"})
+            self.assertFalse((plan / ".onboarding" / "iran").exists())
+
     def test_easy_install_only_servers(self):
         answers = iter(
             [
@@ -34,7 +88,7 @@ class PlanTest(unittest.TestCase):
             ]
         )
         inventory = setup.easy_inventory(lambda _: next(answers))
-        self.assertEqual(len(inventory["hosts"]), 2)
+        self.assertEqual(len(inventory["hosts"]), 1)
         self.assertTrue(inventory["easy_install"])
         self.assertNotIn("tunnels", inventory)
         with tempfile.TemporaryDirectory() as tmp:
@@ -60,7 +114,7 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(
                 controller["node_profiles"]["entry"]["reserved_ports"], [9443, 80]
             )
-            for node in ("entry", "exit"):
+            for node in ("entry",):
                 profile = controller["node_profiles"][node]
                 probe = setup.load(plan / node / "probe-server.json")
                 self.assertEqual(profile["probe_token"], probe["token"])
@@ -70,11 +124,11 @@ class PlanTest(unittest.TestCase):
                     "127.0.0.1:26000",
                 )
         with mock.patch.object(
-            setup, "run", side_effect=["Linux x86_64", "Linux aarch64"]
+            setup, "run", side_effect=["Linux x86_64"]
         ):
             self.assertEqual(
                 setup.ssh_architectures(inventory["hosts"]),
-                {"entry": "linux/amd64", "exit": "linux/arm64"},
+                {"entry": "linux/amd64"},
             )
 
     def test_first_tunnel_inventory(self):

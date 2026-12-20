@@ -56,38 +56,44 @@ type NodeStatus struct {
 	PanelEnrolled   bool             `json:"panel_enrolled"`
 	EntryHealth     bool             `json:"entry_health,omitempty"`
 	TunnelHost      string           `json:"tunnel_host,omitempty"`
+	DisplayName     string           `json:"display_name,omitempty"`
 	ProbeConfigured bool             `json:"probe_configured,omitempty"`
 }
 
 type Controller struct {
-	mu          sync.Mutex
-	admin       string
-	tokens      map[string]string
-	profiles    map[string]NodeProfile
-	enrolled    map[string]string
-	revoked     map[string]bool
-	detached    map[string]bool
-	nodes       map[string]NodeStatus
-	jobs        map[string]Job
-	tunnels     map[string]Tunnel
-	metrics     map[string]map[string][]MetricSample
-	entryGroups map[string]EntryGroup
-	services    map[string]ServicePlan
-	removals    map[string]Removal
-	statePath   string
+	mu           sync.Mutex
+	admin        string
+	tokens       map[string]string
+	profiles     map[string]NodeProfile
+	profileEdits map[string]NodeProfileEdit
+	onboarding   map[string]EnrollmentTicket
+	enrolled     map[string]string
+	revoked      map[string]bool
+	detached     map[string]bool
+	nodes        map[string]NodeStatus
+	jobs         map[string]Job
+	tunnels      map[string]Tunnel
+	metrics      map[string]map[string][]MetricSample
+	entryGroups  map[string]EntryGroup
+	services     map[string]ServicePlan
+	removals     map[string]Removal
+	statePath    string
 }
 
 type controllerState struct {
-	Jobs        map[string]Job                       `json:"jobs"`
-	Tunnels     map[string]Tunnel                    `json:"tunnels"`
-	Enrolled    map[string]string                    `json:"enrolled,omitempty"`
-	Revoked     map[string]bool                      `json:"revoked,omitempty"`
-	Detached    map[string]bool                      `json:"detached,omitempty"`
-	Nodes       map[string]NodeStatus                `json:"nodes,omitempty"`
-	Metrics     map[string]map[string][]MetricSample `json:"metrics,omitempty"`
-	EntryGroups map[string]EntryGroup                `json:"entry_groups,omitempty"`
-	Services    map[string]ServicePlan               `json:"services,omitempty"`
-	Removals    map[string]Removal                   `json:"removals,omitempty"`
+	Jobs         map[string]Job                       `json:"jobs"`
+	Tunnels      map[string]Tunnel                    `json:"tunnels"`
+	Enrolled     map[string]string                    `json:"enrolled,omitempty"`
+	Profiles     map[string]NodeProfile               `json:"enrolled_profiles,omitempty"`
+	ProfileEdits map[string]NodeProfileEdit           `json:"profile_edits,omitempty"`
+	Onboarding   map[string]EnrollmentTicket          `json:"onboarding,omitempty"`
+	Revoked      map[string]bool                      `json:"revoked,omitempty"`
+	Detached     map[string]bool                      `json:"detached,omitempty"`
+	Nodes        map[string]NodeStatus                `json:"nodes,omitempty"`
+	Metrics      map[string]map[string][]MetricSample `json:"metrics,omitempty"`
+	EntryGroups  map[string]EntryGroup                `json:"entry_groups,omitempty"`
+	Services     map[string]ServicePlan               `json:"services,omitempty"`
+	Removals     map[string]Removal                   `json:"removals,omitempty"`
 }
 
 func NewController(admin string, nodes map[string]string, profiles ...map[string]NodeProfile) (*Controller, error) {
@@ -95,6 +101,9 @@ func NewController(admin string, nodes map[string]string, profiles ...map[string
 		return nil, fmt.Errorf("admin and node credentials must contain at least 32 characters")
 	}
 	c := &Controller{admin: admin, tokens: make(map[string]string), enrolled: make(map[string]string), revoked: make(map[string]bool), detached: make(map[string]bool), nodes: make(map[string]NodeStatus), jobs: make(map[string]Job), tunnels: make(map[string]Tunnel), metrics: make(map[string]map[string][]MetricSample), entryGroups: make(map[string]EntryGroup), services: make(map[string]ServicePlan), removals: make(map[string]Removal)}
+	c.profiles = make(map[string]NodeProfile)
+	c.profileEdits = make(map[string]NodeProfileEdit)
+	c.onboarding = make(map[string]EnrollmentTicket)
 	seen := map[string]bool{admin: true}
 	for id, token := range nodes {
 		if !validID(id) || !validCredential(token) || seen[token] {
@@ -190,6 +199,23 @@ func (c *Controller) restoreState(data []byte) error {
 			c.enrolled[id] = digest
 			c.nodes[id] = NodeStatus{ID: id}
 		}
+		for id, profile := range saved.Profiles {
+			if c.enrolled[id] == "" || !validProfile(profile) {
+				return fmt.Errorf("invalid enrolled profile")
+			}
+			c.profiles[id] = profile
+		}
+		for id, edit := range saved.ProfileEdits {
+			profile, exists := c.profiles[id]
+			if !exists || !edit.Valid() {
+				return fmt.Errorf("invalid saved node profile edit")
+			}
+			c.profiles[id] = edit.apply(profile)
+			c.profileEdits[id] = edit
+		}
+		if saved.Onboarding != nil {
+			c.onboarding = saved.Onboarding
+		}
 		for id, revoked := range saved.Revoked {
 			if !validID(id) || !revoked || c.enrolled[id] != "" || c.tokens[id] != "" {
 				return fmt.Errorf("invalid revocation state")
@@ -217,7 +243,7 @@ func (c *Controller) restoreState(data []byte) error {
 		return fmt.Errorf("invalid controller state")
 	}
 	for id, job := range c.jobs {
-		if id != job.ID || id == "" || job.Instance == "" || (job.Action != "start" && job.Action != "stop" && job.Action != "probe" && job.Action != "deploy" && job.Action != "remove" && job.Action != "route" && job.Action != "route-remove" && job.Action != "inspect") || (job.State != "pending" && job.State != "succeeded" && job.State != "failed") {
+		if id != job.ID || id == "" || job.Instance == "" || (job.Action != "start" && job.Action != "stop" && job.Action != "probe" && job.Action != "deploy" && job.Action != "remove" && job.Action != "route" && job.Action != "route-remove" && job.Action != "inspect" && job.Action != "replace" && job.Action != "edit-rollback" && job.Action != "edit-commit") || (job.State != "pending" && job.State != "succeeded" && job.State != "failed") {
 			return fmt.Errorf("invalid stored job")
 		}
 	}
@@ -239,6 +265,14 @@ func (c *Controller) restoreState(data []byte) error {
 
 func (c *Controller) marshalState(shared bool) ([]byte, error) {
 	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, Detached: c.detached, EntryGroups: c.entryGroups, Services: c.services, Removals: c.removals}
+	state.Onboarding = c.onboarding
+	state.ProfileEdits = c.profileEdits
+	state.Profiles = make(map[string]NodeProfile)
+	for id := range c.enrolled {
+		if profile, ok := c.profiles[id]; ok {
+			state.Profiles[id] = profile
+		}
+	}
 	if shared {
 		state.Nodes, state.Metrics = c.nodes, c.metrics
 	}
@@ -295,7 +329,11 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/nodes", c.adminOnly(c.inventory))
 	mux.HandleFunc("GET /v1/metrics", c.adminOnly(c.metricHistory))
 	mux.HandleFunc("POST /v1/nodes/enroll", c.adminOnly(c.enrollNode))
+	mux.HandleFunc("POST /v1/onboarding", c.adminOnly(c.issueEnrollment))
+	mux.HandleFunc("POST /v1/onboarding/inspect", c.adminOnly(c.inspectEnrollment))
+	mux.HandleFunc("POST /v1/onboarding/claim", c.adminOnly(c.claimEnrollment))
 	mux.HandleFunc("POST /v1/nodes/{id}/revoke", c.adminOnly(c.revokeNode))
+	mux.HandleFunc("POST /v1/nodes/{id}/profile", c.adminOnly(c.editNodeProfile))
 	mux.HandleFunc("POST /v1/nodes/{id}/remove", c.adminOnly(c.removeNode))
 	mux.HandleFunc("POST /v1/jobs", c.adminOnly(c.enqueue))
 	mux.HandleFunc("GET /v1/jobs", c.adminOnly(c.listJobs))
@@ -304,6 +342,7 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tunnels", c.adminOnly(c.createTunnel))
 	mux.HandleFunc("GET /v1/tunnels", c.adminOnly(c.listTunnels))
 	mux.HandleFunc("POST /v1/tunnels/{id}/action", c.adminOnly(c.tunnelAction))
+	mux.HandleFunc("POST /v1/tunnels/{id}/edit", c.adminOnly(c.editManagedTunnel))
 	mux.HandleFunc("POST /v1/routes", c.adminOnly(c.createRoute))
 	mux.HandleFunc("POST /v1/routes/{id}/remove", c.adminOnly(c.removeRoute))
 	mux.HandleFunc("GET /v1/services", c.adminOnly(c.listServices))
@@ -411,10 +450,10 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 			completed := time.Now().UTC()
 			job.CompletedAt = &completed
 			job.Measurement = result.Measurement
-			if job.Action == "inspect" {
+			if job.Action == "inspect" || (result.State == "failed" && (job.Action == "deploy" || job.Action == "replace" || job.Action == "start" || job.Action == "probe" || job.Action == "edit-rollback")) {
 				job.Inspection = result.Inspection
 			}
-			if job.Action == "deploy" {
+			if job.Action == "deploy" || job.Action == "replace" {
 				job.Deployment = nil
 			}
 			c.jobs[job.ID] = job
@@ -463,6 +502,7 @@ func (c *Controller) inventory(w http.ResponseWriter, r *http.Request) {
 		node.Online = !node.LastSeen.IsZero() && time.Since(node.LastSeen) < time.Minute
 		node.PanelEnrolled = c.enrolled[node.ID] != ""
 		node.TunnelHost = c.profiles[node.ID].TunnelHost
+		node.DisplayName = c.profiles[node.ID].DisplayName
 		node.ProbeConfigured = c.profiles[node.ID].ProbeToken != ""
 		nodes = append(nodes, node)
 	}
@@ -493,6 +533,10 @@ func (c *Controller) enqueue(w http.ResponseWriter, r *http.Request) {
 	known := false
 	if c.tunnelRemoving(request.Instance) {
 		http.Error(w, "tunnel deletion is in progress", 409)
+		return
+	}
+	if t, exists := c.tunnels[request.Instance]; exists && t.EditSettings != nil && request.Action != "inspect" {
+		http.Error(w, "wait for tunnel edit or recovery to finish", 409)
 		return
 	}
 	for _, i := range node.Instances {

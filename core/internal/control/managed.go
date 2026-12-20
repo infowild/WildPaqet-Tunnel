@@ -237,7 +237,7 @@ func (i *managedInstance) stop() {
 	}
 }
 func (i *managedInstance) ready(ctx context.Context) error {
-	deadline := time.NewTimer(20 * time.Second)
+	deadline := time.NewTimer(45 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -252,7 +252,7 @@ func (i *managedInstance) ready(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
-			return fmt.Errorf("engine readiness timeout")
+			return fmt.Errorf("%s engine readiness timeout: native status unavailable after 45s; inspect the instance log and check the listener, carrier and peer reachability", i.Engine)
 		case <-ticker.C:
 		}
 	}
@@ -292,6 +292,104 @@ func (r *managedRuntime) deploy(ctx context.Context, id string, spec Deployment)
 		i.stop()
 		i.manifest.Running = false
 		_ = i.save()
+		return err
+	}
+	return nil
+}
+
+// An edit keeps the previous manifest on disk until the Controller has
+// verified the complete pair. Replayed jobs are safe after an Agent restart.
+func (r *managedRuntime) replace(ctx context.Context, id string, spec Deployment) error {
+	old := r.instances[id]
+	if old == nil {
+		return fmt.Errorf("managed instance unavailable for edit")
+	}
+	backup := filepath.Join(r.root, id, "edit-backup.json")
+	if _, err := os.Stat(backup); os.IsNotExist(err) {
+		data, err := json.Marshal(old.manifest)
+		if err != nil {
+			return err
+		}
+		if err := atomicFile(backup, data); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	return r.applyEdit(ctx, id, managedManifest{Spec: spec, Running: true})
+}
+
+func (r *managedRuntime) applyEdit(ctx context.Context, id string, manifest managedManifest) error {
+	old := r.instances[id]
+	if old != nil {
+		if reflect.DeepEqual(old.manifest, manifest) && old.alive() {
+			return old.ready(ctx)
+		}
+		old.stop()
+	}
+	instance, err := r.prepare(id, manifest.Spec)
+	if err != nil {
+		if old != nil {
+			if restored, restoreErr := r.prepare(id, old.manifest.Spec); restoreErr == nil {
+				restored.manifest = old.manifest
+				r.instances[id] = restored
+				if restored.manifest.Running {
+					_ = restored.start(ctx)
+				}
+			}
+		}
+		return err
+	}
+	instance.manifest = manifest
+	if err := instance.save(); err != nil {
+		return err
+	}
+	r.instances[id] = instance
+	if !manifest.Running {
+		return nil
+	}
+	if err := instance.start(ctx); err != nil {
+		return err
+	}
+	return instance.ready(ctx)
+}
+
+func (r *managedRuntime) rollbackEdit(ctx context.Context, id string) error {
+	if !validID(id) {
+		return fmt.Errorf("invalid managed instance")
+	}
+	// Restart both peers during recovery, including an unchanged peer whose
+	// previous transport sessions may have been invalidated by the failed edit.
+	if instance := r.instances[id]; instance != nil {
+		instance.stop()
+	}
+	backup := filepath.Join(r.root, id, "edit-backup.json")
+	raw, err := os.ReadFile(backup)
+	if os.IsNotExist(err) {
+		instance := r.instances[id]
+		if instance == nil {
+			return fmt.Errorf("original instance unavailable")
+		}
+		return r.applyEdit(ctx, id, instance.manifest)
+	}
+	if err != nil {
+		return err
+	}
+	var manifest managedManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return err
+	}
+	if err := r.applyEdit(ctx, id, manifest); err != nil {
+		return err
+	}
+	return r.commitEdit(id)
+}
+
+func (r *managedRuntime) commitEdit(id string) error {
+	if !validID(id) {
+		return fmt.Errorf("invalid managed instance")
+	}
+	if err := os.Remove(filepath.Join(r.root, id, "edit-backup.json")); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

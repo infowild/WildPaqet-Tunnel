@@ -426,10 +426,15 @@ func TestPoolTrialProposalAndAttachment(t *testing.T) {
 		t.Fatalf("expected bounded increase: %d %v", pool, err)
 	}
 	m.P95RTTMS = 180
+	if pool, err := proposePool(2, 16, m, nil); err != nil || pool != 3 {
+		t.Fatalf("stable intercontinental RTT should permit a trial: %d %v", pool, err)
+	}
+	m.JitterMS = 30
 	if pool, err := proposePool(2, 16, m, nil); err != nil || pool != 1 {
 		t.Fatalf("expected reduction: %d %v", pool, err)
 	}
 	m.P95RTTMS = 50
+	m.JitterMS = 5
 	c, err := NewController(strings.Repeat("a", 32), map[string]string{"entry": strings.Repeat("b", 32), "exit": strings.Repeat("c", 32)})
 	if err != nil {
 		t.Fatal(err)
@@ -622,5 +627,113 @@ func TestPreflightDetectsOccupiedPort(t *testing.T) {
 	listener.Close()
 	if err := i.preflightPorts(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestManagedEnrollmentTicket(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	agent := strings.Repeat("b", 32)
+	probe := strings.Repeat("p", 32)
+	state := filepath.Join(t.TempDir(), "state.json")
+	c, err := NewPersistentController(admin, nil, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		result := httptest.NewRecorder()
+		c.Handler().ServeHTTP(result, req)
+		return result
+	}
+	body := `{"id":"iran","tunnel_host":"iran.example.com","ssh":"root@192.0.2.5"}`
+	if res := call("/v1/onboarding", agent, body); res.Code != 401 {
+		t.Fatalf("non-admin issued ticket: %d", res.Code)
+	}
+	res := call("/v1/onboarding", admin, body)
+	if res.Code != 200 {
+		t.Fatalf("issue: %d %s", res.Code, res.Body)
+	}
+	var issued struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &issued); err != nil || len(issued.Code) != 64 {
+		t.Fatal("missing one-time code")
+	}
+	raw, _ := os.ReadFile(state)
+	if strings.Contains(string(raw), issued.Code) {
+		t.Fatal("plaintext code persisted")
+	}
+	c, err = NewPersistentController(admin, nil, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res = call("/v1/onboarding/inspect", admin, `{"code":"`+issued.Code+`"}`); res.Code != 200 {
+		t.Fatalf("ticket not restored: %d", res.Code)
+	}
+	claim := `{"code":"` + issued.Code + `","id":"iran","agent_token":"` + agent + `","profile":{"tunnel_host":"iran.example.com","probe_port":25100,"probe_token":"` + probe + `","reserved_ports":[49152]}}`
+	if res = call("/v1/onboarding/claim", admin, claim); res.Code != 200 {
+		t.Fatalf("claim: %d %s", res.Code, res.Body)
+	}
+	if res = call("/v1/onboarding/inspect", admin, `{"code":"`+issued.Code+`"}`); res.Code != 404 {
+		t.Fatal("consumed code remained valid")
+	}
+	if res = call("/v1/onboarding/claim", admin, strings.Replace(claim, agent, strings.Repeat("c", 32), 1)); res.Code == 200 {
+		t.Fatal("consumed code replaced credentials")
+	}
+	c, err = NewPersistentController(admin, nil, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res = call("/v1/onboarding/claim", admin, claim); res.Code != 200 {
+		t.Fatalf("identical claim was not retryable: %d", res.Code)
+	}
+	if res = call("/v1/nodes/iran/report", agent, `{"instances":[]}`); res.Code != 200 {
+		t.Fatal("Agent credential did not survive restart")
+	}
+	if c.profiles["iran"].TunnelHost != "iran.example.com" || !c.reservedPorts()["iran"][49152] {
+		t.Fatal("managed profile was not restored")
+	}
+	if res = call("/v1/nodes/iran/profile", admin, `{"tunnel_host":"new.example.com","display_name":"Iran backup"}`); res.Code != 200 {
+		t.Fatalf("profile edit failed: %d", res.Code)
+	}
+	c, err = NewPersistentController(admin, nil, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := c.profiles["iran"]
+	if profile.TunnelHost != "new.example.com" || profile.CertificateHost != "iran.example.com" || profile.DisplayName != "Iran backup" || profile.ProbeToken != probe || !c.reservedPorts()["iran"][49152] {
+		t.Fatal("edited profile or existing credentials did not survive restart")
+	}
+	if res = call("/v1/nodes/iran/revoke", admin, ""); res.Code != 200 {
+		t.Fatal("revoke failed")
+	}
+	if res = call("/v1/onboarding/claim", admin, claim); res.Code == 200 {
+		t.Fatal("revoked identity was resurrected")
+	}
+}
+
+func TestManagedTunnelCertificateSettings(t *testing.T) {
+	c, err := NewController(strings.Repeat("a", 32), map[string]string{"iran": strings.Repeat("b", 32), "usa": strings.Repeat("c", 32)},
+		map[string]NodeProfile{"iran": {TunnelHost: "iran.example.com"}, "usa": {TunnelHost: "usa.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("p", 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := TunnelRequest{ID: "reverse", Entry: "iran", Exit: "usa", Engine: WildBack, Carrier: "wssmux", Pool: 8, TunnelPort: 7000, Target: "127.0.0.1:7443", Protocol: "tcp", DialHost: "reverse.example.com", TLSMode: "custom", Certificate: "/etc/wildcontrol/tls/fullchain.pem", KeyFile: "/etc/wildcontrol/tls/privkey.pem"}
+	settings, err := c.managedTunnelRequest(req)
+	if err != nil || settings.EntryHost != req.DialHost || settings.ServerName != req.DialHost || settings.Certificate != req.Certificate {
+		t.Fatalf("custom reverse certificate not preserved: %v", err)
+	}
+	if _, _, err := RenderPair(settings); err != nil {
+		t.Fatal(err)
+	}
+	req.Certificate = "/etc/shadow"
+	if _, err := c.managedTunnelRequest(req); err == nil {
+		t.Fatal("arbitrary certificate path accepted")
+	}
+	req.TLSMode, req.Certificate, req.DialHost = "fleet", "", ""
+	settings, err = c.managedTunnelRequest(req)
+	if err != nil || settings.ServerName != "iran.example.com" || settings.CAFile != "/etc/wildcontrol/fleet-ca.crt" {
+		t.Fatalf("incorrect reverse fleet certificate name: %v", err)
 	}
 }

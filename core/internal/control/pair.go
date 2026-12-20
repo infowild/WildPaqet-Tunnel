@@ -25,6 +25,7 @@ type TunnelRequest struct {
 	Exit          string `json:"exit"`
 	Engine        Engine `json:"engine"`
 	Carrier       string `json:"carrier"`
+	Direction     string `json:"direction,omitempty"`
 	Pool          int    `json:"pool"`
 	ExitHost      string `json:"exit_host"`
 	ExitBind      string `json:"exit_bind"`
@@ -41,6 +42,8 @@ type TunnelRequest struct {
 	EntryMetrics  string `json:"entry_metrics,omitempty"`
 	ExitMetrics   string `json:"exit_metrics,omitempty"`
 	ServerName    string `json:"server_name,omitempty"`
+	DialHost      string `json:"dial_host,omitempty"`
+	TLSMode       string `json:"tls_mode,omitempty"`
 	Certificate   string `json:"certificate,omitempty"`
 	KeyFile       string `json:"key_file,omitempty"`
 	CAFile        string `json:"ca_file,omitempty"`
@@ -88,6 +91,15 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 	if !validEngine(r.Engine) {
 		return entry, exit, fmt.Errorf("unsupported engine")
 	}
+	if r.Direction != "" && r.Direction != "direct" && r.Direction != "reverse" {
+		return entry, exit, fmt.Errorf("invalid tunnel direction")
+	}
+	if r.Direction == "reverse" && r.Engine != WildBack && r.Engine != WildSpeed {
+		return entry, exit, fmt.Errorf("generated reverse direction is supported by WildBack and WildSpeed")
+	}
+	if r.Direction == "direct" && r.Engine == WildBack {
+		return entry, exit, fmt.Errorf("WildBack requires reverse direction")
+	}
 	probe := &ProbeConfig{URL: r.ProbeURL, Token: r.ProbeToken, CandidateID: r.ID, Source: r.Entry, Destination: r.Exit}
 	if err := probe.Validate(); err != nil {
 		return entry, exit, err
@@ -123,8 +135,11 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 	if r.Engine == WildGuard {
 		maxPool = 16
 	}
-	if r.Pool < 1 || r.Pool > maxPool || r.TunnelPort < 1 || r.TunnelPort > 65535 || (r.Engine != WildBack && (r.ExitHost == "" || net.ParseIP(r.ExitBind) == nil)) {
-		return entry, exit, fmt.Errorf("invalid pool or tunnel endpoint")
+	if r.Pool < 1 || r.Pool > maxPool {
+		return entry, exit, fmt.Errorf("%s pool must be between 1 and %d", r.Engine, maxPool)
+	}
+	if r.TunnelPort < 1 || r.TunnelPort > 65535 || (r.Engine != WildBack && (r.ExitHost == "" || net.ParseIP(r.ExitBind) == nil)) {
+		return entry, exit, fmt.Errorf("invalid tunnel endpoint")
 	}
 	if strings.ContainsAny(r.ExitHost, " /\t\r\n") {
 		return entry, exit, fmt.Errorf("invalid exit host")
@@ -251,8 +266,21 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 		for _, f := range forward {
 			forwards = append(forwards, map[string]any{"listen": f["listen"], "target": f["target"], "udp": f["protocol"] == "udp"})
 		}
-		e = map[string]any{"role": "entry", "carrier": r.Carrier, "token": secret, "static_secret": enc(a.Bytes()), "peer_public": enc(b.PublicKey().Bytes()), "dial": "entry", "tunnel_connect": endpoint, "lanes": r.Pool, "forward": forwards}
-		x = map[string]any{"role": "exit", "carrier": r.Carrier, "token": secret, "static_secret": enc(b.Bytes()), "peer_public": enc(a.PublicKey().Bytes()), "dial": "entry", "tunnel_listen": bind, "lanes": r.Pool}
+		e = map[string]any{"role": "entry", "carrier": r.Carrier, "token": secret, "static_secret": enc(a.Bytes()), "peer_public": enc(b.PublicKey().Bytes()), "lanes": r.Pool, "forward": forwards}
+		x = map[string]any{"role": "exit", "carrier": r.Carrier, "token": secret, "static_secret": enc(b.Bytes()), "peer_public": enc(a.PublicKey().Bytes()), "lanes": r.Pool}
+		listener := x
+		if r.Direction == "reverse" {
+			if !profileHost.MatchString(r.EntryHost) || net.ParseIP(r.EntryBind) == nil {
+				return entry, exit, fmt.Errorf("WildSpeed reverse requires a reachable entry host and entry bind IP")
+			}
+			e["dial"], x["dial"] = "exit", "exit"
+			e["tunnel_listen"] = net.JoinHostPort(r.EntryBind, strconv.Itoa(r.TunnelPort))
+			x["tunnel_connect"] = net.JoinHostPort(r.EntryHost, strconv.Itoa(r.TunnelPort))
+			listener = e
+		} else {
+			e["dial"], x["dial"] = "entry", "entry"
+			e["tunnel_connect"], x["tunnel_listen"] = endpoint, bind
+		}
 		if r.Carrier != "tcp" && r.ServerName != "" {
 			e["sni"], x["sni"] = r.ServerName, r.ServerName
 		}
@@ -261,7 +289,7 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 			e["ws_credential"], x["ws_credential"] = secret[12:44], secret[12:44]
 		}
 		if r.Certificate != "" && r.KeyFile != "" {
-			x["cert_path"], x["key_path"] = r.Certificate, r.KeyFile
+			listener["cert_path"], listener["key_path"] = r.Certificate, r.KeyFile
 		}
 	}
 	data, err := marshal(e)

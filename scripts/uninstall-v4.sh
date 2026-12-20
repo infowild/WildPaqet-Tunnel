@@ -34,6 +34,12 @@ units=(wildcontrol-lb wildcontrol-vrrp wildcontrol-controller wildcontrol-agent 
 accounts=(wildcontrol-controller wildcontrol-agent wildcontrol-probe)
 paths=(/etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-controller /var/lib/wildcontrol-agent /run/wildcontrol-vrrp.pid /run/wildcontrol-vrrp-child.pid)
 shopt -s nullglob
+for link_unit in /etc/systemd/system/wildcontrol-management-link-*.service; do
+    name=${link_unit##*/}
+    if [[ $name =~ ^wildcontrol-management-link-[A-Za-z0-9_-]{1,64}\.service$ && -f $link_unit && ! -L $link_unit ]] && grep -Fq 'Description=WildControl management link to ' "$link_unit"; then
+        units=("${name%.service}" "${units[@]}")
+    fi
+done
 for upload in /tmp/wild-v4-*; do
     if [[ $upload =~ ^/tmp/wild-v4-[A-Za-z0-9]{8}$ && -d $upload && ! -L $upload ]] && { [[ -f $upload/bundle.tar.gz ]] || [[ -d $upload/profile ]] || [[ -d $upload/wildpaqet-v4 ]]; }; then
         paths+=("$upload")
@@ -97,7 +103,7 @@ if p in (pathlib.Path('/'), pathlib.Path.home()) or not (p / 'ca/ca.crt').is_fil
 cfg = json.loads((p / 'fleet.json').read_text())
 if not isinstance(cfg.get('hosts'), list) or not cfg.get('cluster') or not cfg.get('admin_token') or not cfg.get('inventory_hash'):
     raise SystemExit('Directory is not a WildControl fleet plan')
-allowed = {'fleet.json', 'inventory.json', 'ca'} | {node['id'] for node in cfg['hosts']}
+allowed = {'fleet.json', 'inventory.json', 'ca', '.onboarding', '.fleet.json.tmp'} | {node['id'] for node in cfg['hosts']}
 if any(item.name not in allowed for item in p.iterdir()):
     raise SystemExit('Fleet plan contains unexpected files; inspect it before removal')
 PY
