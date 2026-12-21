@@ -17,6 +17,8 @@ import urllib.request
 
 BIN = pathlib.Path(sys.argv[1]).resolve()
 ENGINES = ("wildpaqet", "wildguard", "wildspeed", "wildback")
+WILDPAQET_ONLY = "--wildpaqet-only" in sys.argv[2:]
+RUST_COMPAT = pathlib.Path(sys.argv[sys.argv.index("--rust-compat") + 1]).resolve() if "--rust-compat" in sys.argv[2:] else None
 subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
 
 
@@ -120,6 +122,15 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             sock.send(payload)
             assert sock.recv(2048) == payload
 
+    def tcp_test(port):
+        payload = secrets.token_bytes(1024)
+        request = urllib.request.Request(
+            f"https://127.0.0.1:{port}/echo", data=payload,
+            headers={"Authorization": "Bearer " + probe},
+        )
+        with urllib.request.urlopen(request, context=tls, timeout=15) as result:
+            assert result.read() == payload
+
     try:
         start(
             "probe",
@@ -169,7 +180,10 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                         "token": token,
                         "controller": "https://127.0.0.1:26401",
                         "managed_root": str(root / node),
-                        "engine_binaries": {e: str(BIN / e) for e in ENGINES},
+                        "engine_binaries": {
+                            e: str((RUST_COMPAT if RUST_COMPAT and node == "exit" and e in ("wildguard", "wildspeed") else BIN) / e)
+                            for e in ENGINES
+                        },
                         "instances": [],
                         "sync_interval_seconds": 2,
                     },
@@ -181,6 +195,11 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             )
         )
         print("PASS four managed engines advertised", flush=True)
+        wait_for(lambda: all(n.get("core_version") for n in api("/v1/nodes")))
+        version_request = urllib.request.Request("https://127.0.0.1:26401/v1/nodes", headers={"Authorization": "Bearer " + admin})
+        with urllib.request.urlopen(version_request, context=tls, timeout=10) as response:
+            assert response.headers.get("X-WildControl-Version", "").startswith("v4.")
+        print("PASS compiled Controller and installed core versions are exposed", flush=True)
         # The public panel-first API needs no credentials or internal ports
         # from the operator. Both service ports are independently verified.
         assert probe not in json.dumps(api("/v1/nodes"))
@@ -240,6 +259,14 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
         assert edited_tunnel()["forward"] == original["entry_forward"]
         assert all(not (root / node / edit_id / "edit-backup.json").exists() for node in ("entry", "exit"))
         print("PASS in-place pool edit keeps tunnel ID, forwarding port and published route", flush=True)
+        for direction, native_port in (("reverse", 26710), ("direct", 26711)):
+            api(f"/v1/tunnels/{edit_id}/edit", {**edited_tunnel()["settings"], "direction": direction, "tunnel_port": native_port})
+            wait_for(lambda: edited_tunnel()["state"] == "active" and edited_tunnel()["settings"]["direction"] == direction, timeout=180)
+            wait_for(lambda: len(quick_routes()) == 2)
+            tcp_test(26750)
+            udp_test(26750)
+            assert edited_tunnel()["forward"] == original["entry_forward"]
+        print("PASS verified direction edits preserve the published TCP/UDP service", flush=True)
         # A valid request with unavailable certificate files must fail on the
         # Agent and restore the previous verified native pair.
         broken = {**edited_tunnel()["settings"], "carrier": "h2", "tls_mode": "custom",
@@ -287,8 +314,34 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             ("ws", "wildspeed", "tcp", "both"),
             ("ws-reverse", "wildspeed", "tcp", "both"),
         ]
+        if WILDPAQET_ONLY:
+            cases = [case for case in cases if case[1] == "wildpaqet"]
+        if RUST_COMPAT:
+            cases = []
+        original_count = len(cases)
+        directions = {"ws-reverse": "reverse"}
+        additional = [
+            ("wildpaqet", ("stealth", "h2", "direct"), "both", ("reverse",)),
+            ("wildguard", ("tcp-mux", "tcp-tls", "ws-mux", "wss"), "both", ("reverse", "direct")),
+            ("wildspeed", ("tls", "ws", "wss", "quic", "quicv2", "kcp"), "both", ("direct", "reverse")),
+            ("wildback", ("tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux"), "tcp", ("direct",)),
+        ]
+        if WILDPAQET_ONLY:
+            additional = [case for case in additional if case[0] == "wildpaqet"]
+        if RUST_COMPAT:
+            additional = [
+                ("wildguard", ("tcp-mux", "tcp-tls", "ws-mux", "wss"), "both", ("direct", "reverse")),
+                ("wildspeed", ("tcp", "tls", "ws", "wss", "quic", "quicv2", "kcp"), "both", ("direct", "reverse")),
+            ]
+        for engine, carriers, protocol, modes in additional:
+            for direction in modes:
+                for carrier in carriers:
+                    identifier = f"{engine}-{carrier}-{direction}"
+                    selected = "both" if engine == "wildback" and carrier == "tcp" else protocol
+                    cases.append((identifier, engine, carrier, selected))
+                    directions[identifier] = direction
         for index, (identifier, engine, carrier, protocol) in enumerate(cases):
-            base = 26500 + index * 10
+            base = 26500 + index * 10 if index < original_count else 28000 + (index - original_count) * 10
             req = {
                 "id": identifier,
                 "entry": "entry",
@@ -296,7 +349,7 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                 "engine": engine,
                 "carrier": carrier,
                 "pool": 8 if identifier == "wp-h2" else 3,
-                **({"direction": "reverse"} if identifier == "ws-reverse" else {}),
+                **({"direction": directions[identifier]} if identifier in directions else {}),
                 "exit_host": "127.0.0.1",
                 "exit_bind": "127.0.0.1",
                 "entry_host": "127.0.0.1",
@@ -311,15 +364,36 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                 "probe_token": probe,
                 "entry_metrics": f"127.0.0.1:{base + 3}",
                 "exit_metrics": f"127.0.0.1:{base + 4}",
+                "entry_transport": f"127.0.0.1:{base + 5}",
                 "certificate": str(cert),
                 "key_file": str(key),
                 "ca_file": str(cert),
-                "server_name": "127.0.0.1" if identifier in ("wp-h2", "wp-direct") else "",
+                "server_name": "127.0.0.1" if engine == "wildpaqet" and carrier in ("h2", "direct") else "",
             }
             api("/v1/tunnels", req)
             wait_for(lambda: verified(identifier))
+            tcp_test(base + 1)
             if protocol == "both":
                 udp_test(base + 1)
+            if engine == "wildpaqet" or index >= original_count:
+                def healthy_pool():
+                    live = {n["id"]: i.get("telemetry", {}) for n in api("/v1/nodes") for i in n.get("instances", []) if i["id"] == identifier}
+                    if len(live) != 2:
+                        return False
+                    # HopGuard v1 owns the Direct pool on Entry. Its native
+                    # Direct exit reports 0/0 rather than a session count.
+                    if engine == "wildguard" and directions.get(identifier) == "direct":
+                        if live["exit"].get("total_pool") is None:
+                            return False
+                        assert live["exit"].get("total_pool") == 0
+                        live = {"entry": live["entry"]}
+                    return all(t.get("healthy_pool") == req["pool"] and t.get("total_pool") == req["pool"] for t in live.values())
+                wait_for(healthy_pool, timeout=90)
+                for _ in range(2):
+                    tcp_test(base + 1)
+                    if protocol == "both":
+                        udp_test(base + 1)
+                wait_for(healthy_pool, timeout=90)
             if identifier == "wp-h2":
                 h2_request = req.copy()
                 wait_for(lambda: any(
@@ -329,7 +403,7 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                     for i in n.get("instances", [])
                 ), timeout=90)
                 print("PASS H2 with IP certificate identity fills eight authenticated lanes", flush=True)
-            if identifier == "wb-tcp":
+            if identifier in ("wb-tcp", "wildback-tcp-direct"):
                 # An unauthenticated connection from the same address must not
                 # enter the pool or obtain a forwarded destination.
                 with socket.create_connection(("127.0.0.1", base), timeout=3) as rogue:
@@ -342,6 +416,16 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                     rogue.sendall(bytes(64))
                     assert rogue.recv(8) == b""
             print(f"PASS {identifier} verified native {protocol} traffic", flush=True)
+            if index >= original_count:
+                api(f"/v1/tunnels/{identifier}/action", {"action": "remove"})
+                wait_for(lambda: tunnel(identifier) is None, timeout=60)
+
+        if WILDPAQET_ONLY:
+            print("PASS WildPaqet-only direction and pool regression", flush=True)
+            sys.exit(0)
+        if RUST_COMPAT:
+            print("PASS original and security-rebuilt Rust engines interoperate in both directions", flush=True)
+            sys.exit(0)
 
         bad_h2 = {
             **h2_request,
@@ -393,34 +477,26 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
         )
         # A live, correctly configured WSS server must reject the exit's
         # mismatched trust root and leave neither new instance deployed.
-        api(
-            "/v1/tunnels",
-            dict(
-                req,
-                id="bad-wss",
-                engine="wildback",
-                carrier="wss",
-                protocol="tcp",
-                ca_file=str(bad_cert),
-                tunnel_port=26620,
-                entry_forward="127.0.0.1:26621",
-                probe_forward="127.0.0.1:26622",
-                probe_url="https://127.0.0.1:26622",
-                entry_metrics="127.0.0.1:26623",
-                exit_metrics="127.0.0.1:26624",
-            ),
-        )
-        wait_for(lambda: tunnel("bad-wss")["state"] == "failed")
-        wait_for(
-            lambda: all(
-                i["id"] != "bad-wss"
-                for n in api("/v1/nodes")
-                for i in n.get("instances", [])
+        for direction, port in (("reverse", 26620), ("direct", 27620)):
+            identifier = "bad-wss-" + direction
+            api(
+                "/v1/tunnels",
+                dict(
+                    req, id=identifier, engine="wildback", carrier="wss", protocol="tcp",
+                    direction=direction, ca_file=str(bad_cert), tunnel_port=port,
+                    entry_forward=f"127.0.0.1:{port + 1}",
+                    probe_forward=f"127.0.0.1:{port + 2}",
+                    probe_url=f"https://127.0.0.1:{port + 2}",
+                    entry_metrics=f"127.0.0.1:{port + 3}",
+                    exit_metrics=f"127.0.0.1:{port + 4}",
+                ),
             )
-        )
-        print(
-            "PASS WSS rejects untrusted server certificate and rolls back", flush=True
-        )
+            wait_for(lambda: tunnel(identifier)["state"] == "failed")
+            wait_for(lambda: all(i["id"] != identifier for n in api("/v1/nodes") for i in n.get("instances", [])))
+            if direction == "direct":
+                failure_logs = [job.get("inspection", {}).get("logs", "") for job in api("/v1/jobs") if job["instance"] == identifier]
+                assert any("x509" in log for log in failure_logs), "missing Direct WSS certificate diagnostic"
+            print(f"PASS WSS {direction} rejects untrusted server certificate and rolls back", flush=True)
 
         def telemetry():
             all_nodes = api("/v1/nodes")

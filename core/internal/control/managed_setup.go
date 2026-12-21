@@ -73,7 +73,7 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 	}
 	used := c.reservedPorts()
 	listener := r.Exit
-	if r.Engine == WildBack || r.Direction == "reverse" {
+	if r.reverse() {
 		listener = r.Entry
 	}
 	reusingPort := false
@@ -81,7 +81,7 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 	if len(previous) == 1 {
 		reuse = previous[0]
 		oldListener := reuse.Exit
-		if reuse.Engine == WildBack || reuse.Direction == "reverse" {
+		if reuse.reverse() {
 			oldListener = reuse.Entry
 		}
 		reusingPort = listener == oldListener && r.TunnelPort == reuse.TunnelPort
@@ -126,15 +126,28 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 				return r, err
 			}
 		}
+		if r.reverse() {
+			if reuse != nil && reuse.Engine == WildGuard && reuse.reverse() && reuse.EntryTransport != "" {
+				r.EntryTransport = reuse.EntryTransport
+			} else {
+				r.EntryTransport, err = allocate(r.Entry)
+				if err != nil {
+					return r, err
+				}
+			}
+		} else {
+			r.EntryTransport = ""
+		}
 	} else {
 		r.EntryMetrics, r.ExitMetrics = "", ""
+		r.EntryTransport = ""
 	}
 	r.EntryHost, r.ExitHost = entry.TunnelHost, exit.TunnelHost
 	if r.DialHost != "" {
 		if !profileHost.MatchString(r.DialHost) {
 			return r, fmt.Errorf("tunnel address must be an IPv4 address or DNS hostname")
 		}
-		if r.Engine == WildBack || r.Direction == "reverse" {
+		if r.reverse() {
 			r.EntryHost = r.DialHost
 		} else {
 			r.ExitHost = r.DialHost
@@ -157,7 +170,7 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 	if usesCertificate {
 		listenerHost := r.ExitHost
 		certProfile := exit
-		if r.Engine == WildBack {
+		if r.reverse() {
 			listenerHost = r.EntryHost
 			certProfile = entry
 		}
@@ -226,13 +239,14 @@ func (c *Controller) reservedPorts() map[string]map[int]bool {
 				continue
 			}
 			listener := s.Exit
-			if s.Engine == WildBack || s.Direction == "reverse" {
+			if s.reverse() {
 				listener = s.Entry
 			}
 			reservePort(listener, s.TunnelPort)
 			reserveAddress(s.Entry, s.EntryForward)
 			reserveAddress(s.Entry, s.ProbeForward)
 			reserveAddress(s.Entry, s.EntryMetrics)
+			reserveAddress(s.Entry, s.EntryTransport)
 			reserveAddress(s.Exit, s.ExitMetrics)
 		}
 		if tunnel.TrialSpec != nil {

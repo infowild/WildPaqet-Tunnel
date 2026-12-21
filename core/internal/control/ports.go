@@ -112,6 +112,14 @@ func (i Instance) preflightPorts(ctx context.Context) error {
 			return err
 		}
 		var cfg struct {
+			Direct struct {
+				Role     string `toml:"role"`
+				Endpoint string `toml:"endpoint"`
+				Forwards []struct {
+					Listen   string `toml:"listen"`
+					Protocol string `toml:"protocol"`
+				} `toml:"forwards"`
+			} `toml:"direct"`
 			Server struct {
 				Bind  string   `toml:"bind_addr"`
 				Ports []string `toml:"ports"`
@@ -120,6 +128,13 @@ func (i Instance) preflightPorts(ctx context.Context) error {
 		}
 		if err := toml.Unmarshal(data, &cfg); err != nil {
 			return err
+		}
+		if cfg.Direct.Role == "exit" {
+			add("tcp", cfg.Direct.Endpoint)
+		} else if cfg.Direct.Role == "entry" {
+			for _, forward := range cfg.Direct.Forwards {
+				add(forward.Protocol, forward.Listen)
+			}
 		}
 		add("tcp", cfg.Server.Bind)
 		for _, mapping := range cfg.Server.Ports {

@@ -52,8 +52,8 @@ the wizard offers interactive `ssh-copy-id`; verify the host fingerprint with
 your provider before accepting it. Root login or passwordless sudo is required.
 
 The installer fetches a small setup archive before starting the wizard. It detects every server architecture, downloads the appropriate
-public release assets, checks their hashes, retrieves the two official upstream
-engines, and installs the runtime packages, services, per-host TLS certificates
+public release assets, checks their hashes, verifies the included security-rebuilt
+Rust engines, and installs the runtime packages, services, per-host TLS certificates
 and private probe credentials. It creates no tunnel, route or public service
 listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
@@ -80,10 +80,41 @@ when system packages need installation.
 
 ### Add a server from the panel
 
-Open **Servers → Add a server securely** and enter a unique server ID, its
-public tunnel IP or DNS name, and its SSH login (or a configured SSH alias).
-Create a one-time code, then run on the original management host as root,
-using the original private plan:
+Open **Servers → Install a server via SSH** on the Controller that shares the
+original private fleet plan. Enter a unique server ID, its public tunnel
+address, SSH host, port, user, and password or private key (with an optional
+passphrase). The target account needs root or passwordless sudo.
+
+Read the SSH host keys and enter the SHA256 fingerprint independently verified
+with the server provider or a trusted host-key record. The installer pins that
+key before authentication and checks the target privileges and available release
+architecture before authorizing a dedicated key. It generates an Ed25519 management key for
+future upgrades, retains it in root-private storage, and keeps submitted
+credentials in memory during the SSH bootstrap. The local Unix socket accepts
+requests only from the Controller account; installation jobs are serialized
+with other fleet operations.
+
+Select **Install and register server** and wait for the successful installation
+status and the Agent heartbeat. The installer uses a verified cached archive
+matching the target architecture. An interrupted installation can be retried
+using the same server details. Local V4 uninstall removes the dedicated
+authorization on the installed host. Panel node revocation removes its Agent
+authentication; the original management plan and SSH access are separately
+managed for fleet maintenance.
+
+Fleet installation and upgrade enable this service automatically when they run
+on the original Controller host. For a manually upgraded Controller, enable it
+from an extracted complete release using:
+
+```sh
+bash scripts/setup-v4.sh enrollment-service /root/wildpaqet-fleet /path/to/complete-release.tar.gz
+```
+
+Provide `--extra-archive` for another architecture when needed.
+
+For deployments with the private plan on a separate management host, open
+**Servers → Manual enrollment code**, enter the server ID, tunnel address and
+configured SSH login or alias, then run on the original management host:
 
 ```sh
 bash /tmp/wild-install.sh --add-server /root/wildpaqet-fleet
@@ -195,10 +226,10 @@ Build or obtain the archive for the target architecture. `package-v4-linux.sh`
 builds for the current Linux architecture. A mixed architecture fleet can
 provide one archive per architecture using `--extra-archive`.
 
-The public GitHub release contains the WildPaqet, WildControl and WildBack
-executables, including the corresponding modified WildBack source and license.
-Fetch the two unmodified upstream engines directly from their official releases
-and verify them against the pinned manifest before using the local installer:
+The release archive contains WildPaqet, WildControl, WildBack, WildGuard and
+WildSpeed, including the corresponding modified upstream sources, pinned
+lockfiles and licenses. Verify the archive and all executable hashes before
+using the local installer:
 
 ```sh
 sha256sum --check wildpaqet-v4-linux-amd64.tar.gz.sha256
@@ -222,6 +253,11 @@ Adjust `target` on both candidates to the actual service address and port.
 Make controller TCP 8443 reachable only from the operator and enrolled agents,
 Kharej TCP 27100 and 27110 reachable from Iran, and Iran TCP 8444 reachable
 from intended service clients. Probe and native forward ports stay on loopback.
+
+Set `direction` to `direct` or `reverse` in a tunnel inventory. Reverse uses
+the Entry's native listening port and certificate. For a manually specified
+reverse WildGuard pair, provide a distinct loopback `entry_transport` address
+in addition to the forward and metrics ports. The panel allocates it automatically.
 
 ```sh
 cp wildpaqet-v4/deploy/examples/fleet-first-tunnel.json inventory.json

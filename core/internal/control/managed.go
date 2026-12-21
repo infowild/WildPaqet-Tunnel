@@ -92,6 +92,9 @@ func (r *managedRuntime) prepare(id string, spec Deployment) (*managedInstance, 
 	if !validID(id) || len(spec.Config) == 0 {
 		return nil, fmt.Errorf("invalid managed instance")
 	}
+	if err := validateTransportProxy(spec); err != nil {
+		return nil, err
+	}
 	binary := r.binaries[spec.Engine]
 	if binary == "" || !filepath.IsAbs(binary) {
 		return nil, fmt.Errorf("engine is not locally allowlisted")
@@ -219,14 +222,23 @@ func (i *managedInstance) start(ctx context.Context) error {
 	configureManagedProcess(cmd)
 	writer := &boundedLog{file: log}
 	cmd.Stdout, cmd.Stderr = writer, writer
+	closeProxy := func() {}
+	if i.manifest.Spec.Proxy != nil {
+		closeProxy, err = startTransportProxy(ctx, *i.manifest.Spec.Proxy)
+		if err != nil {
+			log.Close()
+			return err
+		}
+	}
 	if err := cmd.Start(); err != nil {
+		closeProxy()
 		log.Close()
 		return err
 	}
 	i.cmd = cmd
 	i.done = make(chan struct{})
 	done := i.done
-	go func() { _ = cmd.Wait(); _ = log.Close(); close(done) }()
+	go func() { _ = cmd.Wait(); closeProxy(); _ = log.Close(); close(done) }()
 	return nil
 }
 

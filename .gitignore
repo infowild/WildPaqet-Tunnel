@@ -76,5 +76,6 @@ _review_*
 !core/internal/control/ha_test.go
 !core/internal/control/ha_linux_test.go
 !core/internal/control/wildback_test.go
+!core/internal/control/enrollment_installer_test.go
 !deploy/wildback/auth_test.go
 __pycache__/

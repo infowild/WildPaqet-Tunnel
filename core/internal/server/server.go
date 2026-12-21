@@ -14,11 +14,22 @@ import (
 type Server struct {
 	cfg      *conf.Conf
 	listener tnet.Listener
+	accepted interface {
+		AddAcceptedConn(tnet.Conn) bool
+		RemoveAcceptedConn(tnet.Conn)
+	}
 }
 
 func New(cfg *conf.Conf) (*Server, error) {
 	s := &Server{cfg: cfg}
 	return s, nil
+}
+
+func (s *Server) SetAcceptedPool(pool interface {
+	AddAcceptedConn(tnet.Conn) bool
+	RemoveAcceptedConn(tnet.Conn)
+}) {
+	s.accepted = pool
 }
 
 func (s *Server) Start(ctx context.Context) error {
@@ -61,11 +72,17 @@ func (s *Server) listen(ctx context.Context, listener tnet.Listener) {
 		flog.Infof("accepted new connection from %s (local: %s)", conn.RemoteAddr(), conn.LocalAddr())
 
 		go func() {
+			defer conn.Close()
+			defer listener.DeleteClientTCPF(conn.RemoteAddr())
+			if s.accepted != nil {
+				if !s.accepted.AddAcceptedConn(conn) {
+					return
+				}
+				defer s.accepted.RemoveAcceptedConn(conn)
+			}
 			tnet.SessionOpened()
 			defer tnet.SessionClosed()
-			defer conn.Close()
-			defer s.listener.DeleteClientTCPF(conn.RemoteAddr())
-			s.handleConn(ctx, conn)
+			s.ServeConn(ctx, conn)
 		}()
 	}
 }

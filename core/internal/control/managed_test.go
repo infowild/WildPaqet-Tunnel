@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 func TestPanelFirstManagedTunnel(t *testing.T) {
@@ -744,5 +746,83 @@ func TestManagedTunnelCertificateSettings(t *testing.T) {
 	settings, err = c.managedTunnelRequest(req)
 	if err != nil || settings.ExitHost != "pay.example.com" || settings.ServerName != "usa.example.com" {
 		t.Fatalf("dial host must be independent from the installed certificate identity: %v", err)
+	}
+}
+
+func TestManagedEngineDirections(t *testing.T) {
+	c, err := NewController(strings.Repeat("a", 32), map[string]string{"iran": strings.Repeat("b", 32), "usa": strings.Repeat("c", 32)},
+		map[string]NodeProfile{"iran": {TunnelHost: "iran.example.com"}, "usa": {TunnelHost: "usa.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("p", 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []struct {
+		engine  Engine
+		carrier string
+	}{
+		{WildPaqet, "stealth"}, {WildPaqet, "h2"}, {WildPaqet, "direct"},
+		{WildGuard, "tcp-tls"}, {WildSpeed, "tcp"}, {WildBack, "tcp"}, {WildBack, "wssmux"},
+	} {
+		for _, direction := range []string{"direct", "reverse"} {
+			t.Run(string(candidate.engine)+"/"+candidate.carrier+"/"+direction, func(t *testing.T) {
+				r, err := c.managedTunnelRequest(TunnelRequest{ID: "test", Entry: "iran", Exit: "usa", Engine: candidate.engine, Carrier: candidate.carrier, Direction: direction, TunnelPort: 7100, Target: "127.0.0.1:443", Pool: 3, Protocol: "tcp"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, exit, err := RenderPair(r)
+				if err != nil || entry.Probe == nil || exit.Probe != nil {
+					t.Fatalf("pair: %v", err)
+				}
+				for _, config := range []Deployment{entry, exit} {
+					if pool, err := PoolSize(config.Engine, []byte(config.Config)); err != nil || pool != 3 {
+						t.Fatalf("pool %d: %v", pool, err)
+					}
+				}
+				if candidate.engine == WildGuard && direction == "reverse" {
+					if entry.Proxy == nil || entry.Proxy.Target != r.EntryTransport || entry.Proxy.Listen != "0.0.0.0:7100" || exit.Proxy != nil {
+						t.Fatal("missing private reverse transport proxy")
+					}
+					if err := validateTransportProxy(entry); err != nil {
+						t.Fatal(err)
+					}
+					bad := entry
+					bad.Proxy = &TransportProxy{Listen: entry.Proxy.Listen, Target: r.EntryMetrics}
+					if err := validateTransportProxy(bad); err == nil {
+						t.Fatal("transport proxy accepted the private metrics endpoint")
+					}
+				}
+				if candidate.engine == WildPaqet && direction == "reverse" {
+					if !strings.Contains(entry.Config, "role: server") || !strings.Contains(exit.Config, "role: client") || !strings.Contains(entry.Config, "reverse: true") || !strings.Contains(exit.Config, "iran.example.com:7100") {
+						t.Fatal("incorrect WildPaqet reverse roles or listener")
+					}
+				}
+				if candidate.engine == WildPaqet && candidate.carrier != "stealth" || candidate.engine == WildBack && candidate.carrier == "wssmux" {
+					name := "usa.example.com"
+					if direction == "reverse" {
+						name = "iran.example.com"
+					}
+					if r.ServerName != name {
+						t.Fatalf("expected certificate name %s, got %s", name, r.ServerName)
+					}
+				}
+				if candidate.engine == WildBack && direction == "direct" {
+					for _, deployment := range []Deployment{entry, exit} {
+						var config map[string]any
+						if err := toml.Unmarshal([]byte(deployment.Config), &config); err != nil {
+							t.Fatal(err)
+						}
+						if err := validateWildBack(config); err != nil {
+							t.Fatal(err)
+						}
+						updated, err := RenderPool(WildBack, []byte(deployment.Config), 5)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if size, err := PoolSize(WildBack, updated); err != nil || size != 5 {
+							t.Fatalf("updated direct pool %d: %v", size, err)
+						}
+					}
+				}
+			})
+		}
 	}
 }

@@ -84,7 +84,9 @@ jobs:
         run: bash .github/tests/v4-ha-postgres.sh
 
       - name: Validate fleet installation plans
-        run: python3 .github/tests/v4-automation-plan.py
+        run: |
+          python3 .github/tests/v4-automation-plan.py
+          python3 .github/tests/v4-panel-enrollment.py
 
       - name: Validate easy installer syntax
         run: |
@@ -153,7 +155,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             REF_ID="${GITHUB_REF#refs/tags/}"
           else
-            CORE_VERSION=$(awk -F '"' '/^[[:space:]]*Version[[:space:]]*=/ { print $2; exit }' core/cmd/version/version.go)
+            CORE_VERSION=$(awk -F '"' '/^const Version[[:space:]]*=/ { print $2; exit }' core/internal/buildinfo/buildinfo.go)
             if [[ -z "$CORE_VERSION" ]]; then
               echo 'Could not read the core version from core/cmd/version/version.go.' >&2
               exit 1
@@ -260,8 +262,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: amd64
+            rust_target: x86_64-unknown-linux-musl
           - runner: ubuntu-24.04-arm
             arch: arm64
+            rust_target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -269,10 +273,16 @@ jobs:
         with:
           go-version-file: core/go.mod
           cache-dependency-path: core/go.sum
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.rust_target }}
       - name: Install build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcap-dev build-essential python3 openssl curl git
+          sudo apt-get install -y libpcap-dev build-essential musl-tools cmake python3 openssl curl git
+      - name: Scan pinned Rust engine dependencies
+        run: python3 deploy/rust-engines/audit.py deploy/rust-engines/hopguard.Cargo.lock deploy/rust-engines/rakhsh.Cargo.lock
       - name: Build and verify complete deployment archive
         run: |
           mkdir -p dist-v4
@@ -284,6 +294,14 @@ jobs:
           sha256sum --check SHA256SUMS
       - name: Test four native engines and WildBack carriers
         run: sudo unshare --net python3 .github/tests/v4-wildback.py "$PWD/dist-v4/wildpaqet-v4/bin"
+
+      - name: Test raw WildPaqet KCP in both directions
+        run: sudo unshare --net python3 .github/tests/v4-wildpaqet-kcp.py "$PWD/dist-v4/wildpaqet-v4/bin"
+      - name: Test WildSpeed peer authentication
+        run: sudo unshare --net python3 .github/tests/v4-wildspeed-auth.py "$PWD/dist-v4/wildpaqet-v4/bin"
+      - name: Test WildGuard peer authentication
+        working-directory: dist-v4/wildpaqet-v4/bin/rust-engine-source/hopguard
+        run: cargo test --locked --lib auth::tests
       - name: Test and scan the packaged WildBack source
         working-directory: dist-v4/wildpaqet-v4/bin/wildback-source
         run: |
@@ -296,12 +314,14 @@ jobs:
         run: |
           mkdir public
           archive=wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
-          tar --owner=0 --group=0 --numeric-owner --exclude=wildpaqet-v4/bin/wildguard --exclude=wildpaqet-v4/bin/wildspeed -czf "public/$archive" wildpaqet-v4
+          cp "$archive" "public/$archive"
           (cd public && sha256sum "$archive" > "$archive.sha256" && sha256sum --check "$archive.sha256")
           mkdir public-check
           tar -xzf "public/$archive" -C public-check
-          test ! -e public-check/wildpaqet-v4/bin/wildguard
-          test ! -e public-check/wildpaqet-v4/bin/wildspeed
+          test -x public-check/wildpaqet-v4/bin/wildguard
+          test -x public-check/wildpaqet-v4/bin/wildspeed
+          test -f public-check/wildpaqet-v4/bin/rust-engine-source/hopguard/Cargo.lock
+          test -f public-check/wildpaqet-v4/bin/rust-engine-source/rakhsh/Cargo.lock
           bash public-check/wildpaqet-v4/scripts/complete-v4-bundle.sh "$PWD/public-check/complete.tar.gz"
           (cd public-check && sha256sum --check complete.tar.gz.sha256 && tar -xzf complete.tar.gz && cd wildpaqet-v4/bin && sha256sum --check SHA256SUMS)
           cmp wildpaqet-v4/bin/SHA256SUMS public-check/wildpaqet-v4/bin/SHA256SUMS

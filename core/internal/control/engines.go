@@ -212,6 +212,9 @@ func PoolSize(engine Engine, data []byte) (int, error) {
 		size, max = cfg.Lanes, 0
 	case WildBack:
 		var cfg struct {
+			Direct struct {
+				Pool int `toml:"pool"`
+			} `toml:"direct"`
 			Server struct {
 				Pool int `toml:"wild_pool"`
 			} `toml:"server"`
@@ -225,6 +228,9 @@ func PoolSize(engine Engine, data []byte) (int, error) {
 		size, max = cfg.Client.Pool, 256
 		if cfg.Server.Pool > size {
 			size = cfg.Server.Pool
+		}
+		if cfg.Direct.Pool > size {
+			size = cfg.Direct.Pool
 		}
 	default:
 		return 0, fmt.Errorf("unknown engine %q", engine)
@@ -280,7 +286,9 @@ func RenderPool(engine Engine, data []byte, size int) ([]byte, error) {
 		if size > 256 {
 			return nil, fmt.Errorf("WildBack pool limit is 256")
 		}
-		if client, ok := cfg["client"].(map[string]any); ok {
+		if direct, ok := cfg["direct"].(map[string]any); ok {
+			direct["pool"] = size
+		} else if client, ok := cfg["client"].(map[string]any); ok {
 			client["connection_pool"] = size
 		} else if server, ok := cfg["server"].(map[string]any); ok {
 			server["wild_pool"] = size

@@ -234,7 +234,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 350px; overflo
   .brand { padding: 1.55rem 1.05rem 1rem; }
   .nav-toggle { display: none; }
   #navigation { display: grid; gap: .3rem; padding: 0 .8rem 1rem; }
-  .sidebar-footer { display: flex; align-items: center; gap: .6rem; margin-top: auto; border-top: 1px solid var(--border); padding: 1.1rem; color: var(--muted); font-size: .82rem; }
+  .sidebar-footer { display: flex; align-items: center; gap: .6rem; margin-top: auto; border-top: 1px solid var(--border); padding: 1.1rem; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
   main { padding: 2rem 1.75rem 3rem; max-width: 1700px; width: 100%; }
   .workspace-header { flex-direction: row; justify-content: space-between; align-items: flex-end; }
   .header-actions { justify-content: flex-end; }

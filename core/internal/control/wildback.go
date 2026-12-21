@@ -9,6 +9,44 @@ import (
 // WildBack's patched executable is managed with fixed pools, private status
 // files and no autonomous kernel tuning, public monitoring or profiling.
 func validateWildBack(config map[string]any) error {
+	if direct, ok := config["direct"].(map[string]any); ok {
+		if len(config) != 1 {
+			return fmt.Errorf("WildBack direct configuration must not include reverse roles")
+		}
+		role, _ := direct["role"].(string)
+		carrier, _ := direct["transport"].(string)
+		address, _ := direct["endpoint"].(string)
+		host, _, err := splitEndpoint(address)
+		if err != nil || (role != "entry" && role != "exit") || (role == "exit" && net.ParseIP(host) == nil) {
+			return fmt.Errorf("invalid WildBack direct role or endpoint")
+		}
+		switch carrier {
+		case "tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux":
+		default:
+			return fmt.Errorf("unsupported WildBack direct transport")
+		}
+		forwards, ok := direct["forwards"].([]any)
+		if !ok || len(forwards) == 0 || len(forwards) > 128 {
+			return fmt.Errorf("WildBack direct requires explicit forward mappings")
+		}
+		for _, value := range forwards {
+			forward, ok := value.(map[string]any)
+			if !ok {
+				return fmt.Errorf("invalid WildBack direct forward")
+			}
+			listen, _ := forward["listen"].(string)
+			target, _ := forward["target"].(string)
+			protocol, _ := forward["protocol"].(string)
+			listenHost, _, err := splitEndpoint(listen)
+			if err != nil || listenHost != "127.0.0.1" || (protocol != "tcp" && (protocol != "udp" || carrier != "tcp")) {
+				return fmt.Errorf("invalid WildBack direct loopback forward")
+			}
+			if _, _, err := splitEndpoint(target); err != nil {
+				return fmt.Errorf("invalid WildBack direct target")
+			}
+		}
+		return nil
+	}
 	server, hasServer := config["server"].(map[string]any)
 	client, hasClient := config["client"].(map[string]any)
 	if hasServer == hasClient {

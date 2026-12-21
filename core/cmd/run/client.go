@@ -10,6 +10,7 @@ import (
 	"paqet/internal/conf"
 	"paqet/internal/flog"
 	"paqet/internal/forward"
+	"paqet/internal/server"
 	"paqet/internal/socks"
 )
 
@@ -18,15 +19,30 @@ func startClient(cfg *conf.Conf) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	client, err := client.New(cfg)
+	dialer, err := client.New(cfg)
 	if err != nil {
 		flog.Fatalf("Failed to initialize client: %v", err)
 	}
-	if err := client.Start(ctx); err != nil {
+	if cfg.Reverse {
+		handler, err := server.New(cfg)
+		if err != nil {
+			flog.Fatalf("Failed to initialize reverse stream handler: %v", err)
+		}
+		dialer.SetConnectionHandler(handler.ServeConn)
+	}
+	if err := dialer.Start(ctx); err != nil {
 		flog.Fatalf("Client encountered an error: %v", err)
 	}
-	startTelemetry(ctx, cfg, client.PoolHealth)
+	if !cfg.Reverse {
+		startForwards(ctx, cfg, dialer)
+	}
+	startTelemetry(ctx, cfg, dialer.PoolHealth)
 
+	<-ctx.Done()
+	fmt.Println("Shutdown signal received, shutting down...")
+}
+
+func startForwards(ctx context.Context, cfg *conf.Conf, client *client.Client) {
 	for _, ss := range cfg.SOCKS5 {
 		s, err := socks.New(client)
 		if err != nil {
@@ -47,7 +63,4 @@ func startClient(cfg *conf.Conf) {
 			flog.Fatalf("Forward encountered an error: %v", err)
 		}
 	}
-
-	<-ctx.Done()
-	fmt.Println("Shutdown signal received, shutting down...")
 }

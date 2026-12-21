@@ -30,9 +30,9 @@ for tool in systemctl getent findmnt realpath; do
     command -v "$tool" >/dev/null || { echo "Missing required command: $tool" >&2; exit 2; }
 done
 
-units=(wildcontrol-lb wildcontrol-vrrp wildcontrol-controller wildcontrol-agent wildcontrol-probe)
+units=(wildcontrol-enrollment wildcontrol-lb wildcontrol-vrrp wildcontrol-controller wildcontrol-agent wildcontrol-probe)
 accounts=(wildcontrol-controller wildcontrol-agent wildcontrol-probe)
-paths=(/etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-controller /var/lib/wildcontrol-agent /run/wildcontrol-vrrp.pid /run/wildcontrol-vrrp-child.pid)
+paths=(/etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-controller /var/lib/wildcontrol-agent /var/lib/wildcontrol-enrollment /run/wildcontrol-enrollment /run/wildcontrol-vrrp.pid /run/wildcontrol-vrrp-child.pid)
 shopt -s nullglob
 for link_unit in /etc/systemd/system/wildcontrol-management-link-*.service; do
     name=${link_unit##*/}
@@ -182,6 +182,50 @@ for name in "${!cert_names[@]}"; do
         fi
     fi
 done
+if [[ -f /etc/wildcontrol/managed-ssh.json ]]; then
+    echo '+ Remove the dedicated WildControl management key from its SSH account'
+    if "$apply"; then
+        python3 - /etc/wildcontrol/managed-ssh.json <<'PY'
+import json, os, pathlib, pwd, re, stat, sys, tempfile
+marker = pathlib.Path(sys.argv[1])
+if marker.is_symlink() or marker.stat().st_uid != 0 or marker.stat().st_mode & 0o077:
+    raise SystemExit("Unsafe management key marker")
+record = json.loads(marker.read_text())
+user, key = record["user"], record["key"]
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", user) or not re.fullmatch(
+    r"no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 [A-Za-z0-9+/=]+ wp-managed-[0-9a-f]{24}", key
+):
+    raise SystemExit("Invalid management key marker")
+try:
+    account = pwd.getpwnam(user)
+except KeyError:
+    raise SystemExit(0)
+os.initgroups(account.pw_name, account.pw_gid)
+os.setgid(account.pw_gid)
+os.setuid(account.pw_uid)
+path = pathlib.Path(account.pw_dir) / ".ssh/authorized_keys"
+try:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise SystemExit("Unexpected authorized_keys file")
+        lines = source.readlines()
+except FileNotFoundError:
+    raise SystemExit(0)
+remaining = [line for line in lines if line.rstrip(b"\r\n") != key.encode()]
+if remaining != lines:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        temporary = pathlib.Path(staged.name)
+        try:
+            staged.writelines(remaining)
+            staged.flush()
+            os.fsync(staged.fileno())
+            temporary.chmod(0o600)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+PY
+    fi
+fi
 for path in "${paths[@]}"; do remove_path "$path"; done
 perform systemctl daemon-reload
 if "$apply"; then
@@ -225,4 +269,4 @@ else
     echo 'Dry run complete. Use --apply to perform the displayed removal.'
 fi
 if "$database"; then echo 'Shared PostgreSQL state must be removed by the database administrator after every Controller is stopped.'; fi
-echo 'The V4 installer does not record pre-install package or SSH state. Shared apt packages, SSH authorization, system journal and host firewall are outside this removal.'
+echo 'Shared apt packages, operator SSH keys, system journal and host firewall are outside this removal.'

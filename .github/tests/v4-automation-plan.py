@@ -144,6 +144,30 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(fleet["routes"][0]["listen"], "0.0.0.0:8444")
             self.assertTrue(fleet["routes"][0]["optimize"])
 
+    def test_connection_direction_reservations_and_certificate_identity(self):
+        inventory = setup.load(ROOT / "deploy/examples/fleet-first-tunnel.json")
+        wp, wg = inventory["tunnels"]
+        wp.update(direction="reverse", carrier="h2")
+        wg.update(direction="reverse", entry_transport="127.0.0.1:19115")
+        inventory["tunnels"].append({
+            **wp, "id": "first-wb", "engine": "wildback", "carrier": "wssmux",
+            "direction": "direct", "entry_forward": "127.0.0.1:18121",
+            "probe_forward": "127.0.0.1:18122",
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            source = root / "inventory.json"
+            setup.write(source, inventory)
+            setup.prepare(source, root / "fleet")
+            configured = {t["id"]: t for t in setup.load(root / "fleet/fleet.json")["tunnels"]}
+            self.assertEqual(configured["first-wp"]["server_name"], "192.0.2.10")
+            self.assertEqual(configured["first-wb"]["server_name"], "198.51.100.20")
+            self.assertEqual(configured["first-wg"]["entry_transport"], "127.0.0.1:19115")
+            wg["entry_transport"] = wg["entry_forward"]
+            setup.write(source, inventory)
+            with self.assertRaises(ValueError):
+                setup.prepare(source, root / "conflict")
+
     def test_running_release_guard(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

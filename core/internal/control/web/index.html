@@ -36,7 +36,7 @@
       <a href="#operations" data-nav="operations" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h14v16H5z M8 8h8M8 12h8M8 16h5"/></svg><span>Operations</span><span id="nav-pending" class="nav-count" hidden>0</span></a>
       <a href="#settings" data-nav="settings" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8a4 4 0 1 0 .01 0 M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2"/></svg><span>Settings</span></a>
       </nav>
-      <div class="sidebar-footer"><span class="status-dot" aria-hidden="true"></span><span>V4 Control</span></div>
+      <div class="sidebar-footer"><span class="status-dot" aria-hidden="true"></span><span id="panel-version">WildControl</span></div>
     </aside>
     <main id="main" tabindex="-1">
       <header class="workspace-header">
@@ -82,9 +82,32 @@
   </div></section>
 </section>
 <section class="workspace-page" id="view-servers" data-page="servers" aria-label="Servers" hidden>
-<section class="panel"><h2>Node resources</h2><details><summary>Add a server securely</summary><form class="editor" id="enroll-form"><label>Server name<input name="id" required maxlength="64" pattern="[A-Za-z0-9_\-]+" placeholder="iran-2"></label><label>Public tunnel IP or DNS<input name="tunnel_host" required placeholder="tunnel.example.com"></label><label>SSH login or alias<input name="ssh" required placeholder="root@203.0.113.10"></label><button class="primary">Generate one-time enrollment code</button></form><p class="notice">On the original management server, run the same release installer with <code>--add-server</code>. Paste the code when prompted. The installer verifies SSH access, transfers the Agent and automatically checks its connection.</p><p id="enrollment" class="notice" aria-live="polite"></p></details>
+<section class="panel"><h2>Node resources</h2>
+<details open><summary>Install a server via SSH</summary>
+<p id="installer-availability" class="notice" aria-live="polite">Connect to check installer availability.</p>
+<form class="editor" id="installer-form" autocomplete="off">
+  <label>Server name<input name="id" required maxlength="64" pattern="[A-Za-z0-9_\-]+" placeholder="iran-2"></label>
+  <label>Public tunnel IP or DNS<input name="tunnel_host" required maxlength="253" placeholder="tunnel.example.com"></label>
+  <label>SSH host (IP or DNS)<input name="host" required maxlength="253" placeholder="203.0.113.10"></label>
+  <label>SSH port<input name="port" type="number" min="1" max="65535" value="22" required></label>
+  <label>SSH user<input name="user" required maxlength="64" value="root"></label>
+  <label>Authentication<select name="auth" id="installer-auth"><option value="password">Password</option><option value="key">Private key</option></select></label>
+  <label id="installer-password">SSH password<input name="password" type="password" autocomplete="new-password" maxlength="4096" required></label>
+  <label id="installer-key" class="wide" hidden>SSH private key<textarea name="private_key" rows="5" spellcheck="false" autocomplete="off" maxlength="65536" disabled></textarea></label>
+  <label id="installer-passphrase" hidden>Private key passphrase (optional)<input name="passphrase" type="password" autocomplete="new-password" maxlength="4096" disabled></label>
+  <fieldset class="wide"><legend>Verify SSH server identity</legend>
+    <button id="installer-scan" type="button">Read SSH host keys</button>
+    <p id="installer-fingerprints" class="notice" aria-live="polite">Compare the displayed fingerprint with your server provider or a previously trusted SSH host key.</p>
+    <label>Independently verified SHA256 fingerprint<input name="fingerprint" required maxlength="50" placeholder="SHA256:…" spellcheck="false"></label>
+  </fieldset>
+  <p class="notice wide">The installer needs root or passwordless sudo on the target. It installs the Agent and Probe, registers their certificates, and verifies the heartbeat. A dedicated management key is retained for fleet upgrades.</p>
+  <button type="submit" class="primary" id="installer-submit" disabled>Install and register server</button>
+</form>
+<div id="installer-jobs" aria-live="polite"></div>
+</details>
+<details><summary>Manual enrollment code</summary><form class="editor" id="enroll-form"><label>Server name<input name="id" required maxlength="64" pattern="[A-Za-z0-9_\-]+" placeholder="iran-2"></label><label>Public tunnel IP or DNS<input name="tunnel_host" required placeholder="tunnel.example.com"></label><label>SSH login or alias<input name="ssh" required placeholder="root@203.0.113.10"></label><button class="primary">Generate one-time enrollment code</button></form><p class="notice">On the original management server, run the same release installer with <code>--add-server</code>. Paste the code when prompted. The installer verifies SSH access, transfers the Agent and automatically checks its connection.</p><p id="enrollment" class="notice" aria-live="polite"></p></details>
 <details id="server-edit" hidden><summary>Edit server profile</summary><form class="editor" id="server-edit-form"><label>Server identity<input name="id" readonly></label><label>Display name<input name="display_name" maxlength="80"></label><label>Public tunnel IP or DNS<input name="tunnel_host" required></label><button type="submit" class="primary">Save server settings</button><button type="button" id="server-edit-cancel">Cancel</button></form><p class="notice">The address applies to newly configured tunnels. Existing tunnels can be updated individually. A different DNS name may require a matching certificate.</p></details>
-<table><thead><tr><th>Node</th><th>Tunnel address</th><th>State</th><th>CPU</th><th>Memory used</th><th>Load (1 min)</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id="resources"></tbody></table></section>
+<table><thead><tr><th>Node</th><th>Tunnel address</th><th>State</th><th>WildPaqet core</th><th>CPU</th><th>Memory used</th><th>Load (1 min)</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id="resources"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-tunnels" data-page="tunnels" aria-label="Tunnels" hidden>
 <section class="panel"><h2>Tunnel deployments</h2><details open><summary>Create tunnel using installed servers</summary><form class="editor" id="quick-tunnel-form">
@@ -111,7 +134,7 @@
       <label>Tunnel ID<input name="id" required pattern="[A-Za-z0-9_\-]+"></label><label>Entry node<select name="entry" id="entry" required></select></label><label>Exit node<select name="exit" id="exit" required></select></label>
       <label>Engine<select name="engine" id="engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="carrier"></select></label><label>Pool<input name="pool" id="pool" type="number" min="1" max="256" value="2" required></label>
       <label>Exit public host<input name="exit_host" placeholder="203.0.113.10"></label><label>Exit bind IP<input name="exit_bind" value="0.0.0.0"></label><label>Tunnel port<input name="tunnel_port" type="number" min="1" max="65535" value="7000"></label>
-      <label>Entry public host (WildBack reverse)<input name="entry_host" placeholder="203.0.113.11"></label><label>Entry tunnel bind IP (WildBack)<input name="entry_bind" value="0.0.0.0"></label>
+      <label>Connection direction<select name="direction" id="advanced-direction"><option value="direct">Direct (entry → exit)</option><option value="reverse">Reverse (exit → entry)</option></select></label><label>Entry public host (reverse)<input name="entry_host" placeholder="203.0.113.11"></label><label>Entry tunnel bind IP (reverse)<input name="entry_bind" value="0.0.0.0"></label><label id="advanced-entry-transport" hidden>Private carrier listener (WildGuard reverse)<input name="entry_transport" placeholder="127.0.0.1:19003"></label>
       <label>Entry forward<input name="entry_forward" placeholder="127.0.0.1:18001"></label><label>Destination target<input name="target" placeholder="127.0.0.1:443"></label><label>Protocol<select name="protocol"><option>tcp</option><option>udp</option><option>both</option></select></label>
       <label>Probe forward<input name="probe_forward" placeholder="127.0.0.1:18002"></label><label>Exit probe target<input name="probe_target" placeholder="127.0.0.1:25100"></label><label>Probe HTTPS URL<input name="probe_url" type="url" placeholder="https://127.0.0.1:18002" required></label><label>Probe token<input name="probe_token" type="password" autocomplete="off" minlength="32" required></label>
       <label>Entry metrics (WildGuard)<input name="entry_metrics" placeholder="127.0.0.1:19001"></label><label>Exit metrics (WildGuard)<input name="exit_metrics" placeholder="127.0.0.1:19002"></label>
@@ -119,12 +142,13 @@
       <label>Optimizer route (optional)<input name="trial_route" placeholder="Route ID"></label><label>Pool trial baseline (optional)<input name="trial_baseline" placeholder="Active tunnel ID"></label>
       <label class="wide">Advanced native entry configuration<textarea name="entry_config" spellcheck="false" placeholder="Optional matched native configuration"></textarea></label><label class="wide">Advanced native exit configuration<textarea name="exit_config" spellcheck="false"></textarea></label>
       <button class="primary" type="submit">Deploy and verify</button></form></details>
-      <table><thead><tr><th>ID</th><th>Entry</th><th>Exit</th><th>Engine</th><th>Carrier</th><th>Native port</th><th>Forward</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="tunnels"></tbody></table></section>
+      <table><thead><tr><th>ID</th><th>Entry</th><th>Exit</th><th>Engine</th><th>Carrier</th><th>Direction</th><th>Native port</th><th>Forward</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="tunnels"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-services" data-page="services" aria-label="Services" hidden>
 <section class="panel"><h2>Multi-location and multi-port services</h2><details><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
       <label>Service ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+" placeholder="my-service"></label><label>Entry server<select name="entry" id="service-entry" required></select></label><fieldset class="wide choice-field"><legend>Exit locations</legend><select name="exits" id="service-exits" multiple size="5" required></select></fieldset>
       <label>Engine<select name="engine" id="service-engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="service-carrier"></select></label><label>Pool per candidate<input name="pool" id="service-pool" type="number" min="1" max="256" value="2" required></label>
+      <p class="notice wide" id="service-security" hidden></p>
       <label id="service-direction-label" hidden>Connection direction<select name="direction" id="service-direction"><option value="direct">Direct (entry → exit)</option><option value="reverse">Reverse (exit → entry)</option></select></label>
       <fieldset class="wide" id="service-tls" hidden><legend>Certificates for the selected locations</legend><label>Certificate mode<select name="tls_mode" id="service-cert-mode"><option value="fleet">Installed fleet certificate</option><option value="custom">Custom files</option></select></label><div id="service-custom-tls" hidden><label>Certificate path<input name="certificate" placeholder="/etc/wildcontrol/tls/fullchain.pem"></label><label>Private key path<input name="key_file" placeholder="/etc/wildcontrol/tls/privkey.pem"></label><label>CA path (optional)<input name="ca_file" placeholder="/etc/wildcontrol/tls/ca.pem"></label><p class="notice">Each listening server needs a certificate matching its configured public tunnel address at the selected path.</p></div></fieldset>
       <label>First native connection port<input name="tunnel_port" type="number" min="1" max="65535" value="7100" required></label><label>Public bind address<input name="listen_host" value="0.0.0.0" required></label><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input type="checkbox" name="optimize" checked>Auto-optimization with rollback</label>
@@ -155,7 +179,7 @@
 </section>
 <section class="workspace-page" id="view-settings" data-page="settings" aria-label="Settings" hidden>
   <section class="panel"><h2>Refresh and display</h2><p class="section-description">Adjust how often the panel retrieves live telemetry. Manual refresh is always available while connected.</p>
-    <div class="settings-grid"><label for="polling">Automatic refresh<select id="polling"><option value="10000">Every 10 seconds</option><option value="30000">Every 30 seconds</option><option value="60000">Every minute</option><option value="0">Paused</option></select></label><label for="theme">Appearance<select id="theme"><option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option></select></label></div>
+    <div class="settings-grid"><label for="polling">Automatic refresh<select id="polling"><option value="2000">Every 2 seconds</option><option value="5000">Every 5 seconds</option><option value="10000">Every 10 seconds</option><option value="30000">Every 30 seconds</option><option value="60000">Every minute</option><option value="0">Paused</option></select></label><label for="theme">Appearance<select id="theme"><option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option></select></label></div><p>Panel and Controller version <strong id="settings-version">—</strong></p><p>Installed WildPaqet core versions are shown under Servers.</p>
   </section><section class="panel"><h2>Session</h2><p class="section-description">Your admin token is held in memory for this browser session. Disconnect to clear your authenticated data. Server enrollment is available under Servers.</p><a href="#servers" class="text-link">Manage servers →</a></section>
 </section>
 </main>

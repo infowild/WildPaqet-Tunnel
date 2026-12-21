@@ -19,44 +19,50 @@ import (
 // configuration is accepted as a matched pair for carriers needing NIC-specific
 // settings. Generated configs support the mainstream authenticated carriers.
 type TunnelRequest struct {
-	AutoSetup     bool   `json:"auto_setup,omitempty"`
-	ID            string `json:"id"`
-	Entry         string `json:"entry"`
-	Exit          string `json:"exit"`
-	Engine        Engine `json:"engine"`
-	Carrier       string `json:"carrier"`
-	Direction     string `json:"direction,omitempty"`
-	Pool          int    `json:"pool"`
-	ExitHost      string `json:"exit_host"`
-	ExitBind      string `json:"exit_bind"`
-	EntryHost     string `json:"entry_host,omitempty"`
-	EntryBind     string `json:"entry_bind,omitempty"`
-	TunnelPort    int    `json:"tunnel_port"`
-	EntryForward  string `json:"entry_forward"`
-	Target        string `json:"target"`
-	Protocol      string `json:"protocol"`
-	ProbeForward  string `json:"probe_forward"`
-	ProbeTarget   string `json:"probe_target"`
-	ProbeURL      string `json:"probe_url"`
-	ProbeToken    string `json:"probe_token"`
-	EntryMetrics  string `json:"entry_metrics,omitempty"`
-	ExitMetrics   string `json:"exit_metrics,omitempty"`
-	ServerName    string `json:"server_name,omitempty"`
-	DialHost      string `json:"dial_host,omitempty"`
-	TLSMode       string `json:"tls_mode,omitempty"`
-	Certificate   string `json:"certificate,omitempty"`
-	KeyFile       string `json:"key_file,omitempty"`
-	CAFile        string `json:"ca_file,omitempty"`
-	EntryConfig   string `json:"entry_config,omitempty"`
-	ExitConfig    string `json:"exit_config,omitempty"`
-	TrialRoute    string `json:"trial_route,omitempty"`
-	TrialBaseline string `json:"trial_baseline,omitempty"`
+	AutoSetup      bool   `json:"auto_setup,omitempty"`
+	ID             string `json:"id"`
+	Entry          string `json:"entry"`
+	Exit           string `json:"exit"`
+	Engine         Engine `json:"engine"`
+	Carrier        string `json:"carrier"`
+	Direction      string `json:"direction,omitempty"`
+	Pool           int    `json:"pool"`
+	ExitHost       string `json:"exit_host"`
+	ExitBind       string `json:"exit_bind"`
+	EntryHost      string `json:"entry_host,omitempty"`
+	EntryBind      string `json:"entry_bind,omitempty"`
+	TunnelPort     int    `json:"tunnel_port"`
+	EntryForward   string `json:"entry_forward"`
+	Target         string `json:"target"`
+	Protocol       string `json:"protocol"`
+	ProbeForward   string `json:"probe_forward"`
+	ProbeTarget    string `json:"probe_target"`
+	ProbeURL       string `json:"probe_url"`
+	ProbeToken     string `json:"probe_token"`
+	EntryMetrics   string `json:"entry_metrics,omitempty"`
+	ExitMetrics    string `json:"exit_metrics,omitempty"`
+	EntryTransport string `json:"entry_transport,omitempty"`
+	ServerName     string `json:"server_name,omitempty"`
+	DialHost       string `json:"dial_host,omitempty"`
+	TLSMode        string `json:"tls_mode,omitempty"`
+	Certificate    string `json:"certificate,omitempty"`
+	KeyFile        string `json:"key_file,omitempty"`
+	CAFile         string `json:"ca_file,omitempty"`
+	EntryConfig    string `json:"entry_config,omitempty"`
+	ExitConfig     string `json:"exit_config,omitempty"`
+	TrialRoute     string `json:"trial_route,omitempty"`
+	TrialBaseline  string `json:"trial_baseline,omitempty"`
 }
 
 type Deployment struct {
-	Engine Engine       `json:"engine"`
-	Config string       `json:"config"`
-	Probe  *ProbeConfig `json:"probe,omitempty"`
+	Engine Engine          `json:"engine"`
+	Config string          `json:"config"`
+	Probe  *ProbeConfig    `json:"probe,omitempty"`
+	Proxy  *TransportProxy `json:"transport_proxy,omitempty"`
+}
+
+func (r TunnelRequest) reverse() bool {
+	return r.Direction == "reverse" || (r.Engine == WildBack && r.Direction == "")
 }
 
 func validID(s string) bool {
@@ -94,12 +100,6 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 	if r.Direction != "" && r.Direction != "direct" && r.Direction != "reverse" {
 		return entry, exit, fmt.Errorf("invalid tunnel direction")
 	}
-	if r.Direction == "reverse" && r.Engine != WildBack && r.Engine != WildSpeed {
-		return entry, exit, fmt.Errorf("generated reverse direction is supported by WildBack and WildSpeed")
-	}
-	if r.Direction == "direct" && r.Engine == WildBack {
-		return entry, exit, fmt.Errorf("WildBack requires reverse direction")
-	}
 	probe := &ProbeConfig{URL: r.ProbeURL, Token: r.ProbeToken, CandidateID: r.ID, Source: r.Entry, Destination: r.Exit}
 	if err := probe.Validate(); err != nil {
 		return entry, exit, err
@@ -114,6 +114,24 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 		if r.EntryConfig == "" || r.ExitConfig == "" {
 			return entry, exit, fmt.Errorf("both native configurations are required")
 		}
+		if r.Engine == WildPaqet {
+			roles := []string{"client", "server"}
+			if r.reverse() {
+				roles[0], roles[1] = roles[1], roles[0]
+			}
+			for index, value := range []string{r.EntryConfig, r.ExitConfig} {
+				var native struct {
+					Role    string `yaml:"role"`
+					Reverse bool   `yaml:"reverse"`
+				}
+				if err := yaml.Unmarshal([]byte(value), &native); err != nil {
+					return entry, exit, err
+				}
+				if native.Role != roles[index] || native.Reverse != r.reverse() {
+					return entry, exit, fmt.Errorf("native WildPaqet roles and reverse flag must match the selected direction")
+				}
+			}
+		}
 		if r.Engine == WildBack {
 			for index, native := range []string{r.EntryConfig, r.ExitConfig} {
 				var config map[string]any
@@ -123,8 +141,13 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 				if err := validateWildBack(config); err != nil {
 					return entry, exit, err
 				}
-				if (index == 0 && config["server"] == nil) || (index == 1 && config["client"] == nil) {
-					return entry, exit, fmt.Errorf("WildBack requires an entry server and exit client")
+				if !r.reverse() {
+					direct, _ := config["direct"].(map[string]any)
+					if (index == 0 && direct["role"] != "entry") || (index == 1 && direct["role"] != "exit") {
+						return entry, exit, fmt.Errorf("WildBack direct requires an entry dialer and exit listener")
+					}
+				} else if (index == 0 && config["server"] == nil) || (index == 1 && config["client"] == nil) {
+					return entry, exit, fmt.Errorf("WildBack reverse requires an entry server and exit client")
 				}
 			}
 		}
@@ -138,11 +161,15 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 	if r.Pool < 1 || r.Pool > maxPool {
 		return entry, exit, fmt.Errorf("%s pool must be between 1 and %d", r.Engine, maxPool)
 	}
-	if r.TunnelPort < 1 || r.TunnelPort > 65535 || (r.Engine != WildBack && (r.ExitHost == "" || net.ParseIP(r.ExitBind) == nil)) {
+	listenerHost, listenerBind := r.ExitHost, r.ExitBind
+	if r.reverse() {
+		listenerHost, listenerBind = r.EntryHost, r.EntryBind
+	}
+	if r.TunnelPort < 1 || r.TunnelPort > 65535 || listenerHost == "" || net.ParseIP(listenerBind) == nil {
 		return entry, exit, fmt.Errorf("invalid tunnel endpoint")
 	}
-	if strings.ContainsAny(r.ExitHost, " /\t\r\n") {
-		return entry, exit, fmt.Errorf("invalid exit host")
+	if strings.ContainsAny(listenerHost, " /\t\r\n") {
+		return entry, exit, fmt.Errorf("invalid tunnel host")
 	}
 	if r.Protocol != "tcp" && r.Protocol != "udp" && r.Protocol != "both" {
 		return entry, exit, fmt.Errorf("invalid forward protocol")
@@ -172,9 +199,6 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 	marshal := toml.Marshal
 	switch r.Engine {
 	case WildBack:
-		if r.EntryHost == "" || strings.ContainsAny(r.EntryHost, " /\t\r\n") || net.ParseIP(r.EntryBind) == nil {
-			return entry, exit, fmt.Errorf("WildBack requires the reachable entry address and entry bind IP")
-		}
 		if r.Carrier != "tcp" && r.Carrier != "tcpmux" && r.Carrier != "ws" && r.Carrier != "wsmux" && r.Carrier != "wss" && r.Carrier != "wssmux" {
 			return entry, exit, fmt.Errorf("unsupported WildBack carrier")
 		}
@@ -183,6 +207,25 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 		}
 		if entryHost != "127.0.0.1" || probeHost != "127.0.0.1" {
 			return entry, exit, fmt.Errorf("WildBack forwards require explicit IPv4 loopback listeners")
+		}
+		if !r.reverse() {
+			if r.Protocol == "both" {
+				forward[0]["protocol"] = "tcp"
+				forward = append(forward, map[string]any{"listen": r.EntryForward, "target": r.Target, "protocol": "udp"})
+			}
+			dial := map[string]any{"role": "entry", "transport": r.Carrier, "endpoint": endpoint, "token": secret, "pool": r.Pool, "forwards": forward}
+			listen := map[string]any{"role": "exit", "transport": r.Carrier, "endpoint": bind, "token": secret, "pool": r.Pool, "forwards": forward}
+			if r.Carrier == "wss" || r.Carrier == "wssmux" {
+				if r.Certificate == "" || r.KeyFile == "" {
+					return entry, exit, fmt.Errorf("WildBack direct WSS requires exit TLS certificate and key")
+				}
+				listen["tls_cert"], listen["tls_key"] = r.Certificate, r.KeyFile
+				if r.CAFile != "" {
+					dial["ca_file"] = r.CAFile
+				}
+			}
+			e, x = map[string]any{"direct": dial}, map[string]any{"direct": listen}
+			break
 		}
 		server := map[string]any{"bind_addr": net.JoinHostPort(r.EntryBind, strconv.Itoa(r.TunnelPort)), "transport": r.Carrier, "token": secret, "ports": []string{r.EntryForward + "=" + r.Target, r.ProbeForward + "=" + r.ProbeTarget}, "accept_udp": r.Protocol == "both", "skip_optz": true, "wild_pool": r.Pool, "web_port": 0, "sniffer": false, "pprof": false, "heartbeat": 10, "nodelay": true}
 		client := map[string]any{"remote_addr": net.JoinHostPort(r.EntryHost, strconv.Itoa(r.TunnelPort)), "transport": r.Carrier, "token": secret, "connection_pool": r.Pool, "aggressive_pool": false, "skip_optz": true, "web_port": 0, "sniffer": false, "pprof": false, "retry_interval": 2, "nodelay": true}
@@ -200,24 +243,31 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 		if r.Carrier != "h2" && r.Carrier != "direct" && r.Carrier != "stealth" {
 			return entry, exit, fmt.Errorf("raw KCP requires matched native configurations")
 		}
-		et := map[string]any{"mode": r.Carrier, "secret": secret}
-		xt := map[string]any{"mode": r.Carrier, "secret": secret}
+		dialTLS := map[string]any{"mode": r.Carrier, "secret": secret}
+		listenTLS := map[string]any{"mode": r.Carrier, "secret": secret}
 		if r.Carrier != "stealth" {
 			if r.ServerName == "" || r.Certificate == "" || r.KeyFile == "" {
 				return entry, exit, fmt.Errorf("TLS name and exit certificate/key required")
 			}
-			et["server_name"], et["send_server_name"] = r.ServerName, true
-			xt["server_name"], xt["cert_file"], xt["key_file"] = r.ServerName, r.Certificate, r.KeyFile
+			dialTLS["server_name"], dialTLS["send_server_name"] = r.ServerName, true
+			listenTLS["server_name"], listenTLS["cert_file"], listenTLS["key_file"] = r.ServerName, r.Certificate, r.KeyFile
 			if r.CAFile != "" {
-				et["ca_file"] = r.CAFile
+				dialTLS["ca_file"] = r.CAFile
 			}
 		}
 		if r.Protocol == "both" {
 			forward[0]["protocol"] = "tcp"
 			forward = append(forward, map[string]any{"listen": r.EntryForward, "target": r.Target, "protocol": "udp"})
 		}
-		e = map[string]any{"role": "client", "log": map[string]any{"level": "warn"}, "server": map[string]any{"addr": endpoint}, "forward": forward, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": et}}
-		x = map[string]any{"role": "server", "log": map[string]any{"level": "warn"}, "listen": map[string]any{"addr": bind}, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": xt}}
+		dial := map[string]any{"role": "client", "log": map[string]any{"level": "warn"}, "server": map[string]any{"addr": net.JoinHostPort(listenerHost, strconv.Itoa(r.TunnelPort))}, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": dialTLS}}
+		listen := map[string]any{"role": "server", "log": map[string]any{"level": "warn"}, "listen": map[string]any{"addr": net.JoinHostPort(listenerBind, strconv.Itoa(r.TunnelPort))}, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": listenTLS}}
+		if r.reverse() {
+			dial["reverse"], listen["reverse"] = true, true
+			e, x = listen, dial
+		} else {
+			e, x = dial, listen
+		}
+		e["forward"] = forward
 		marshal = yaml.Marshal
 	case WildGuard:
 		if r.Carrier != "tcp-mux" && r.Carrier != "tcp-tls" && r.Carrier != "ws-mux" && r.Carrier != "wss" {
@@ -244,6 +294,24 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 		}
 		e = map[string]any{"role": "entry", "mode": "direct", "psk": secret, "exit_host": r.ExitHost, "bind_ip": entryHost, "transports": transports, "forwards": forwards, "pool": map[string]any{"size": r.Pool}, "metrics_addr": r.EntryMetrics}
 		x = map[string]any{"role": "exit", "mode": "direct", "psk": secret, "exit_host": r.ExitHost, "bind_ip": r.ExitBind, "transports": transports, "forwards": forwards, "pool": map[string]any{"size": r.Pool}, "metrics_addr": r.ExitMetrics}
+		if r.reverse() {
+			host, port, err := splitEndpoint(r.EntryTransport)
+			if err != nil || host != entryHost || !net.ParseIP(host).IsLoopback() || port == entryPort || port == probePort || port == r.TunnelPort {
+				return entry, exit, fmt.Errorf("WildGuard reverse requires a distinct private transport listener on the forward bind IP")
+			}
+			// HopGuard v1 uses a shared bind_ip for its transport and forwards.
+			// Keep all native listeners private and expose only the carrier.
+			private := map[string]any{"kind": r.Carrier, "port": port}
+			if r.ServerName != "" {
+				private["sni"] = r.ServerName
+			}
+			e["transports"] = []map[string]any{private}
+			for _, cfg := range []map[string]any{e, x} {
+				cfg["mode"], cfg["entry_host"] = "reverse", r.EntryHost
+				delete(cfg, "exit_host")
+			}
+			entry.Proxy = &TransportProxy{Listen: net.JoinHostPort(r.EntryBind, strconv.Itoa(r.TunnelPort)), Target: r.EntryTransport}
+		}
 	case WildSpeed:
 		if r.Carrier != "tcp" && r.Carrier != "tls" && r.Carrier != "ws" && r.Carrier != "wss" && r.Carrier != "quic" && r.Carrier != "quicv2" && r.Carrier != "kcp" {
 			return entry, exit, fmt.Errorf("raw carrier requires matched native configurations")
@@ -266,8 +334,8 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 		for _, f := range forward {
 			forwards = append(forwards, map[string]any{"listen": f["listen"], "target": f["target"], "udp": f["protocol"] == "udp"})
 		}
-		e = map[string]any{"role": "entry", "carrier": r.Carrier, "token": secret, "static_secret": enc(a.Bytes()), "peer_public": enc(b.PublicKey().Bytes()), "lanes": r.Pool, "forward": forwards}
-		x = map[string]any{"role": "exit", "carrier": r.Carrier, "token": secret, "static_secret": enc(b.Bytes()), "peer_public": enc(a.PublicKey().Bytes()), "lanes": r.Pool}
+		e = map[string]any{"role": "entry", "carrier": r.Carrier, "token": secret, "static_secret": enc(a.Bytes()), "peer_public": enc(b.PublicKey().Bytes()), "encryption": "full", "lanes": r.Pool, "forward": forwards}
+		x = map[string]any{"role": "exit", "carrier": r.Carrier, "token": secret, "static_secret": enc(b.Bytes()), "peer_public": enc(a.PublicKey().Bytes()), "encryption": "full", "lanes": r.Pool}
 		listener := x
 		if r.Direction == "reverse" {
 			if !profileHost.MatchString(r.EntryHost) || net.ParseIP(r.EntryBind) == nil {

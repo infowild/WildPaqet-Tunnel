@@ -12,12 +12,12 @@ for pair in 'etc /etc' 'var-lib /var/lib' 'usr-local /usr/local' 'run /run' 'tmp
     read -r source target <<< "$pair"
     mount --bind "$work/$source" "$target"
 done
-mkdir -p /etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-{agent,controller}
+mkdir -p /etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-{agent,controller,enrollment} /run/wildcontrol-enrollment
 mkdir -p /etc/systemd/system/{wildcontrol-agent.service.d,multi-user.target.wants}
 mkdir -p /etc/letsencrypt/{live,archive,renewal,renewal-hooks/deploy}
 mkdir -p /etc/letsencrypt/{live,archive}/{wildcontrol-fixture,unrelated-cert}
 mkdir -p /tmp/wild-v4-Abc12345/profile /tmp/wild-v4-unrelated
-for unit in agent controller probe lb vrrp; do
+for unit in agent controller probe lb vrrp enrollment; do
     touch "/etc/systemd/system/wildcontrol-$unit.service"
     ln -s "../wildcontrol-$unit.service" "/etc/systemd/system/multi-user.target.wants/wildcontrol-$unit.service"
 done
@@ -29,6 +29,15 @@ cat > /etc/letsencrypt/renewal-hooks/deploy/50-wildcontrol-fixture <<'EOF'
 exec '/usr/local/libexec/wildpaqet/install-panel-certificate.sh' --refresh 'example.com' '/etc/letsencrypt/live/wildcontrol-fixture'
 EOF
 touch /usr/local/libexec/wildpaqet/wildcontrol /run/wildcontrol-vrrp.pid /etc/iptables.fixture /etc/unrelated.conf
+printf 'root:x:0:0:root:%s:/bin/bash\n' "$HOME" > /etc/passwd
+printf 'root:x:0:\n' > /etc/group
+mkdir -m 0700 "$HOME/.ssh"
+managed_key='no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 AAAA wp-managed-aaaaaaaaaaaaaaaaaaaaaaaa'
+operator_key='ssh-ed25519 BBBB operator'
+printf '%s\n%s\n' "$operator_key" "$managed_key" > "$HOME/.ssh/authorized_keys"
+chmod 0600 "$HOME/.ssh/authorized_keys"
+printf '{"user":"root","key":"%s"}\n' "$managed_key" > /etc/wildcontrol/managed-ssh.json
+chmod 0600 /etc/wildcontrol/managed-ssh.json
 mkdir -p "$HOME/wildpaqet-fleet/ca" "$HOME/.cache/wildpaqet/core-v4.0.0-rc.4" "$HOME/.cache/wildpaqet/other"
 touch "$HOME/wildpaqet-fleet/ca/ca.crt"
 printf '{"hosts":[],"cluster":"fixture","admin_token":"test","inventory_hash":"test"}' > "$HOME/wildpaqet-fleet/fleet.json"
@@ -79,15 +88,17 @@ bash "$root/scripts/uninstall-v4.sh" --dry-run --operator-data
 test -f /etc/wildcontrol/controller.json
 test -f "$HOME/wildpaqet-fleet/fleet.json"
 test -f /etc/letsencrypt/renewal/wildcontrol-fixture.conf
+grep -Fxq "$managed_key" "$HOME/.ssh/authorized_keys"
 ! grep -q '^systemctl stop ' "$EVENT_LOG"
 bash "$root/scripts/uninstall-v4.sh" --apply --operator-data
-for path in /etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-{agent,controller} /etc/systemd/system/wildcontrol-agent.service.d /etc/letsencrypt/live/wildcontrol-fixture /tmp/wild-v4-Abc12345 "$HOME/wildpaqet-fleet" "$HOME/.cache/wildpaqet/core-v4.0.0-rc.4"; do
+for path in /etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-{agent,controller,enrollment} /run/wildcontrol-enrollment /etc/systemd/system/wildcontrol-agent.service.d /etc/letsencrypt/live/wildcontrol-fixture /tmp/wild-v4-Abc12345 "$HOME/wildpaqet-fleet" "$HOME/.cache/wildpaqet/core-v4.0.0-rc.4"; do
     [[ ! -e $path ]]
 done
 for path in /etc/systemd/system/unrelated.service /etc/letsencrypt/live/unrelated-cert /etc/letsencrypt/renewal-hooks/deploy/other-hook /etc/iptables.fixture /tmp/wild-v4-unrelated "$HOME/.cache/wildpaqet/other"; do
     [[ -e $path ]]
 done
-[[ $(grep -c '^systemctl stop ' "$EVENT_LOG") == 5 ]]
+[[ $(grep -c '^systemctl stop ' "$EVENT_LOG") == 6 ]]
+[[ $(cat "$HOME/.ssh/authorized_keys") == "$operator_key" ]]
 [[ $(find "$work" -maxdepth 1 -name 'accounts.*' | wc -l) == 0 ]]
 bash "$root/scripts/uninstall-v4.sh" --apply --operator-data
 echo 'V4 uninstall dry-run, cleanup, shared-resource preservation and retry passed.'

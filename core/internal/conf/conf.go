@@ -12,6 +12,7 @@ import (
 
 type Conf struct {
 	Role      string    `yaml:"role"`
+	Reverse   bool      `yaml:"reverse,omitempty"`
 	Log       Log       `yaml:"log"`
 	Listen    Server    `yaml:"listen"`
 	SOCKS5    []SOCKS5  `yaml:"socks5"`
@@ -69,8 +70,12 @@ func (c *Conf) validate() error {
 	var allErrors []error
 
 	allErrors = append(allErrors, c.Log.validate()...)
-	if c.Role == "client" && len(c.SOCKS5) == 0 && len(c.Forward) == 0 {
+	entry := (c.Role == "client") != c.Reverse
+	if entry && len(c.SOCKS5) == 0 && len(c.Forward) == 0 {
 		flog.Warnf("warning: client mode enabled but no SOCKS5 or forward configurations found")
+	}
+	if c.Reverse && !entry && (len(c.SOCKS5) != 0 || len(c.Forward) != 0) {
+		allErrors = append(allErrors, fmt.Errorf("reverse dialing peers cannot have local forward or SOCKS listeners"))
 	}
 	for i := range c.SOCKS5 {
 		errs := c.SOCKS5[i].validate()

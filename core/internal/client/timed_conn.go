@@ -20,6 +20,7 @@ type timedConn struct {
 	cfg       *conf.Conf
 	conn      tnet.Conn
 	connect   func(context.Context) (tnet.Conn, error)
+	onConnect func(context.Context, tnet.Conn)
 	expire    time.Time
 	addr      string
 	preferred int
@@ -43,7 +44,14 @@ func (tc *timedConn) openConn(ctx context.Context) (tnet.Conn, error) {
 	if tc.connect != nil {
 		return tc.connect(ctx)
 	}
-	return tc.createConn(ctx)
+	conn, err := tc.createConn(ctx)
+	if err == nil && tc.onConnect != nil {
+		go func() {
+			defer conn.Close()
+			tc.onConnect(ctx, conn)
+		}()
+	}
+	return conn, err
 }
 
 func (tc *timedConn) ensureConn(ctx context.Context) (tnet.Conn, error) {

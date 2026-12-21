@@ -115,7 +115,7 @@ complete_archive() {
     download_verified "$name"
     mkdir -p "$dir"
     tar -xzf "$cache/$name" -C "$dir"
-    echo "Completing the $arch bundle with the two official upstream engines..."
+    echo "Verifying and preparing the complete $arch bundle..."
     WILDPAQET_DOWNLOAD_CACHE="$cache/engines" bash "$dir/wildpaqet-v4/scripts/complete-v4-bundle.sh" "$full"
     verify "$full" || { echo 'Complete bundle verification failed' >&2; exit 1; }
 }
@@ -218,7 +218,7 @@ if "$upgrade"; then exit 0; fi
 echo "Open the Controller URL above and copy only admin_token from $plan/fleet.json."
 echo "If you chose a private certificate instead of a public DNS domain, import the fleet CA at $plan/ca/ca.crt."
 echo 'Create and test your first tunnel in the web panel, then publish its service route.'
-echo 'Add additional servers from the Servers page using a temporary enrollment code.'
+echo 'Add additional servers from Servers using panel SSH installation or a manual enrollment code.'
 if [[ -t 1 ]]; then
     python3 - "$plan/fleet.json" > /dev/tty <<'PY'
 import json, sys

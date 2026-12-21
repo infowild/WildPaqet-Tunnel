@@ -8,7 +8,7 @@ import (
 	"paqet/internal/tnet"
 )
 
-func (s *Server) handleConn(ctx context.Context, conn tnet.Conn) {
+func (s *Server) ServeConn(ctx context.Context, conn tnet.Conn) {
 	for {
 		strm, err := conn.AcceptStrm()
 		if err != nil {
@@ -36,11 +36,17 @@ func (s *Server) handleStrm(ctx context.Context, strm tnet.Strm) {
 	case protocol.PPING:
 		s.handlePing(strm)
 	case protocol.PTCPF:
-		s.handleTCPF(strm, &p)
+		if s.listener != nil {
+			s.handleTCPF(strm, &p)
+		}
 	case protocol.PTCP:
-		s.handleTCPProtocol(ctx, strm, &p)
+		if !s.cfg.Reverse || s.cfg.Role == "client" {
+			s.handleTCPProtocol(ctx, strm, &p)
+		}
 	case protocol.PUDP:
-		s.handleUDPProtocol(ctx, strm, &p)
+		if !s.cfg.Reverse || s.cfg.Role == "client" {
+			s.handleUDPProtocol(ctx, strm, &p)
+		}
 	default:
 		flog.Errorf("unknown protocol type %d on stream %d", p.Type, strm.SID())
 	}

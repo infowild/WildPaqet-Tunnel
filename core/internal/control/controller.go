@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"paqet/internal/buildinfo"
 )
 
 //go:embed web/index.html web/panel.js web/panel.css
@@ -59,6 +61,7 @@ type NodeStatus struct {
 	CertificateHost string           `json:"certificate_host,omitempty"`
 	DisplayName     string           `json:"display_name,omitempty"`
 	ProbeConfigured bool             `json:"probe_configured,omitempty"`
+	CoreVersion     string           `json:"core_version,omitempty"`
 }
 
 type Controller struct {
@@ -333,6 +336,9 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/onboarding", c.adminOnly(c.issueEnrollment))
 	mux.HandleFunc("POST /v1/onboarding/inspect", c.adminOnly(c.inspectEnrollment))
 	mux.HandleFunc("POST /v1/onboarding/claim", c.adminOnly(c.claimEnrollment))
+	mux.HandleFunc("GET /v1/installations", c.adminOnly(c.installationStatus))
+	mux.HandleFunc("POST /v1/installations/host-key", c.adminOnly(c.installationHostKey))
+	mux.HandleFunc("POST /v1/installations", c.adminOnly(c.installServer))
 	mux.HandleFunc("POST /v1/nodes/{id}/revoke", c.adminOnly(c.revokeNode))
 	mux.HandleFunc("POST /v1/nodes/{id}/profile", c.adminOnly(c.editNodeProfile))
 	mux.HandleFunc("POST /v1/nodes/{id}/remove", c.adminOnly(c.removeNode))
@@ -401,7 +407,8 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &report) {
 		return
 	}
-	if len(report.Instances) > 256 || len(report.Routes) > 128 || len(report.Engines) > 4 {
+	coreVersion := r.Header.Get("X-WildPaqet-Core-Version")
+	if len(report.Instances) > 256 || len(report.Routes) > 128 || len(report.Engines) > 4 || len(coreVersion) > 128 {
 		http.Error(w, "report exceeds inventory limits", 400)
 		return
 	}
@@ -473,7 +480,7 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	c.recordMetrics(id, report.Instances, now)
-	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources, EntryHealth: report.EntryHealth}
+	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources, EntryHealth: report.EntryHealth, CoreVersion: coreVersion}
 	if err := c.reconcileRemovals(); err != nil {
 		http.Error(w, "could not persist removal", 500)
 		return
@@ -496,6 +503,7 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Controller) inventory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-WildControl-Version", buildinfo.CurrentLabel())
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	nodes := make([]NodeStatus, 0, len(c.nodes))

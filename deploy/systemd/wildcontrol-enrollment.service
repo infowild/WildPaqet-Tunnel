@@ -1,0 +1,29 @@
+[Unit]
+Description=WildControl panel SSH installer
+After=network-online.target wildcontrol-controller.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=wildcontrol-controller
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/wildpaqet/installer/enrollment_service.py
+RuntimeDirectory=wildcontrol-enrollment
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectSystem=full
+ReadWritePaths=/etc/wildcontrol /etc/systemd/system
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

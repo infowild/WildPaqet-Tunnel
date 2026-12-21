@@ -31,6 +31,16 @@ for engine in wildcontrol wildpaqet wildback wildguard wildspeed; do
     printf '%s fixture\n' "$engine" > "$bundle/bin/$engine"
 done
 (cd "$bundle/bin" && sha256sum wildcontrol wildpaqet wildback wildguard wildspeed > SHA256SUMS)
+mkdir "$bundle/bin/rust-engine-source"
+bash "$bundle/scripts/complete-v4-bundle.sh" "$work/current-complete.tar.gz"
+(cd "$work" && sha256sum -c current-complete.tar.gz.sha256)
+mv "$bundle/bin/wildguard" "$work/wildguard-hidden"
+if bash "$bundle/scripts/complete-v4-bundle.sh" "$work/incomplete-current.tar.gz"; then
+    echo 'A missing security-rebuilt engine was accepted' >&2
+    exit 1
+fi
+mv "$work/wildguard-hidden" "$bundle/bin/wildguard"
+rmdir "$bundle/bin/rust-engine-source"
 mv "$bundle/bin/wildguard" "$FIXTURE/hopguard-x86_64-unknown-linux-musl"
 mv "$bundle/bin/wildspeed" "$FIXTURE/rakhsh-x86_64-unknown-linux-musl"
 tar -czf "$FIXTURE/wildpaqet-v4-linux-amd64.tar.gz" -C "$work/public" wildpaqet-v4

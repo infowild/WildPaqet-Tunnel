@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/musix/backhaul/cmd"
+	"github.com/musix/backhaul/internal/wilddirect"
 	"github.com/musix/backhaul/internal/wildstatus"
 )
 
@@ -21,7 +22,24 @@ func main() {
 	version := flag.Bool("v", false, "display version")
 	flag.Parse()
 	if *version {
-		fmt.Println("WildBack v0.7.2-wild.1 (Backhaul)")
+		fmt.Println("WildBack v0.7.2-wild.2 (Backhaul)")
+		return
+	}
+	direct, err := wilddirect.Load(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if direct != nil {
+		if *check {
+			return
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		if err := direct.Run(ctx, *status); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
 	carrier, pool, server, err := cmd.CheckManaged(*path)

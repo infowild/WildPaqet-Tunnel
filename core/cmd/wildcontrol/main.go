@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"paqet/internal/buildinfo"
 	"paqet/internal/control"
 )
 
@@ -117,7 +118,7 @@ func readConfig(path string, dst any) error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
-		fmt.Println("WildControl v4.0.0-rc.5")
+		fmt.Println("WildControl " + buildinfo.CurrentLabel())
 		return
 	}
 	if len(os.Args) < 2 {

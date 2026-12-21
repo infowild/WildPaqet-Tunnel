@@ -1,11 +1,52 @@
 # WildPaqet V4 release candidate security review
 
-Review date: 2026-12-19. Scope: V4 Go code, Controller/Agent HTTPS API, browser
+Initial review date: 2026-12-19. Scope: V4 Go code, Controller/Agent HTTPS API, browser
 panel, paired engine lifecycle, redundant controllers and entries, installer and
 systemd definitions. The pinned HopGuard and Rakhsh executables were exercised
 through their native interfaces and checked against upstream release digests.
 Their complete third-party source and dependency trees were outside this Go
 source audit. This is a repository and isolated-lab review.
+
+## 2026-12-21 — security-rebuilt native engines and panel enrollment
+
+The OSV scan of the original HopGuard v1 and Rakhsh v0.2.0 lockfiles identified
+known vulnerable versions of LRU, Snow, Curve25519-Dalek, serde_json and URL.
+The source build now pins the original upstream commits, updates Ratatui to
+0.30.2 and LRU to 0.18.5, Snow to 0.10.3, Curve25519-Dalek to 5.1.0,
+serde_json to 1.0.157 and URL to 2.5.9. The pinned release lockfiles and
+corresponding source are included in the complete archive. The OSV audit of
+these lockfiles reported zero vulnerability advisories. Four Rakhsh entries
+concern maintenance status (chrono, paste, pin-utils and proc-macro-error2).
+The audit gate reports those entries and fails on other advisories.
+
+Advisories consulted include [RUSTSEC-2026-0002](https://rustsec.org/advisories/RUSTSEC-2026-0002.html),
+[RUSTSEC-2026-0253](https://rustsec.org/advisories/RUSTSEC-2026-0253.html),
+[RUSTSEC-2026-0626](https://rustsec.org/advisories/RUSTSEC-2026-0626.html),
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html),
+[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),
+[RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html),
+[RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html) and
+[RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html).
+
+Generated WildSpeed configurations explicitly enable full authenticated Noise
+encryption. WildGuard's TCP-mux and WS-mux and WildBack's TCP, TCP-mux, WS and
+WS-mux carriers authenticate peers and carry plaintext application payloads.
+The panel describes this distinction at carrier selection. Applications that
+require tunnel-level confidentiality can select the corresponding TLS carriers.
+
+Panel SSH enrollment is admin-only and uses a separate root installer with a
+private Unix socket and kernel peer-UID checking. Host keys are independently
+verified and strictly pinned before authentication. Submitted passwords and keys
+are passed through anonymous memory during SSH bootstrap. Target privileges and
+supported architecture are checked before authorizing the persistent key. The generated
+management identity, CA material and verified archive cache remain root-private.
+Enrollment and fleet upgrades share a lock. Tests exercise password and encrypted
+private-key login through a real isolated OpenSSH server, incorrect credential
+and host-key rejection, custom SSH ports, mode restrictions, retry, socket
+authorization, browser credential clearing and verified archive caching.
+
+The security scans cover published advisories for the exact checked dependency
+versions. Real WAN acceptance and ongoing updates remain part of deployment.
 
 ## Executive summary
 

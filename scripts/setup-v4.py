@@ -3,10 +3,12 @@
 
 import argparse
 import base64
+import contextlib
 import filecmp
 import fcntl
 import getpass
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -38,6 +40,8 @@ SSH_FLAGS = (
     "-o",
     "ConnectTimeout=10",
 )
+MANAGED_SSH = re.compile(r"wp-managed-[0-9a-f]{24}")
+MANAGED_SSH_DIR = ETC / "ssh"
 RUNTIME_PACKAGES = (
     "python3",
     "ca-certificates",
@@ -93,6 +97,18 @@ def write(path, value):
             temporary.unlink(missing_ok=True)
 
 
+@contextlib.contextmanager
+def fleet_lock(plan):
+    pending = plan / ".onboarding"
+    pending.mkdir(mode=0o700, exist_ok=True)
+    with (pending / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("another fleet installation or upgrade is in progress") from error
+        yield
+
+
 def identity(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
         raise ValueError("invalid identity")
@@ -104,6 +120,34 @@ def ssh_target(value):
         r"(?:[A-Za-z_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9_.-]*", value
     ):
         raise ValueError("invalid SSH target (use user@host or an SSH alias)")
+    return value
+
+
+def ssh_flags(target):
+    """Use a root-owned per-node SSH config for panel-provisioned identities."""
+    target = ssh_target(target)
+    if not MANAGED_SSH.fullmatch(target):
+        return SSH_FLAGS
+    config = MANAGED_SSH_DIR / target / "config"
+    if config.is_symlink() or not config.is_file() or config.stat().st_uid != 0 or config.stat().st_mode & 0o077:
+        raise ValueError("managed SSH identity is unavailable")
+    return (*SSH_FLAGS, "-F", str(config))
+
+
+def managed_ssh_authorization(target):
+    directory = MANAGED_SSH_DIR / target
+    metadata = load(directory / "identity.json")
+    key = (directory / "id_ed25519.pub").read_text().strip()
+    return {"user": metadata["user"], "key": "no-agent-forwarding,no-X11-forwarding,no-pty " + key}
+
+
+def validate_managed_ssh_authorization(value):
+    if not isinstance(value, dict) or set(value) != {"user", "key"}:
+        raise ValueError("invalid management key profile")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", value["user"]):
+        raise ValueError("invalid management SSH user")
+    if not re.fullmatch(r"no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 [A-Za-z0-9+/=]+ wp-managed-[0-9a-f]{24}", value["key"]):
+        raise ValueError("invalid management SSH key")
     return value
 
 
@@ -199,6 +243,9 @@ def validate_topology(hosts, tunnels, groups, routes, cp, pp):
         endpoint(t["probe_target"])
         if t["protocol"] not in ("tcp", "udp", "both"):
             raise ValueError("invalid tunnel protocol")
+        direction = t.get("direction", "reverse" if t["engine"] == "wildback" else "direct")
+        if direction not in ("direct", "reverse"):
+            raise ValueError("invalid tunnel direction")
         if t.get("entry_config") or t.get("exit_config"):
             if not t.get("entry_config") or not t.get("exit_config"):
                 raise ValueError("advanced tunnel requires both native configs")
@@ -212,7 +259,7 @@ def validate_topology(hosts, tunnels, groups, routes, cp, pp):
         reserve(
             t["entry"],
             t["probe_forward"],
-            "both" if t["engine"] == "wildback" and t["protocol"] == "both" else "tcp",
+            "both" if t["engine"] == "wildback" and direction == "reverse" and t["protocol"] == "both" else "tcp",
         )
         if t["engine"] == "wildback":
             if t["carrier"] not in (
@@ -227,18 +274,21 @@ def validate_topology(hosts, tunnels, groups, routes, cp, pp):
                 and not (t["protocol"] == "both" and t["carrier"] == "tcp")
             ):
                 raise ValueError("unsupported WildBack carrier/protocol")
-            reserve(t["entry"], f"{t['entry_bind']}:{t['tunnel_port']}", "tcp")
-        else:
-            network = (
-                "udp"
-                if t["engine"] == "wildspeed"
-                and t["carrier"] in ("quic", "quicv2", "kcp")
-                else "tcp"
-            )
-            reserve(t["exit"], f"{t['exit_bind']}:{t['tunnel_port']}", network)
+        network = (
+            "udp"
+            if t["engine"] == "wildspeed"
+            and t["carrier"] in ("quic", "quicv2", "kcp")
+            else "tcp"
+        )
+        listener = "entry" if direction == "reverse" else "exit"
+        reserve(t[listener], f"{t[listener + '_bind']}:{t['tunnel_port']}", network)
         if t["engine"] == "wildguard":
             reserve(t["entry"], t["entry_metrics"], "tcp")
             reserve(t["exit"], t["exit_metrics"], "tcp")
+            if direction == "reverse":
+                if endpoint(t.get("entry_transport", ""))[0] != "127.0.0.1":
+                    raise ValueError("reverse WildGuard requires a separate private carrier listener")
+                reserve(t["entry"], t["entry_transport"], "tcp")
     route_ids = set()
     group_ids = set()
 
@@ -503,7 +553,8 @@ def prepare(inventory_path, output):
         if t["engine"] in ("wildpaqet", "wildback"):
             t.setdefault("certificate", str(ETC / "engine.crt"))
             t.setdefault("key_file", str(ETC / "engine.key"))
-            t.setdefault("server_name", t["exit_host"])
+            direction = t.get("direction", "reverse" if t["engine"] == "wildback" else "direct")
+            t.setdefault("server_name", t["entry_host"] if direction == "reverse" else t["exit_host"])
             t.setdefault("ca_file", str(ETC / "fleet-ca.crt"))
         tunnels.append(t)
     groups = inventory.get("entry_groups", [])
@@ -607,7 +658,7 @@ def prepare(inventory_path, output):
                 "managed_root": "/var/lib/wildcontrol-agent/instances",
                 "engine_binaries": {e: f"{BIN}/{e}" for e in ENGINES},
                 "instances": [],
-                "sync_interval_seconds": 5,
+                "sync_interval_seconds": 2,
             }
             if database:
                 cfg.update(controllers=urls, controller_cluster=cluster)
@@ -769,6 +820,12 @@ def apply(directory, dependencies):
     if os.geteuid() != 0:
         raise ValueError("apply requires root")
     profile = load(directory / "profile.json")
+    authorization = profile.get("managed_ssh_authorization")
+    if authorization:
+        validate_managed_ssh_authorization(authorization)
+        marker = ETC / "managed-ssh.json"
+        if marker.is_symlink() or marker.exists() and load(marker) != authorization:
+            raise ValueError("existing management SSH authorization differs")
     cluster = identity(profile["cluster"])
     roles = profile["roles"]
     if not roles or not set(roles) <= {"controller", "agent", "probe", "lb"}:
@@ -867,6 +924,8 @@ def apply(directory, dependencies):
         if role != "lb":
             run("bash", installer, "--prepare", role)
     ETC.mkdir(mode=0o755, exist_ok=True)
+    if authorization:
+        write(ETC / "managed-ssh.json", authorization)
     install_identical(directory / "fleet-ca.crt", ETC / "fleet-ca.crt", mode="0644")
     # Scope the fleet CA to the Agent and its native children, preserving the
     # OS roots without changing trust for unrelated services on the host.
@@ -1236,13 +1295,15 @@ def ensure_ssh_access(hosts):
         target = ssh_target(node["ssh"])
         if (
             subprocess.run(
-                ["ssh", *SSH_FLAGS, target, "true"],
+                ["ssh", *ssh_flags(target), target, "true"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             ).returncode
             == 0
         ):
             continue
+        if MANAGED_SSH.fullmatch(target):
+            raise RuntimeError("managed SSH authentication failed; retry the server installation from the panel")
         print(
             f"SSH key access to {target} has not been established. Verify the presented host fingerprint with your provider before accepting it."
         )
@@ -1262,7 +1323,7 @@ def ensure_ssh_access(hosts):
             ssh_dir.mkdir(mode=0o700, exist_ok=True)
             run("ssh-keygen", "-t", "ed25519", "-N", "", "-f", key)
         run("ssh-copy-id", "-o", "StrictHostKeyChecking=ask", target)
-        run("ssh", *SSH_FLAGS, target, "true")
+        run("ssh", *ssh_flags(target), target, "true")
 
 
 def easy_plan(plan):
@@ -1288,7 +1349,7 @@ def ssh_architectures(hosts):
         print(f"Checking SSH access and architecture for {name}...", file=sys.stderr, flush=True)
         remote_arch = run(
             "ssh",
-            *SSH_FLAGS,
+            *ssh_flags(target),
             target,
             'if [ "$(id -u)" -ne 0 ]; then sudo -n true || exit 2; fi; uname -sm',
             capture=True,
@@ -1434,19 +1495,20 @@ def remote_prerequisites_command(dependencies):
 
 def transfer_profile(node, profile, archive, digest, dependencies):
     target = ssh_target(node["ssh"])
-    remote = run("ssh", *SSH_FLAGS, target, "mktemp -d /tmp/wild-v4-XXXXXXXX", capture=True)
+    flags = ssh_flags(target)
+    remote = run("ssh", *flags, target, "mktemp -d /tmp/wild-v4-XXXXXXXX", capture=True)
     if not re.fullmatch(r"/tmp/wild-v4-[A-Za-z0-9]+", remote):
         raise RuntimeError("unexpected remote directory")
     try:
-        run("scp", *SSH_FLAGS, str(archive), target + ":" + remote + "/bundle.tar.gz")
+        run("scp", *flags, str(archive), target + ":" + remote + "/bundle.tar.gz")
         if profile is not None:
-            run("scp", *SSH_FLAGS, "-r", str(profile), target + ":" + remote + "/profile")
+            run("scp", *flags, "-r", str(profile), target + ":" + remote + "/profile")
         command = f"set -eu; cd {shlex.quote(remote)}; printf '%s  bundle.tar.gz\\n' {digest} | sha256sum -c -; tar -xzf bundle.tar.gz; "
         action = "upgrade-local" if profile is None else "apply profile" + (" --dependencies" if dependencies else "")
         command += f"if [ $(id -u) -eq 0 ]; then bash wildpaqet-v4/scripts/setup-v4.sh {action}; else sudo -n bash wildpaqet-v4/scripts/setup-v4.sh {action}; fi"
-        run("ssh", *SSH_FLAGS, target, command)
+        run("ssh", *flags, target, command)
     finally:
-        if subprocess.run(["ssh", *SSH_FLAGS, target, f"rm -rf -- {shlex.quote(remote)}"]).returncode != 0:
+        if subprocess.run(["ssh", *flags, target, f"rm -rf -- {shlex.quote(remote)}"]).returncode != 0:
             print(f"Could not remove private temporary upload on {node['id']}", file=sys.stderr)
 
 
@@ -1537,17 +1599,84 @@ def upgrade_fleet(plan, archives):
     wait_for(lambda: expected <= {n["id"] for n in api("/v1/nodes") if n["online"]}, "all Agent heartbeats after upgrade")
     wait_for(lambda: ready <= {(n["id"], r["id"]) for n in api("/v1/nodes") for r in n.get("routes", []) if r.get("ready")},
              "previously ready published routes after upgrade", 240)
+    configure_panel_enrollment(plan, archives)
     print("Fleet upgrade completed and previously ready routes verified.")
 
 
-def enrollment_prepare(plan, output):
+def configure_panel_enrollment(plan, archives):
+    """Enable panel installation only where the original private plan is held."""
+    controller = ETC / "controller.json"
+    if os.geteuid() != 0 or not controller.is_file():
+        return
+    plan = plan.resolve()
+    cfg = load(plan / "fleet.json")
+    if not hmac.compare_digest(load(controller).get("admin_token", ""), cfg["admin_token"]):
+        return
+    for path in (plan, plan / "fleet.json", plan / "ca", plan / "ca/ca.key"):
+        if path.is_symlink() or path.stat().st_uid != 0 or path.stat().st_mode & 0o077:
+            raise ValueError("panel installation requires a root-private original fleet plan")
+    state = pathlib.Path("/var/lib/wildcontrol-enrollment")
+    installer = pathlib.Path(BIN) / "installer"
+    for directory in (state, state / "bundles", installer):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.is_symlink() or directory.stat().st_uid != 0 or directory.stat().st_mode & 0o077:
+            raise ValueError("installer directory must be root-private")
+    members = {
+        "scripts/setup-v4.py": installer / "setup-v4.py",
+        "scripts/enrollment_service.py": installer / "enrollment_service.py",
+        "deploy/systemd/wildcontrol-enrollment.service": pathlib.Path("/etc/systemd/system/wildcontrol-enrollment.service"),
+    }
+    cached = {}
+    with tempfile.TemporaryDirectory(dir=state, prefix="update-") as tmp:
+        staged = pathlib.Path(tmp)
+        for archive in archives:
+            architecture, digest = archive_metadata(archive)
+            if architecture in cached:
+                raise ValueError("duplicate installer archive architecture")
+            filename = architecture.replace("/", "-") + ".tar.gz"
+            destination = state / "bundles" / filename
+            shutil.copyfile(archive, staged / filename)
+            (staged / (filename + ".sha256")).write_text(f"{digest}  {filename}\n")
+            if archive_metadata(staged / filename) != (architecture, digest):
+                raise ValueError("installer archive changed during copy")
+            cached[architecture] = str(destination)
+        if not cached:
+            raise ValueError("no release archives available")
+        first_archive = pathlib.Path(next(iter(cached.values()))).name
+        with tarfile.open(staged / first_archive, "r:gz") as tar:
+            for index, member in enumerate(members):
+                source = tar.getmember("wildpaqet-v4/" + member)
+                if not source.isfile() or source.size > 2 << 20:
+                    raise ValueError("invalid installer component")
+                (staged / str(index)).write_bytes(tar.extractfile(source).read())
+        # The caller holds the shared fleet-plan lock.
+        service = "wildcontrol-enrollment.service"
+        subprocess.run(["systemctl", "stop", service], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for path in cached.values():
+            filename = pathlib.Path(path).name
+            for suffix in ("", ".sha256"):
+                source = staged / (filename + suffix)
+                source.chmod(0o600)
+                source.replace(path + suffix)
+        for index, destination in enumerate(members.values()):
+            # install handles a potential separate /usr or /etc filesystem.
+            run("install", "-m", "0644" if destination.suffix == ".service" else "0600", staged / str(index), destination)
+        write(ETC / "enrollment-service.json", {"plan": str(plan), "archives": cached})
+        run("systemctl", "daemon-reload")
+        run("systemctl", "enable", "--now", service)
+        run("systemctl", "is-active", "--quiet", service)
+    print("Panel SSH enrollment enabled on the original management host.")
+
+
+def enrollment_prepare(plan, output, code=None):
     """Keep the private signing key and SSH credentials on the management host."""
     if os.geteuid() != 0:
         raise ValueError("server enrollment must run as root on the management host")
     cfg, api = api_client(plan)
     if not (plan / "ca/ca.key").is_file():
         raise ValueError("the original private fleet plan is required")
-    code = getpass.getpass("Enrollment code from Servers (or unfinished server ID): ").strip()
+    if code is None:
+        code = getpass.getpass("Enrollment code from Servers (or unfinished server ID): ").strip()
     pending = plan / ".onboarding"
     pending.mkdir(mode=0o700, exist_ok=True)
     if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code) and (pending / code / "join.json").is_file():
@@ -1598,11 +1727,11 @@ with socket.create_connection((address, int(port)), timeout=8) as raw:
 """
     args = ["python3", "-c", script, hostname, "127.0.0.1" if relay else hostname,
             str(relay or panel_port), base64.b64encode(ca.read_bytes()).decode()]
-    return subprocess.run(["ssh", *SSH_FLAGS, target, shlex.join(args)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    return subprocess.run(["ssh", *ssh_flags(target), target, shlex.join(args)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def check_loopback_relay(target, relay):
-    listeners = run("ssh", *SSH_FLAGS, target,
+    listeners = run("ssh", *ssh_flags(target), target,
                     "ss -H -ltn " + shlex.quote(f"( sport = :{relay} )"), capture=True)
     addresses = [line.split()[3] for line in listeners.splitlines() if len(line.split()) >= 5]
     return addresses == [f"127.0.0.1:{relay}"]
@@ -1615,7 +1744,7 @@ def management_link(node, url, ca, relay):
     panel_host, panel_port = host(parsed.hostname), port(parsed.port or 443)
     unit = "wildcontrol-management-link-" + name + ".service"
     unit_path = pathlib.Path("/etc/systemd/system") / unit
-    args = ["/usr/bin/ssh", "-NT", *SSH_FLAGS, "-o", "ExitOnForwardFailure=yes",
+    args = ["/usr/bin/ssh", "-NT", *ssh_flags(target), "-o", "ExitOnForwardFailure=yes",
             "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
             "-R", f"127.0.0.1:{relay}:{panel_host}:{panel_port}", target]
     description = f"""[Unit]
@@ -1669,8 +1798,9 @@ def enrollment_deploy(plan, selection, archive):
     architecture, digest = archive_metadata(archive)
     if architecture != selected["architecture"]:
         raise ValueError("incorrect archive architecture")
-    run("ssh", *SSH_FLAGS, target, remote_prerequisites_command(True))
-    run("ssh", *SSH_FLAGS, target, "if ! command -v ss >/dev/null || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then "
+    flags = ssh_flags(target)
+    run("ssh", *flags, target, remote_prerequisites_command(True))
+    run("ssh", *flags, target, "if ! command -v ss >/dev/null || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then "
         'if [ "$(id -u)" -eq 0 ]; then elevation=""; else elevation="sudo -n"; fi; '
         "$elevation apt-get update -o Acquire::Retries=1 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 && "
         "$elevation apt-get install -y --no-install-recommends -o Acquire::Retries=1 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 ca-certificates iproute2; fi")
@@ -1686,7 +1816,7 @@ def enrollment_deploy(plan, selection, archive):
         else:
             print("Direct HTTPS failed; testing a private reverse SSH management link.", flush=True)
             for candidate in range(49152, 49168):
-                present = run("ssh", *SSH_FLAGS, target, "ss -H -ltn " + shlex.quote(f"( sport = :{candidate} )"), capture=True)
+                present = run("ssh", *flags, target, "ss -H -ltn " + shlex.quote(f"( sport = :{candidate} )"), capture=True)
                 if not present:
                     record["relay"] = candidate
                     break
@@ -1712,9 +1842,10 @@ def enrollment_deploy(plan, selection, archive):
             cert(staged, "probe", address, plan / "ca")
             write(staged / "profile.json", {"id": name, "cluster": cfg["cluster"], "roles": node["roles"],
                   "vrrp": [], "controller_url": agent_url,
+                  **({"managed_ssh_authorization": managed_ssh_authorization(target)} if MANAGED_SSH.fullmatch(target) else {}),
                   **({"management_hostname": panel_host} if relay and agent_url.startswith("https://" + panel_host + ":") else {})})
             agent = {"id": name, "token": record["agent_token"], "managed_root": "/var/lib/wildcontrol-agent/instances",
-                     "engine_binaries": {e: f"{BIN}/{e}" for e in ENGINES}, "instances": [], "sync_interval_seconds": 5,
+                     "engine_binaries": {e: f"{BIN}/{e}" for e in ENGINES}, "instances": [], "sync_interval_seconds": 2,
                      "health_listen": "127.0.0.1:26000"}
             if cfg.get("database_user"):
                 agent.update(controllers=[agent_url] if relay else cfg["controllers"], controller_cluster=cfg["cluster"])
@@ -1756,7 +1887,6 @@ def deploy(plan, archives, dependencies, schema_admin):
         if architecture in artifacts:
             raise ValueError("duplicate archive architecture")
         artifacts[architecture] = (archive, digest)
-    ssh_flags = SSH_FLAGS
     ordered = sorted(cfg["hosts"], key=lambda n: 0 if "controller" in n["roles"] else 1)
     host_artifacts = {}
     # Preflight all SSH targets and privileges before installing on any host.
@@ -1768,7 +1898,7 @@ def deploy(plan, archives, dependencies, schema_admin):
     # has passed identity, privilege, and architecture preflight.
     for n in ordered:
         print(f"Checking prerequisites on {n['id']}...", flush=True)
-        run("ssh", *ssh_flags, n["ssh"], remote_prerequisites_command(dependencies))
+        run("ssh", *ssh_flags(n["ssh"]), n["ssh"], remote_prerequisites_command(dependencies))
     if schema_admin:
         initialize_schema(schema_admin, cfg.get("database_user", ""))
     for n in ordered:
@@ -1776,6 +1906,7 @@ def deploy(plan, archives, dependencies, schema_admin):
         archive, digest = host_artifacts[n["id"]]
         transfer_profile(n, plan / identity(n["id"]), archive, digest, dependencies)
     provision(plan)
+    configure_panel_enrollment(plan, archives)
 
 
 def main():
@@ -1796,6 +1927,10 @@ def main():
     q.add_argument("plan", type=pathlib.Path)
     q.add_argument("selection", type=pathlib.Path)
     q.add_argument("archive", type=pathlib.Path)
+    q = sub.add_parser("enrollment-service")
+    q.add_argument("plan", type=pathlib.Path)
+    q.add_argument("archive", type=pathlib.Path)
+    q.add_argument("--extra-archive", type=pathlib.Path, action="append", default=[])
     q = sub.add_parser("apply")
     q.add_argument("profile", type=pathlib.Path)
     q.add_argument("--dependencies", action="store_true")
@@ -1827,11 +1962,14 @@ def main():
     elif args.command == "easy-plan":
         easy_plan(args.plan.resolve())
     elif args.command == "enrollment-prepare":
-        enrollment_prepare(args.plan.resolve(), args.output)
+        with fleet_lock(args.plan.resolve()):
+            enrollment_prepare(args.plan.resolve(), args.output)
     elif args.command == "enrollment-deploy":
-        with (args.plan.resolve() / ".onboarding/.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with fleet_lock(args.plan.resolve()):
             enrollment_deploy(args.plan.resolve(), args.selection, args.archive.resolve())
+    elif args.command == "enrollment-service":
+        with fleet_lock(args.plan.resolve()):
+            configure_panel_enrollment(args.plan.resolve(), [args.archive, *args.extra_archive])
     elif args.command == "architectures":
         for arch in sorted(
             set(ssh_architectures(load(args.plan / "fleet.json")["hosts"]).values())
@@ -1842,14 +1980,16 @@ def main():
     elif args.command == "upgrade-local":
         upgrade_local()
     elif args.command == "upgrade":
-        upgrade_fleet(args.plan.resolve(), [args.archive, *args.extra_archive])
+        with fleet_lock(args.plan.resolve()):
+            upgrade_fleet(args.plan.resolve(), [args.archive, *args.extra_archive])
     elif args.command == "deploy":
-        deploy(
-            args.plan,
-            [args.archive, *args.extra_archive],
-            args.dependencies,
-            args.schema_admin_dsn_file,
-        )
+        with fleet_lock(args.plan.resolve()):
+            deploy(
+                args.plan,
+                [args.archive, *args.extra_archive],
+                args.dependencies,
+                args.schema_admin_dsn_file,
+            )
     elif args.command == "install":
         if not args.plan_dir.exists():
             prepare(args.inventory, args.plan_dir)
@@ -1866,12 +2006,13 @@ def main():
                 raise ValueError(
                     "inventory differs from existing private deployment plan"
                 )
-        deploy(
-            args.plan_dir,
-            [args.archive, *args.extra_archive],
-            args.dependencies,
-            args.schema_admin_dsn_file,
-        )
+        with fleet_lock(args.plan_dir.resolve()):
+            deploy(
+                args.plan_dir,
+                [args.archive, *args.extra_archive],
+                args.dependencies,
+                args.schema_admin_dsn_file,
+            )
     else:
         provision(args.plan, mutate=args.command == "provision")
 

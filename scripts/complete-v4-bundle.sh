@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 077
 
-# Run from an extracted public release on the operator workstation. Retrieve
-# the two unmodified third-party engines directly from their own releases.
+# Run from an extracted release on the operator workstation. Current releases
+# contain the security-rebuilt Rust engines and their corresponding source.
 if [[ $# -ne 1 || $1 != *.tar.gz ]]; then
     echo 'Usage: complete-v4-bundle.sh NEW_LOCAL_ARCHIVE.tar.gz' >&2
     exit 2
@@ -38,7 +38,6 @@ if [[ $(wc -l < SHA256SUMS) -ne 5 ]]; then
     exit 2
 fi
 grep -E '^[0-9a-f]{64}  (wildcontrol|wildpaqet|wildback)$' SHA256SUMS | sha256sum --check --strict
-install -d -m 0700 "$cache"
 fetch_engine() {
     local binary=$1 url=$2 expected file status=0
     expected=$(awk -v name="$binary" '$2 == name {print $1}' SHA256SUMS)
@@ -78,8 +77,17 @@ fetch_engine() {
     fi
     cp -- "$file" "$binary"
 }
-fetch_engine wildguard "https://github.com/SamNet-dev/hopguard/releases/download/v1/hopguard-${asset}-unknown-linux-musl"
-fetch_engine wildspeed "https://github.com/CluvexStudio/rakhsh/releases/download/v0.2.0/rakhsh-${asset}-unknown-linux-musl"
+if [[ -f wildguard && -f wildspeed ]]; then
+    echo 'Using the supplied Rust engines.'
+elif [[ -d rust-engine-source ]]; then
+    echo 'Security-rebuilt Rust engines are missing from the package.' >&2
+    exit 2
+else
+    # Legacy releases published the unmodified engines separately.
+    install -d -m 0700 "$cache"
+    fetch_engine wildguard "https://github.com/SamNet-dev/hopguard/releases/download/v1/hopguard-${asset}-unknown-linux-musl"
+    fetch_engine wildspeed "https://github.com/CluvexStudio/rakhsh/releases/download/v0.2.0/rakhsh-${asset}-unknown-linux-musl"
+fi
 sha256sum --check --strict SHA256SUMS
 chmod 0755 wildguard wildspeed
 tar --owner=0 --group=0 --numeric-owner -czf "$work/package.tar.gz" -C "$work" wildpaqet-v4

@@ -2,14 +2,15 @@ package version
 
 import (
 	"fmt"
+	"paqet/internal/buildinfo"
 	"runtime"
 
 	"github.com/spf13/cobra"
 )
 
 var (
-	Version   = "v4.0.0-rc.5"
-	GitCommit = "unknown"
+	Version   = buildinfo.Version
+	GitCommit = buildinfo.Commit()
 	GitTag    = "unknown"
 	BuildTime = "unknown"
 	GoVersion = runtime.Version()
@@ -23,6 +24,7 @@ var Cmd = &cobra.Command{
 		fmt.Printf("Edition:    WildPaqet Core\n")
 		fmt.Printf("Git Tag:    %s\n", GitTag)
 		fmt.Printf("Git Commit: %s\n", GitCommit)
+		fmt.Printf("Build Modified: %t\n", buildinfo.Modified())
 		fmt.Printf("Build Time: %s\n", BuildTime)
 		fmt.Printf("Go Version: %s\n", GoVersion)
 		fmt.Printf("Platform:   %s/%s\n", runtime.GOOS, runtime.GOARCH)

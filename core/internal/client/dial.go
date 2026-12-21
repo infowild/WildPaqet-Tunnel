@@ -43,6 +43,9 @@ func waitRetry(ctx context.Context, attempt int) error {
 }
 
 func (c *Client) newConn(ctx context.Context) (tnet.Conn, error) {
+	if c.accepted != nil {
+		return c.accepted.selectConn(c.cfg.Transport.TLS != nil && c.cfg.Transport.TLS.Mode == "h2")
+	}
 	if len(c.iter.Items) == 0 {
 		return nil, fmt.Errorf("connection pool is empty")
 	}

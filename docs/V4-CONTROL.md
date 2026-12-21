@@ -31,9 +31,11 @@ For a local Linux amd64 or arm64 installation stage, run from the repository roo
 bash scripts/stage-v4-linux.sh /path/to/new-output-directory
 ```
 
-This builds WildPaqet, WildControl and the patched WildBack source and verifies
-the official pinned upstream binaries before staging them as `wildguard` and `wildspeed`. Their native version
-strings retain upstream attribution. Use a separate engine directory (such as
+This builds all four engines and WildControl. WildGuard and WildSpeed are built
+from pinned upstream commits using audited Rust dependency lockfiles and the
+Musl target. Install the Rust 1.100.1 toolchain, the native Musl target and
+`musl-tools` on the build host. The rebuilt versions retain upstream
+attribution with a `+wild.1` suffix. Use a separate engine directory (such as
 `/usr/local/libexec/wildpaqet`) to avoid colliding with the existing shell manager
 command named `wildpaqet`. The stage retains upstream source references and a
 `SHA256SUMS` manifest. Use `scripts/package-v4-linux.sh` for a local deployment
@@ -167,11 +169,15 @@ kernel settings are modified by the installer.
 ## Create and revise a tunnel
 
 In **Tunnel deployments**, choose an enrolled entry and exit that advertise
-the desired engine, select a carrier, choose the pool size and set the exit
-tunnel port, entry service forward and its destination. Configure an additional
+the desired engine, select a carrier, choose the pool size and set the listening
+tunnel port, entry service forward and its destination. Select Direct for an
+entry-initiated connection or Reverse for an exit-initiated connection. In both
+cases application traffic enters at Entry and reaches the target on Exit. Configure an additional
 loopback forward for the authenticated exit probe (see below). For WildGuard,
-choose individual loopback metrics ports on both nodes. WildPaqet TLS modes
-require the specified certificate and key on the exit. Native configurations
+choose individual loopback metrics ports on both nodes. Reverse WildGuard also
+requires a separate private carrier port (allocated automatically in the panel).
+WildPaqet TLS modes and WildBack WSS require the certificate and key on the
+listening node and the CA on the dialing node. Native configurations
 can be supplied as a matched pair for advanced carriers and NIC-specific settings.
 
 The controller generates independent credentials, stages the exit, checks local
@@ -192,9 +198,19 @@ ws-mux/wss, WildSpeed tcp/tls/ws/wss/QUIC/QUICv2/KCP, and WildBack
 tcp/tcpmux/ws/wsmux/wss/wssmux. Matched native config
 editing covers engine-specific options (raw KCP, raw carriers, multiple native
 links, FEC, advanced routing). Native engine validation still applies. The
-managed integration tests run WildPaqet stealth, WildGuard tcp-tls, WildSpeed TCP,
-and all six WildBack carriers. Additional carrier and raw-NIC tests are required
-before their production use.
+managed integration tests exercise these generated carriers in both directions.
+Raw WildPaqet KCP uses matched NIC-specific native configurations. For Reverse,
+set `reverse: true` on both peers, set the Entry's transport role to `server`
+and the Exit's role to `client`, and retain forward listeners on Entry. The raw
+KCP regression uses an isolated veth pair for TCP, UDP and reconnection.
+
+The panel defaults to a two-second refresh interval; the existing setting can
+be changed under Settings. The Controller's compiled version is displayed in
+the sidebar and Settings, and the Agent reports the installed WildPaqet core
+version on the Servers page. New fleet installations use two-second heartbeats.
+HopGuard v1 reports the Direct pool on Entry, while its Direct Exit does not
+report pool counts. The panel marks the latter as unavailable and retains the
+native stream and byte counters.
 
 ## Management API
 

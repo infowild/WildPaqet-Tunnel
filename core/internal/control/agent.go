@@ -8,10 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"paqet/internal/buildinfo"
 )
 
 type Agent struct {
@@ -33,6 +37,64 @@ type Agent struct {
 	cpu                 cpuSample
 	result              *Job
 	preferredController int
+	coreVersion         string
+	coreVersionTime     time.Time
+	coreVersionSize     int64
+}
+
+func (a *Agent) installedCoreVersion(ctx context.Context) string {
+	binary := a.EngineBinaries[WildPaqet]
+	if binary == "" {
+		for _, instance := range a.Instances {
+			if instance.Engine == WildPaqet {
+				binary = instance.Binary
+				break
+			}
+		}
+	}
+	if binary == "" {
+		return ""
+	}
+	path, err := exec.LookPath(binary)
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	if a.coreVersion != "" && info.Size() == a.coreVersionSize && info.ModTime().Equal(a.coreVersionTime) {
+		return a.coreVersion
+	}
+	// Cache the installed executable's version, but notice in-place upgrades.
+	a.coreVersion = ""
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, path, "version").Output()
+	if err != nil {
+		return ""
+	}
+	var version, commit string
+	var modified bool
+	for _, line := range strings.Split(string(output), "\n") {
+		name, value, _ := strings.Cut(line, ":")
+		switch name {
+		case "Version":
+			version = strings.TrimSpace(value)
+		case "Git Commit":
+			commit = strings.TrimSpace(value)
+		case "Build Modified":
+			modified = strings.TrimSpace(value) == "true"
+		}
+	}
+	if version != "" && len(version) <= 100 && len(commit) <= 64 {
+		a.coreVersion = buildinfo.Label(version, commit)
+		if modified {
+			a.coreVersion += "-dirty"
+		}
+		a.coreVersionTime, a.coreVersionSize = info.ModTime(), info.Size()
+	}
+	return a.coreVersion
 }
 
 func (a *Agent) Validate() error {
@@ -99,7 +161,7 @@ func (a *Agent) controllerURLs() []string {
 // Delivery is serial and sticky to the last working replica. An ambiguous
 // response is safe to retry because the shared controller commits results
 // before releasing jobs and the agent sends the same result until accepted.
-func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []byte) (*Job, error) {
+func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []byte, coreVersion string) (*Job, error) {
 	endpoints := a.controllerURLs()
 	if a.preferredController >= len(endpoints) {
 		a.preferredController = 0
@@ -119,6 +181,11 @@ func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []
 		}
 		req.Header.Set("Authorization", "Bearer "+a.Token)
 		req.Header.Set("Content-Type", "application/json")
+		// A header is compatible with older Controllers during a rolling upgrade;
+		// their strict JSON decoder would reject a new report field.
+		if coreVersion != "" {
+			req.Header.Set("X-WildPaqet-Core-Version", coreVersion)
+		}
 		response, err := client.Do(req)
 		if err != nil {
 			cancel()
@@ -183,6 +250,7 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 			return err
 		}
 	}
+	coreVersion := a.installedCoreVersion(ctx)
 	report := Report{Result: a.result, Instances: make([]InstanceStatus, 0, len(a.Instances)), EntryHealth: a.HealthListen != ""}
 	report.Resources = sampleResources(&a.cpu)
 	for _, i := range a.Instances {
@@ -208,7 +276,7 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	job, err := a.exchangeReport(ctx, client, data)
+	job, err := a.exchangeReport(ctx, client, data, coreVersion)
 	if err != nil {
 		return err
 	}
@@ -409,7 +477,7 @@ func (a *Agent) Run(ctx context.Context, client *http.Client, onError func(error
 			a.managed.close()
 		}
 	}()
-	interval := 10 * time.Second
+	interval := 2 * time.Second
 	if a.SyncIntervalSeconds > 0 {
 		interval = time.Duration(a.SyncIntervalSeconds) * time.Second
 	}
