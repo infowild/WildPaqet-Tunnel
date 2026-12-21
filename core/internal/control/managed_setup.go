@@ -161,13 +161,14 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 			listenerHost = r.EntryHost
 			certProfile = entry
 		}
+		certHost := certProfile.CertificateHost
+		if certHost == "" {
+			certHost = certProfile.TunnelHost
+		}
 		if r.ServerName == "" {
 			r.ServerName = listenerHost
 			if r.Engine == WildPaqet && r.TLSMode != "custom" {
-				r.ServerName = certProfile.TunnelHost
-				if certProfile.CertificateHost != "" {
-					r.ServerName = certProfile.CertificateHost
-				}
+				r.ServerName = certHost
 			}
 		}
 		if r.Engine == WildBack && r.ServerName != listenerHost {
@@ -178,14 +179,8 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 				return r, fmt.Errorf("custom certificate, private key and optional CA must use files under /etc/wildcontrol/tls/")
 			}
 		} else {
-			if r.Engine == WildBack {
-				certHost := certProfile.CertificateHost
-				if certHost == "" {
-					certHost = certProfile.TunnelHost
-				}
-				if listenerHost != certHost {
-					return r, fmt.Errorf("WildBack fleet certificate covers %s; use that address or install a custom certificate for %s", certHost, listenerHost)
-				}
+			if !strings.EqualFold(r.ServerName, certHost) {
+				return r, fmt.Errorf("fleet certificate covers %s; use the installed TLS name or choose a custom certificate for %s", certHost, r.ServerName)
 			}
 			r.TLSMode = "fleet"
 			r.Certificate, r.KeyFile, r.CAFile = "/etc/wildcontrol/engine.crt", "/etc/wildcontrol/engine.key", "/etc/wildcontrol/fleet-ca.crt"

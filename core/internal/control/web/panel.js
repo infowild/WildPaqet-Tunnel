@@ -414,6 +414,7 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
     const choices = nodes.filter(n => n.online && n.engines?.length && n.tunnel_host && (id !== "quick-exit" || n.probe_configured)).map(n => [n.id, `${n.id} · ${n.tunnel_host}`]);
     replaceOptions($(id), [["", "Select installed server"], ...choices]);
   }
+  updateQuickTLS();
   const serviceEntries = nodes.filter(n => n.online && n.engines?.length && n.tunnel_host).map(n => [n.id, `${n.id} · ${n.tunnel_host}`]);
   replaceOptions($("service-entry"), [["", "Select entry server"], ...serviceEntries]);
   updateServiceExits();
@@ -542,14 +543,24 @@ function updateQuickTLS() {
   $("quick-cert-mode-label").hidden = !certificates;
   form.elements.tls_mode.disabled = !certificates;
   const custom = certificates && form.elements.tls_mode.value === "custom";
+  const fleetTLS = engine === "wildpaqet" && certificates && !custom;
+  const peer = availableNodes.find(node => node.id === (engine === "wildback" ? form.elements.entry.value : form.elements.exit.value));
+  const certHost = peer?.certificate_host || peer?.tunnel_host || "";
+  form.elements.server_name.readOnly = fleetTLS;
+  if (fleetTLS) {
+    form.elements.server_name.value = certHost;
+    form.elements.server_name.disabled = true;
+  }
   $("quick-custom-tls").hidden = !custom;
   for (const key of ["certificate","key_file","ca_file"]) form.elements[key].disabled = !custom;
   form.elements.certificate.required = custom;
   form.elements.key_file.required = custom;
-  $("quick-tls-help").textContent = (engine === "wildback" || engine === "wildspeed" && direction.value === "reverse" ? "Exit connects back to the entry server. " : "Entry connects to the exit server. ") + (certificates ? "The DNS name must match the listening server certificate. Fleet certificates cover the installed server address." : "This carrier uses its native authentication.");
+  $("quick-tls-help").textContent = (engine === "wildback" || engine === "wildspeed" && direction.value === "reverse" ? "Exit connects back to the entry server. " : "Entry connects to the exit server. ") + (certificates ? (custom ? "The TLS name must match the custom listening server certificate." : `The fleet certificate verifies ${certHost || "the installed server address"}. Choose a custom certificate to verify a different DNS name.`) : "This carrier uses its native authentication.");
 }
 $("quick-cert-mode").addEventListener("change", updateQuickTLS);
 $("quick-direction").addEventListener("change", updateQuickTLS);
+$("quick-entry").addEventListener("change", updateQuickTLS);
+$("quick-exit").addEventListener("change", updateQuickTLS);
 function updateQuickCarriers() {
   const engine = $("quick-engine").value;
   const choices = carriers[engine].filter(carrier => !(engine === "wildpaqet" && carrier === "kcp") && carrier !== "native");

@@ -281,6 +281,8 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
             ("wb-wss", "wildback", "wss", "tcp"),
             ("wb-wssmux", "wildback", "wssmux", "tcp"),
             ("wp", "wildpaqet", "stealth", "both"),
+            ("wp-h2", "wildpaqet", "h2", "both"),
+            ("wp-direct", "wildpaqet", "direct", "both"),
             ("wg", "wildguard", "tcp-tls", "both"),
             ("ws", "wildspeed", "tcp", "both"),
             ("ws-reverse", "wildspeed", "tcp", "both"),
@@ -293,7 +295,7 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                 "exit": "exit",
                 "engine": engine,
                 "carrier": carrier,
-                "pool": 3,
+                "pool": 8 if identifier == "wp-h2" else 3,
                 **({"direction": "reverse"} if identifier == "ws-reverse" else {}),
                 "exit_host": "127.0.0.1",
                 "exit_bind": "127.0.0.1",
@@ -312,11 +314,21 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                 "certificate": str(cert),
                 "key_file": str(key),
                 "ca_file": str(cert),
+                "server_name": "127.0.0.1" if identifier in ("wp-h2", "wp-direct") else "",
             }
             api("/v1/tunnels", req)
             wait_for(lambda: verified(identifier))
             if protocol == "both":
                 udp_test(base + 1)
+            if identifier == "wp-h2":
+                h2_request = req.copy()
+                wait_for(lambda: any(
+                    i["id"] == identifier and i.get("telemetry", {}).get("total_pool") == 8
+                    and i.get("telemetry", {}).get("healthy_pool") == 8
+                    for n in api("/v1/nodes") if n["id"] == "entry"
+                    for i in n.get("instances", [])
+                ), timeout=90)
+                print("PASS H2 with IP certificate identity fills eight authenticated lanes", flush=True)
             if identifier == "wb-tcp":
                 # An unauthenticated connection from the same address must not
                 # enter the pool or obtain a forwarded destination.
@@ -330,6 +342,33 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                     rogue.sendall(bytes(64))
                     assert rogue.recv(8) == b""
             print(f"PASS {identifier} verified native {protocol} traffic", flush=True)
+
+        bad_h2 = {
+            **h2_request,
+            "id": "wp-h2-bad-name",
+            "pool": 1,
+            "tunnel_port": 26630,
+            "entry_forward": "127.0.0.1:26631",
+            "probe_forward": "127.0.0.1:26632",
+            "probe_url": "https://127.0.0.1:26632",
+            "entry_metrics": "127.0.0.1:26633",
+            "exit_metrics": "127.0.0.1:26634",
+            "server_name": "wrong.example.test",
+        }
+        api("/v1/tunnels", bad_h2)
+        wait_for(lambda: any(
+            t["id"] == "wp-h2-bad-name" and t["state"] == "failed"
+            for t in api("/v1/tunnels")
+        ), timeout=150)
+        failures = [
+            j for j in api("/v1/jobs")
+            if j["instance"] == "wp-h2-bad-name" and j["node"] == "entry"
+            and j["action"] == "deploy" and j["state"] == "failed"
+        ]
+        assert failures, "missing failed H2 deployment"
+        failure_log = failures[0].get("inspection", {}).get("logs", "")
+        assert "x509" in failure_log and "wrong.example.test" in failure_log, "missing redacted H2 certificate failure diagnostic"
+        print("PASS failed H2 certificate verification reports the underlying error", flush=True)
 
         bad_cert, bad_key = root / "untrusted.pem", root / "untrusted.key"
         subprocess.run(

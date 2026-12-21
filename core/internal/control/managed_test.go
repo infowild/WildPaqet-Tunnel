@@ -736,4 +736,13 @@ func TestManagedTunnelCertificateSettings(t *testing.T) {
 	if err != nil || settings.ServerName != "iran.example.com" || settings.CAFile != "/etc/wildcontrol/fleet-ca.crt" {
 		t.Fatalf("incorrect reverse fleet certificate name: %v", err)
 	}
+	req.Engine, req.Carrier, req.DialHost, req.ServerName = WildPaqet, "h2", "pay.example.com", "pay.example.com"
+	if _, err := c.managedTunnelRequest(req); err == nil || !strings.Contains(err.Error(), "fleet certificate covers usa.example.com") {
+		t.Fatalf("unexpected result for mismatched TLS name: %v", err)
+	}
+	req.ServerName = ""
+	settings, err = c.managedTunnelRequest(req)
+	if err != nil || settings.ExitHost != "pay.example.com" || settings.ServerName != "usa.example.com" {
+		t.Fatalf("dial host must be independent from the installed certificate identity: %v", err)
+	}
 }

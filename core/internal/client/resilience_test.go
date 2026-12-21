@@ -2,13 +2,71 @@ package client
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"paqet/internal/conf"
 	"paqet/internal/pkg/iterator"
+	tlsnet "paqet/internal/tnet/tls"
 )
+
+func TestTLSClientStartsWhenFirstPoolLaneAuthenticates(t *testing.T) {
+	dir := t.TempDir()
+	transport := `
+transport:
+  protocol: tls
+  conn: 8
+  tls:
+    mode: stealth
+    secret: "0123456789abcdef0123456789abcdef"
+`
+	load := func(role, endpoint string) *conf.Conf {
+		t.Helper()
+		address := "server"
+		if role == "server" {
+			address = "listen"
+		}
+		path := filepath.Join(dir, role+".yaml")
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("role: %s\n%s:\n  addr: %q\n%s", role, address, endpoint, transport)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := conf.LoadFromFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	server := load("server", "127.0.0.1:7000")
+	listener, err := tlsnet.Listen("127.0.0.1:0", server.Transport.TLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := New(load("client", listener.Addr().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if healthy, total := client.PoolHealth(); healthy != 1 || total != 8 {
+		t.Fatalf("initial pool: %d/%d, expected first authenticated lane and eight configured slots", healthy, total)
+	}
+	if _, err := client.newConn(ctx); err != nil {
+		t.Fatalf("first authenticated lane cannot forward: %v", err)
+	}
+}
 
 func TestCandidateEnumerationDoesNotReserveUnusedFallback(t *testing.T) {
 	p := newEndpointPool(&conf.TLS{BreakerFailures: 1, BreakerCooldown: time.Second, BreakerMax: time.Minute})

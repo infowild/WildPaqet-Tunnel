@@ -19,6 +19,7 @@ type endpointState struct {
 type endpointPool struct {
 	mu        sync.Mutex
 	states    map[string]*endpointState
+	dialSlots chan struct{}
 	threshold int
 	base      time.Duration
 	maximum   time.Duration
@@ -27,6 +28,7 @@ type endpointPool struct {
 func newEndpointPool(cfg *conf.TLS) *endpointPool {
 	return &endpointPool{
 		states:    make(map[string]*endpointState),
+		dialSlots: make(chan struct{}, 4),
 		threshold: cfg.BreakerFailures,
 		base:      cfg.BreakerCooldown,
 		maximum:   cfg.BreakerMax,

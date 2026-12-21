@@ -127,6 +127,13 @@ After the nodes are online:
    `/etc/wildcontrol/tls/` on the listening server and be readable by
    `wildcontrol-agent`. Private CA files belong on the dialing server. The
    default fleet certificate uses the installed server identity.
+   WildPaqet direct and H2 automatically select the certified TLS name in fleet
+   mode, independently of the address used to dial the listener. Choose a
+   matching custom certificate if a different DNS name must be verified.
+   A WildPaqet TLS session can begin forwarding after its first authenticated
+   lane connects. Additional configured pool connections are established in the
+   background with bounded handshake concurrency. Monitoring reports both the
+   configured pool total and the currently healthy lanes.
 4. After the tunnel state is `active`, select **Publish service** to open **Services** and enter a
    public listener such as `0.0.0.0:8444`. Create the route. It can start with one
    verified tunnel; add more verified candidates from the panel to enable

@@ -217,6 +217,14 @@ func (tc *timedConn) createTLSConn(ctx context.Context) (tnet.Conn, error) {
 	if tc.endpoints == nil {
 		return nil, fmt.Errorf("TLS endpoint pool is not initialized")
 	}
+	// The first lane can start forwarding while the remaining pool warms up.
+	// Cap simultaneous handshakes to avoid flooding the path or peer.
+	select {
+	case tc.endpoints.dialSlots <- struct{}{}:
+		defer func() { <-tc.endpoints.dialSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	now := time.Now()
 	candidates := tc.endpoints.candidates(addrs, tc.preferred, now)
 	if len(candidates) == 0 {

@@ -56,6 +56,7 @@ type NodeStatus struct {
 	PanelEnrolled   bool             `json:"panel_enrolled"`
 	EntryHealth     bool             `json:"entry_health,omitempty"`
 	TunnelHost      string           `json:"tunnel_host,omitempty"`
+	CertificateHost string           `json:"certificate_host,omitempty"`
 	DisplayName     string           `json:"display_name,omitempty"`
 	ProbeConfigured bool             `json:"probe_configured,omitempty"`
 }
@@ -502,6 +503,10 @@ func (c *Controller) inventory(w http.ResponseWriter, r *http.Request) {
 		node.Online = !node.LastSeen.IsZero() && time.Since(node.LastSeen) < time.Minute
 		node.PanelEnrolled = c.enrolled[node.ID] != ""
 		node.TunnelHost = c.profiles[node.ID].TunnelHost
+		node.CertificateHost = c.profiles[node.ID].CertificateHost
+		if node.CertificateHost == "" {
+			node.CertificateHost = node.TunnelHost
+		}
 		node.DisplayName = c.profiles[node.ID].DisplayName
 		node.ProbeConfigured = c.profiles[node.ID].ProbeToken != ""
 		nodes = append(nodes, node)

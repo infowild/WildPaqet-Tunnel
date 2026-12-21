@@ -30,6 +30,13 @@ func New(cfg *conf.Conf) (*Client, error) {
 
 func (c *Client) Start(ctx context.Context) error {
 	for i := range c.cfg.Transport.Conn {
+		// A TLS client can forward through its first authenticated lane. Fill
+		// the remaining immutable slots through the existing supervisor so a
+		// slow or temporarily rejected additional lane cannot block startup.
+		if i > 0 && c.cfg.Transport.Protocol == "tls" {
+			c.iter.Items = append(c.iter.Items, &timedConn{cfg: c.cfg, endpoints: c.endpoints, preferred: i})
+			continue
+		}
 		attempt := 0
 		var tc *timedConn
 		for {
@@ -38,7 +45,7 @@ func (c *Client) Start(ctx context.Context) error {
 			if err == nil {
 				break
 			}
-			flog.Warnf("failed to create connection %d, retrying with backoff: %v", i+1, err)
+			flog.Warnf("failed to create connection %d, retrying with backoff: %s", i+1, err.Error())
 			if err := waitRetry(ctx, attempt); err != nil {
 				return err
 			}

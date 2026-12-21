@@ -216,8 +216,8 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 			forward[0]["protocol"] = "tcp"
 			forward = append(forward, map[string]any{"listen": r.EntryForward, "target": r.Target, "protocol": "udp"})
 		}
-		e = map[string]any{"role": "client", "server": map[string]any{"addr": endpoint}, "forward": forward, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": et}}
-		x = map[string]any{"role": "server", "listen": map[string]any{"addr": bind}, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": xt}}
+		e = map[string]any{"role": "client", "log": map[string]any{"level": "warn"}, "server": map[string]any{"addr": endpoint}, "forward": forward, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": et}}
+		x = map[string]any{"role": "server", "log": map[string]any{"level": "warn"}, "listen": map[string]any{"addr": bind}, "transport": map[string]any{"protocol": "tls", "conn": r.Pool, "tls": xt}}
 		marshal = yaml.Marshal
 	case WildGuard:
 		if r.Carrier != "tcp-mux" && r.Carrier != "tcp-tls" && r.Carrier != "ws-mux" && r.Carrier != "wss" {
