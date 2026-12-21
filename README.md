@@ -19,7 +19,7 @@
 **Easy installation and panel-first configuration** — run on a Linux management workstation or server with SSH access to the fleet:
 
 ```bash
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.6/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.7/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The installer provisions the first Controller, Agent and probe, installs all four engines, and obtains the optional public panel certificate. Add subsequent servers in the web panel with a one-time enrollment code and run the installer with `--add-server` from the management host. Configure tunnels, multiple exit locations and service ports through the panel. Existing V4 installations can use `--upgrade` with their private fleet plan. See the [easy installation guide](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration).
