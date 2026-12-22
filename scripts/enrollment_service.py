@@ -22,6 +22,9 @@ import time
 SPEC = importlib.util.spec_from_file_location("setup_v4", pathlib.Path(__file__).with_name("setup-v4.py"))
 setup = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(setup)
+UPDATE_SPEC = importlib.util.spec_from_file_location("fleet_update", pathlib.Path(__file__).with_name("fleet_update.py"))
+fleet_update = importlib.util.module_from_spec(UPDATE_SPEC)
+UPDATE_SPEC.loader.exec_module(fleet_update)
 CONFIG = pathlib.Path("/etc/wildcontrol/enrollment-service.json")
 RUNTIME = pathlib.Path("/run/wildcontrol-enrollment")
 SOCKET = RUNTIME / "socket"
@@ -292,6 +295,21 @@ class Service:
 
     def dispatch(self, request):
         action = request.get("action")
+        if action == "update_status":
+            return 200, {"available": True, "job": fleet_update.status()}
+        if action == "update_check":
+            try:
+                return 200, fleet_update.check()
+            except Exception:
+                return 400, "Unable to check verified releases. Check network access or wait for the active update."
+        if action == "update_start":
+            with self.lock:
+                if any(j["state"] == "installing" for j in self.jobs):
+                    return 409, "An installation is already in progress."
+                try:
+                    return 202, fleet_update.launch(request.get("tag", ""))
+                except Exception:
+                    return 400, "Update could not start. Check the release and ensure no fleet operation is active."
         if action == "status":
             with self.lock:
                 return 200, {"available": True, "jobs": [dict(j) for j in self.jobs]}
@@ -308,6 +326,8 @@ class Service:
         except ValueError:
             return 400, "Invalid installation details."
         with self.lock:
+            if fleet_update.status()["state"] in fleet_update.ACTIVE:
+                return 409, "A fleet update is already in progress."
             if any(j["state"] == "installing" for j in self.jobs):
                 return 409, "An installation is already in progress."
             job = {"id": name, "state": "installing", "result": "", "started": int(time.time())}

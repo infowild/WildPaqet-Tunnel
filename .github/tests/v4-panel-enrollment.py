@@ -303,7 +303,8 @@ def verify_bundle(archive):
         cached = pathlib.Path(config["archives"][architecture])
         assert setup.archive_metadata(cached) == (architecture, digest)
         for file in (cached, cached.with_name(cached.name + ".sha256"), etc / "enrollment-service.json",
-                     binaries / "installer/setup-v4.py", binaries / "installer/enrollment_service.py"):
+                     binaries / "installer/setup-v4.py", binaries / "installer/enrollment_service.py",
+                     binaries / "installer/fleet_update.py"):
             assert file.stat().st_mode & 0o077 == 0
         assert ("systemctl", "enable", "--now", "wildcontrol-enrollment.service") in systemctl
         assert (units / "wildcontrol-enrollment.service").stat().st_mode & 0o777 == 0o644

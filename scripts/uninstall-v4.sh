@@ -29,6 +29,10 @@ done
 for tool in systemctl getent findmnt realpath; do
     command -v "$tool" >/dev/null || { echo "Missing required command: $tool" >&2; exit 2; }
 done
+if "$apply" && systemctl is-active --quiet wildcontrol-fleet-update.service; then
+    echo 'Wait for the active fleet update to finish before uninstalling.' >&2
+    exit 2
+fi
 
 units=(wildcontrol-enrollment wildcontrol-lb wildcontrol-vrrp wildcontrol-controller wildcontrol-agent wildcontrol-probe)
 accounts=(wildcontrol-controller wildcontrol-agent wildcontrol-probe)

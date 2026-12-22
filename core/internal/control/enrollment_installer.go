@@ -6,18 +6,28 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 )
 
 const installerSocket = "/run/wildcontrol-enrollment/socket"
+const fleetUpdateGate = "/etc/wildcontrol/fleet-update-active"
+
+func fleetUpdateInProgress(path string) bool {
+	info, err := os.Stat(path)
+	// The transient update service is limited to one hour. Ignore a stale
+	// marker after twice that limit, including an unexpected host shutdown.
+	return err == nil && time.Since(info.ModTime()) < 2*time.Hour
+}
 
 var (
 	installerHost        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
 	installerUser        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
 	installerID          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	installerFingerprint = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`)
+	installerReleaseTag  = regexp.MustCompile(`^core-v4\.[0-9]{1,5}\.[0-9]{1,5}(-rc\.[0-9]{1,5})?$`)
 )
 
 type installerRequest struct {
@@ -32,6 +42,7 @@ type installerRequest struct {
 	Password    string `json:"password,omitempty"`
 	PrivateKey  string `json:"private_key,omitempty"`
 	Passphrase  string `json:"passphrase,omitempty"`
+	Tag         string `json:"tag,omitempty"`
 }
 
 func (request installerRequest) validConnection() bool {
@@ -90,6 +101,10 @@ func relayInstaller(w http.ResponseWriter, request installerRequest) {
 			respond(w, map[string]any{"available": false, "jobs": []any{}})
 			return
 		}
+		if request.Action == "update_status" {
+			respond(w, map[string]any{"available": false})
+			return
+		}
 		http.Error(w, "panel installer unavailable on this Controller", http.StatusServiceUnavailable)
 		return
 	}
@@ -129,4 +144,30 @@ func (c *Controller) installServer(w http.ResponseWriter, r *http.Request) {
 	}
 	request.Action = "install"
 	relayInstaller(w, request)
+}
+
+func (c *Controller) updateStatus(w http.ResponseWriter, r *http.Request) {
+	relayInstaller(w, installerRequest{Action: "update_status"})
+}
+
+func (c *Controller) checkUpdate(w http.ResponseWriter, r *http.Request) {
+	var request struct{}
+	if !decode(w, r, &request) {
+		return
+	}
+	relayInstaller(w, installerRequest{Action: "update_check"})
+}
+
+func (c *Controller) startUpdate(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Tag string `json:"tag"`
+	}
+	if !decode(w, r, &request) {
+		return
+	}
+	if !installerReleaseTag.MatchString(request.Tag) {
+		http.Error(w, "invalid release tag", http.StatusBadRequest)
+		return
+	}
+	relayInstaller(w, installerRequest{Action: "update_start", Tag: request.Tag})
 }

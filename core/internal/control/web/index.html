@@ -180,7 +180,16 @@
 <section class="workspace-page" id="view-settings" data-page="settings" aria-label="Settings" hidden>
   <section class="panel"><h2>Refresh and display</h2><p class="section-description">Adjust how often the panel retrieves live telemetry. Manual refresh is always available while connected.</p>
     <div class="settings-grid"><label for="polling">Automatic refresh<select id="polling"><option value="2000">Every 2 seconds</option><option value="5000">Every 5 seconds</option><option value="10000">Every 10 seconds</option><option value="30000">Every 30 seconds</option><option value="60000">Every minute</option><option value="0">Paused</option></select></label><label for="theme">Appearance<select id="theme"><option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option></select></label></div><p>Panel and Controller version <strong id="settings-version">—</strong></p><p>Installed WildPaqet core versions are shown under Servers.</p>
-  </section><section class="panel"><h2>Session</h2><p class="section-description">Your admin token is held in memory for this browser session. Disconnect to clear your authenticated data. Server enrollment is available under Servers.</p><a href="#servers" class="text-link">Manage servers →</a></section>
+  </section>
+  <section class="panel">
+    <h2>Fleet updates</h2>
+    <p class="section-description">Check for a verified WildPaqet release and upgrade the installed fleet. Engine and Controller restarts may briefly interrupt connections.</p>
+    <p id="update-availability" class="notice" role="status">Connect to check update availability.</p>
+    <div class="actions"><button type="button" id="update-check" disabled>Check for updates</button><button type="button" id="update-start" class="primary" disabled>Upgrade fleet</button></div>
+    <p id="update-release" class="notice" role="status" hidden></p>
+    <p id="update-job" class="notice" role="status" hidden></p>
+  </section>
+  <section class="panel"><h2>Session</h2><p class="section-description">Your admin token is held in memory for this browser session. Disconnect to clear your authenticated data. Server enrollment is available under Servers.</p><a href="#servers" class="text-link">Manage servers →</a></section>
 </section>
 </main>
 </div>

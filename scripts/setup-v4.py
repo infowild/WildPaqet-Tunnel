@@ -1624,6 +1624,7 @@ def configure_panel_enrollment(plan, archives):
     members = {
         "scripts/setup-v4.py": installer / "setup-v4.py",
         "scripts/enrollment_service.py": installer / "enrollment_service.py",
+        "scripts/fleet_update.py": installer / "fleet_update.py",
         "deploy/systemd/wildcontrol-enrollment.service": pathlib.Path("/etc/systemd/system/wildcontrol-enrollment.service"),
     }
     cached = {}

@@ -48,6 +48,16 @@ authorization, browser credential clearing and verified archive caching.
 The security scans cover published advisories for the exact checked dependency
 versions. Real WAN acceptance and ongoing updates remain part of deployment.
 
+Panel fleet updates accept a V4 release tag only after an administrator checks
+the official published release list. The installer downloads from fixed GitHub
+repository paths and verifies the API asset digest, archive checksum and
+architecture manifest. Update state is root-private and the privileged worker
+runs as a bounded systemd transient service. A fleet-plan lock serializes
+installation and upgrade operations, and a root-owned maintenance marker blocks
+mutations on the initiating Controller during its update. The update worker
+reuses the verified fleet coordinator, including activation rollback and
+readiness checks.
+
 ## Executive summary
 
 The highest-priority actionable finding was the outdated Go HTTP/TLS stack and

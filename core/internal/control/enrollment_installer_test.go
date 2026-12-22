@@ -3,9 +3,32 @@ package control
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestFleetUpdateGate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gate")
+	if fleetUpdateInProgress(path) {
+		t.Fatal("absent gate blocks operations")
+	}
+	if err := os.WriteFile(path, []byte("updating"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !fleetUpdateInProgress(path) {
+		t.Fatal("active gate does not block operations")
+	}
+	stale := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(path, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if fleetUpdateInProgress(path) {
+		t.Fatal("stale update marker blocks operations")
+	}
+}
 
 func TestInstallerRequestValidation(t *testing.T) {
 	request := installerRequest{
@@ -52,6 +75,9 @@ func TestInstallerEndpointsRequireAdmin(t *testing.T) {
 		{http.MethodGet, "/v1/installations"},
 		{http.MethodPost, "/v1/installations"},
 		{http.MethodPost, "/v1/installations/host-key"},
+		{http.MethodGet, "/v1/updates"},
+		{http.MethodPost, "/v1/updates/check"},
+		{http.MethodPost, "/v1/updates"},
 	} {
 		for _, credential := range []string{"", agentToken} {
 			request := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader("{}"))
@@ -69,5 +95,12 @@ func TestInstallerEndpointsRequireAdmin(t *testing.T) {
 	controller.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest || strings.Contains(response.Body.String(), "sample-password") {
 		t.Fatalf("invalid request was accepted or its password reflected: %d", response.Code)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/updates", strings.NewReader("{\"tag\":\"https://invalid.example/bundle\"}"))
+	request.Header.Set("Authorization", "Bearer "+adminToken)
+	response = httptest.NewRecorder()
+	controller.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("untrusted update URL was accepted: %d", response.Code)
 	}
 }

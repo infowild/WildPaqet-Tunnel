@@ -339,6 +339,9 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/installations", c.adminOnly(c.installationStatus))
 	mux.HandleFunc("POST /v1/installations/host-key", c.adminOnly(c.installationHostKey))
 	mux.HandleFunc("POST /v1/installations", c.adminOnly(c.installServer))
+	mux.HandleFunc("GET /v1/updates", c.adminOnly(c.updateStatus))
+	mux.HandleFunc("POST /v1/updates/check", c.adminOnly(c.checkUpdate))
+	mux.HandleFunc("POST /v1/updates", c.adminOnly(c.startUpdate))
 	mux.HandleFunc("POST /v1/nodes/{id}/revoke", c.adminOnly(c.revokeNode))
 	mux.HandleFunc("POST /v1/nodes/{id}/profile", c.adminOnly(c.editNodeProfile))
 	mux.HandleFunc("POST /v1/nodes/{id}/remove", c.adminOnly(c.removeNode))
@@ -388,6 +391,11 @@ func (c *Controller) adminOnly(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r, c.admin) {
 			http.Error(w, "unauthorized", 401)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path != "/v1/updates" && r.URL.Path != "/v1/updates/check" &&
+			fleetUpdateInProgress(fleetUpdateGate) {
+			http.Error(w, "fleet update in progress; wait for completion", http.StatusConflict)
 			return
 		}
 		handler(w, r)

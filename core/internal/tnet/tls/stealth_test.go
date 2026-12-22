@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/flynn/noise"
 )
 
 // syncBuffer records the wire for a test that reads it from a different
@@ -245,14 +247,35 @@ func TestStealthWireHasNoProtocolMarkers(t *testing.T) {
 	}
 
 	raw := captured.Bytes()
-	wire := string(raw)
-	for _, marker := range []string{"wildpaqet", "WPQ", "h2", "http"} {
-		if strings.Contains(wire, marker) {
+	// NNpsk0 starts with a 32-byte ephemeral public key and a 16-byte
+	// authenticated empty payload, preceded by the two-byte frame length.
+	const firstMessageSize = 32 + 16
+	if len(raw) < 2+firstMessageSize {
+		t.Fatal("wire capture is missing the complete first Noise frame")
+	}
+	if size := int(binary.BigEndian.Uint16(raw[:2])); size != firstMessageSize {
+		t.Fatalf("first Noise frame size = %d, want %d", size, firstMessageSize)
+	}
+	psk, err := stealthPSK(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responder, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite: stealthSuite, Random: rand.Reader, Pattern: noise.HandshakeNN,
+		Prologue: []byte(stealthPrologue), PresharedKey: psk, PresharedKeyPlacement: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _, _, err := responder.ReadMessage(nil, raw[2:2+firstMessageSize])
+	if err != nil || len(payload) != 0 {
+		t.Fatalf("first Noise frame failed authentication or carried a payload: %v", err)
+	}
+	// Random ciphertext can contain short substrings such as "h2". Check
+	// complete plaintext identifiers and the authenticated wire framing.
+	for _, marker := range []string{"wildpaqet", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", "http/1.1"} {
+		if bytes.Contains(raw, []byte(marker)) {
 			t.Fatalf("client-to-server bytes contain the marker %q", marker)
 		}
-	}
-	// A TLS record header would start 0x16 0x03; the Noise handshake must not.
-	if len(raw) > 2 && raw[0] == 0x16 && raw[1] == 0x03 {
-		t.Fatal("the first bytes look like a TLS record header")
 	}
 }

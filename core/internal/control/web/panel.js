@@ -6,6 +6,7 @@ let removalPlans = [];
 let metricRevision = 0, metricSamples = [], rankingRevision = 0;
 let activePage = "", pollTimer = null;
 let installerAvailable = false, installerRunning = false, installerPoll = null;
+let updateAvailable = false, updateRunning = false, updateBusy = false, updatePoll = null, updateCandidate = "";
 const pages = {
   overview: ["Overview", "Monitor the health and activity of your network."],
   servers: ["Servers", "Enroll servers and review their resource usage and connectivity."],
@@ -58,6 +59,7 @@ function showPage(page, focus = false) {
     if (changed && connected) refreshMetrics();
   }
   if (page === "servers" && connected) refreshInstaller();
+  if (page === "settings" && connected) refreshUpdates();
 }
 function navigate(page, focus = true) {
   if (!Object.hasOwn(pages, page)) page = "overview";
@@ -475,6 +477,7 @@ async function refresh(force = false) {
       setConnection("connected", "Connected", `Updated ${new Date().toLocaleTimeString()}${$("polling").value === "0" ? " · paused" : ""}`);
       render(nodes, jobs,tunnels,groups,services,removals);
       if (activePage === "servers") refreshInstaller();
+      if (activePage === "settings") refreshUpdates();
       if(!wasConnected)$("page-title").focus({preventScroll:true});
       if (activePage === "monitoring") await refreshMetrics();
     } catch (err) {
@@ -502,6 +505,10 @@ function disconnect(message = true) {
   $("installer-availability").textContent = "Connect to check installer availability.";
   $("installer-fingerprints").textContent = "Compare the displayed fingerprint with your server provider or a previously trusted SSH host key.";
   $("installer-submit").disabled = true;
+  updateAvailable = false; updateRunning = false; updateBusy = false; updatePoll = null; updateCandidate = "";
+  $("update-availability").textContent = "Connect to check update availability.";
+  for (const id of ["update-release", "update-job"]) { $(id).textContent = ""; $(id).hidden = true; }
+  updateButtons();
   for (const id of ["inventory","jobs","removals","ranking","resources","tunnels","services","routes","route-health","entry-groups","entry-group-candidates","enrollment","quick-entry","quick-exit","service-entry","service-exits","entry","exit","route-node","route-candidates"]) $(id).replaceChildren();
   for (const form of document.querySelectorAll(".workspace-page form")) { form.reset(); formFeedback(form, ""); }
   updateInstallerAuth();
@@ -871,6 +878,79 @@ async function refreshInstaller() {
     if (generation === current) $("installer-submit").disabled = !installerAvailable || installerRunning || !!$("installer-form").dataset.submitting;
   }
 }
+function updateButtons() {
+  $("update-check").disabled = !updateAvailable || updateRunning || updateBusy;
+  $("update-start").disabled = !updateAvailable || updateRunning || updateBusy || !updateCandidate;
+}
+function displayUpdateJob(job) {
+  updateRunning = ["queued", "downloading", "upgrading"].includes(job?.state);
+  const message = $("update-job");
+  message.hidden = !job || job.state === "idle";
+  message.textContent = message.hidden ? "" : `${job.tag} · ${job.state}${job.result ? " · " + job.result : ""}`;
+  if (job?.state === "succeeded" && updateCandidate === job.tag) {
+    updateCandidate = "";
+    $("update-release").textContent = "Fleet update completed. Check for the next release.";
+  }
+  updateButtons();
+}
+async function refreshUpdates() {
+  if (!connected || updatePoll) return;
+  const current = generation, request = {};
+  updatePoll = request;
+  try {
+    const result = await api("/v1/updates", token);
+    if (generation !== current) return;
+    updateAvailable = result.available;
+    $("update-availability").textContent = updateAvailable
+      ? "Fleet updater ready on this Controller."
+      : "Fleet updater unavailable. Enable it on the original fleet management host.";
+    if (updateAvailable) displayUpdateJob(result.job);
+  } catch {
+    if (generation !== current) return;
+    updateAvailable = false;
+    $("update-availability").textContent = "Could not reach the fleet updater.";
+  } finally {
+    if (updatePoll === request) updatePoll = null;
+    if (generation === current) updateButtons();
+  }
+}
+$("update-check").addEventListener("click", async () => {
+  if (!token || !connected || !updateAvailable || updateBusy || updateRunning) return;
+  const current = generation;
+  updateBusy = true; updateCandidate = ""; updateButtons();
+  const message = $("update-release");
+  message.hidden = false; message.textContent = "Checking published releases…";
+  try {
+    const result = await api("/v1/updates/check", token, {});
+    if (generation !== current) return;
+    updateCandidate = result.latest || "";
+    message.textContent = updateCandidate
+      ? `Installed ${result.current} · Available ${updateCandidate}`
+      : `${result.current} is up to date.`;
+  } catch (error) {
+    if (generation === current) message.textContent = error.message;
+  } finally {
+    if (generation === current) { updateBusy = false; updateButtons(); }
+  }
+});
+$("update-start").addEventListener("click", async () => {
+  if (!token || !connected || !updateAvailable || updateBusy || updateRunning || !updateCandidate) return;
+  const current = generation, tag = updateCandidate;
+  if (!await confirmAction(`Upgrade the entire fleet to ${tag}? Engine restarts may briefly interrupt active connections.`)) return;
+  if (generation !== current || !connected || updateBusy || updateRunning || tag !== updateCandidate) return;
+  updateBusy = true; updateButtons();
+  try {
+    const result = await api("/v1/updates", token, {tag});
+    if (generation === current) displayUpdateJob(result.job);
+  } catch (error) {
+    if (generation === current) {
+      $("update-release").hidden = false;
+      $("update-release").textContent = error.message;
+    }
+  } finally {
+    if (generation === current) { updateBusy = false; updateButtons(); refreshUpdates(); }
+  }
+});
 $("installer-scan").addEventListener("click", async () => {
   if (!token || !connected || !installerAvailable) return;
   const form = $("installer-form"), current = generation;
