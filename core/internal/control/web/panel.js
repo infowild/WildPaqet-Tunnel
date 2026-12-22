@@ -866,7 +866,7 @@ async function refreshInstaller() {
     for (const job of result.jobs) {
       const line = document.createElement("p");
       line.className = "notice";
-      line.textContent = `${job.id} · ${job.state}${job.result ? " · " + job.result : ""}`;
+      line.textContent = `${job.id} · ${job.state}${job.category ? " · " + job.category.replaceAll("_", " ") : ""}${job.result ? " · " + job.result : ""}`;
       list.append(line);
     }
   } catch {

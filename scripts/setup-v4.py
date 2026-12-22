@@ -42,6 +42,7 @@ SSH_FLAGS = (
 )
 MANAGED_SSH = re.compile(r"wp-managed-[0-9a-f]{24}")
 MANAGED_SSH_DIR = ETC / "ssh"
+CAPTURE_SSH_ERRORS = False
 RUNTIME_PACKAGES = (
     "python3",
     "ca-certificates",
@@ -63,13 +64,15 @@ APT_OPTIONS = (
 
 
 def run(*args, capture=False, env=None, quiet=False):
+    capture_ssh = CAPTURE_SSH_ERRORS and args[0] in ("ssh", "scp")
     result = subprocess.run(
         list(map(str, args)),
         check=True,
         text=True,
         stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if quiet else None,
-        env=env,
+        stderr=subprocess.PIPE if quiet or capture_ssh else None,
+        errors="replace" if capture_ssh else None,
+        env=dict(env if env is not None else os.environ, LC_ALL="C") if capture_ssh else env,
     )
     return result.stdout.strip() if capture else None
 
@@ -1293,6 +1296,9 @@ def ensure_ssh_access(hosts):
     require_commands("ssh", "ssh-keygen", "ssh-copy-id")
     for node in hosts:
         target = ssh_target(node["ssh"])
+        if CAPTURE_SSH_ERRORS and MANAGED_SSH.fullmatch(target):
+            run("ssh", *ssh_flags(target), target, "true")
+            continue
         if (
             subprocess.run(
                 ["ssh", *ssh_flags(target), target, "true"],
@@ -1768,10 +1774,17 @@ WantedBy=multi-user.target
     if not unit_path.exists():
         # Test forwarding before installing a persistent process. SSH host keys
         # are checked, and any wildcard/GatewayPorts exposure aborts the setup.
-        with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as link:
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            args, stdout=subprocess.DEVNULL, stderr=errors if CAPTURE_SSH_ERRORS else subprocess.DEVNULL,
+            env=dict(os.environ, LC_ALL="C") if CAPTURE_SSH_ERRORS else None,
+        ) as link:
+            def link_ready():
+                if link.poll() is not None:
+                    errors.seek(0)
+                    raise subprocess.CalledProcessError(link.returncode, args, stderr=errors.read(8192))
+                return check_loopback_relay(target, relay) and management_health(target, url, ca, relay)
             try:
-                wait_for(lambda: check_loopback_relay(target, relay) and management_health(target, url, ca, relay),
-                         "verified loopback management link", 35)
+                wait_for(link_ready, "verified loopback management link", 35)
             finally:
                 link.terminate()
                 link.wait(timeout=10)

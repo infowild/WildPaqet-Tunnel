@@ -33,6 +33,89 @@ KEY_TYPES = {"ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa
 FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 
 
+class SSHFailure(ValueError):
+    """A bounded diagnostic safe to return to the panel, including on retries."""
+
+    def __init__(self, category, phase, message):
+        super().__init__(message)
+        self.category = category
+        self.phase = phase
+
+    def diagnostic(self):
+        phase = self.phase.replace("_", " ").capitalize()
+        return {"category": self.category, "phase": self.phase, "result": f"{phase}: {self}"}
+
+
+def ssh_failure(phase, stderr, returncode, auth="key"):
+    # Remote banners and command output can contain arbitrary text. Recognize
+    # OpenSSH errors without returning any raw output, paths or credentials.
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    error = (stderr or "").lower()
+    network_errors = (
+        (("could not resolve hostname", "getaddrinfo", "name or service not known", "temporary failure in name resolution"), "DNS resolution failed."),
+        (("connection refused",), "TCP connection refused by the SSH endpoint."),
+        (("connection timed out", "operation timed out", "connection timeout", "timed out during banner exchange"), "SSH connection timed out."),
+        (("no route to host", "network is unreachable", "host is unreachable"), "SSH host or network is unreachable."),
+        (("connection reset", "connection closed", "broken pipe"), "SSH connection was reset or closed."),
+    )
+    if phase == "host_key_scan" and "host key verification failed" in error:
+        return SSHFailure("host_key", phase, "SSH responded, but no supported host key could be read.")
+    if any(message in error for message in ("host key verification failed", "remote host identification has changed", "offending ", "no matching host key type found")):
+        return SSHFailure("fingerprint", phase, "SSH host key verification failed. Verify the server fingerprint and host key algorithm.")
+    if any(message in error for message in ("incorrect passphrase", "bad passphrase", "incorrect password supplied to decrypt private key")):
+        return SSHFailure("private_key", phase, "The private key could not be decrypted with the supplied passphrase.")
+    if any(message in error for message in ("load key", "error in libcrypto", "invalid format", "bad permissions", "no mutual signature algorithm")):
+        return SSHFailure("private_key", phase, "SSH could not load or use the private key. Check its format, passphrase and supported algorithm.")
+    if (returncode == 255 or "permission denied (" in error) and any(message in error for message in ("permission denied", "authentication failed", "no supported authentication methods", "no authentication methods available", "too many authentication failures")):
+        if auth == "password":
+            return SSHFailure("password", phase, "SSH password authentication was rejected. Check the username, password and server password authentication policy.")
+        return SSHFailure("public_key", phase, "SSH public-key authentication was rejected. Check the authorized key and server public-key authentication policy.")
+    if any(message in error for message in ("remote port forwarding failed", "administratively prohibited", "remote forward failure")):
+        return SSHFailure("ssh_forwarding", phase, "SSH remote port forwarding failed. Check the server forwarding policy and requested listener.")
+    for patterns, message in network_errors:
+        if any(pattern in error for pattern in patterns):
+            return SSHFailure("network", phase, message)
+    if any(message in error for message in ("no matching", "protocol mismatch", "invalid ssh", "kex_exchange_identification", "banner exchange")):
+        return SSHFailure("ssh_protocol", phase, "SSH protocol negotiation failed. Check the SSH service and supported algorithms.")
+    if phase == "management_link" and returncode == 0:
+        return SSHFailure("ssh_forwarding", phase, "The SSH management connection exited before its forwarded listener became ready.")
+    return SSHFailure("ssh_command", phase, f"SSH command failed (exit {returncode}). Check the SSH server log for this stage.")
+
+
+def ssh_command(args, phase, timeout, *, capture_stdout=False, **kwargs):
+    env = dict(kwargs.pop("env", os.environ), LC_ALL="C")
+    try:
+        return subprocess.run(args, stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, errors="replace", env=env, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise SSHFailure("network", phase, "SSH operation timed out.") from None
+    except OSError:
+        raise SSHFailure("ssh_client", phase, "Unable to start the local SSH client.") from None
+
+
+def bootstrap_failure(result, phase, auth="key"):
+    # These exit codes belong to the fixed remote bootstrap/verification scripts.
+    if result.returncode == 4:
+        return SSHFailure("architecture", "preflight", "The remote Linux architecture has no matching release archive.")
+    if result.returncode == 40:
+        return SSHFailure("privilege", "preflight", "The SSH user requires root or non-interactive sudo access.")
+    if result.returncode == 41:
+        return SSHFailure("public_key_registration", phase, "The remote .ssh directory or authorized_keys file is unsafe or inaccessible.")
+    if result.returncode == 42:
+        return SSHFailure("public_key_registration", phase, "Could not create, secure or write the remote authorized_keys file.")
+    if result.returncode == 43:
+        return SSHFailure("public_key_registration", phase, "The exact management public key was not found in remote authorized_keys.")
+    return ssh_failure(phase, result.stderr, result.returncode, auth)
+
+
+def confirm_key_command(result, phase, marker, auth="key"):
+    if result.returncode != 0:
+        raise bootstrap_failure(result, phase, auth)
+    if marker not in result.stdout.splitlines():
+        raise SSHFailure("public_key_registration", phase, "The remote SSH command did not confirm the management key in authorized_keys.")
+
+
 def connection_fields(data):
     address = setup.host(data.get("host"))
     port = data.get("port")
@@ -68,10 +151,15 @@ def installation_fields(data):
 
 
 def scan_host_keys(address, port):
-    result = subprocess.run(
-        ["ssh-keyscan", "-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", str(port), address],
-        capture_output=True, timeout=9, check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["ssh-keyscan", "-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", str(port), address],
+            capture_output=True, timeout=7, check=False, env=dict(os.environ, LC_ALL="C"),
+        )
+    except subprocess.TimeoutExpired:
+        result = subprocess.CompletedProcess([], 1, b"", b"")
+    except OSError:
+        raise SSHFailure("ssh_client", "host_key_scan", "Unable to start ssh-keyscan.") from None
     keys = {}
     for line in result.stdout.splitlines():
         fields = line.decode("ascii", errors="ignore").split()
@@ -87,7 +175,21 @@ def scan_host_keys(address, port):
         fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
         keys[fingerprint] = (algorithm, encoded)
     if not keys:
-        raise ValueError("SSH host key unavailable")
+        reason = ssh_failure("host_key_scan", result.stderr, result.returncode)
+        if reason.category == "network":
+            raise reason
+        # ssh-keyscan often returns no diagnostic for an unreachable endpoint.
+        # Probe with strict verification and no identities or authentication.
+        probe = ssh_command(["ssh", "-F", "/dev/null", "-p", str(port), "-o", "BatchMode=yes",
+                             "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=yes",
+                             "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",
+                             "-o", "PreferredAuthentications=none", "-o", "PubkeyAuthentication=no",
+                             "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+                             address, "true"], "host_key_scan", 4)
+        reason = ssh_failure("host_key_scan", probe.stderr, probe.returncode)
+        if reason.category in ("network", "ssh_protocol", "host_key", "fingerprint", "ssh_client"):
+            raise reason
+        raise SSHFailure("host_key", "host_key_scan", "No supported SSH host key was returned by the endpoint.")
     return keys
 
 
@@ -115,7 +217,7 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
         raise ValueError("no supported installation architecture")
     # Check the target and privilege before authorizing a persistent key.
     preflight = (
-        'if [ "$(id -u)" -ne 0 ]; then sudo -n true || exit 4; fi; '
+        'if [ "$(id -u)" -ne 0 ]; then sudo -n true || exit 40; fi; '
         f'case "$(uname -sm)" in {allowed}) ;; *) exit 4 ;; esac; '
     )
     alias = "wp-managed-" + hashlib.sha256(f"{cluster}/{name}".encode()).hexdigest()[:24]
@@ -125,10 +227,10 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
     metadata = dict(id=name, tunnel_host=tunnel_host, host=address, port=port, user=user, fingerprint=fingerprint)
     record = directory / "identity.json"
     if record.exists() and setup.load(record) != metadata:
-        raise ValueError("existing managed SSH identity has different server details")
+        raise SSHFailure("identity", "host_key_scan", "Existing managed SSH identity belongs to different server details. Use the original details and verified fingerprint.")
     keys = scan_host_keys(address, port)
     if fingerprint not in keys:
-        raise ValueError("SSH host key does not match verified fingerprint")
+        raise SSHFailure("fingerprint", "host_key_scan", "SSH host key does not match the verified fingerprint.")
     algorithm, encoded = keys[fingerprint]
     key_host = address if port == 22 else f"[{address}]:{port}"
     known_hosts = directory / "known_hosts"
@@ -144,27 +246,46 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
         f"Host {alias}\n    HostName {address}\n    Port {port}\n    User {user}\n"
         f"    IdentityFile {key}\n    UserKnownHostsFile {known_hosts}\n"
         "    GlobalKnownHostsFile /dev/null\n    IdentitiesOnly yes\n    IdentityAgent none\n"
+        "    PreferredAuthentications publickey\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n"
         "    StrictHostKeyChecking yes\n    UpdateHostKeys no\n    ForwardAgent no\n"
         "    RequestTTY no\n    ServerAliveInterval 15\n    ServerAliveCountMax 3\n"
     )
     config.chmod(0o600)
     flags = setup.ssh_flags(alias)
-    existing = subprocess.run(["ssh", *flags, alias, preflight + "true"], timeout=20,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    public_key = setup.managed_ssh_authorization(alias)["key"] + "\n"
+    # Check the exact authorization line using a fresh, public-key-only,
+    # BatchMode SSH session. The same gate is used for new and resumed installs.
+    safe_path = (
+        'if [ -L "$HOME/.ssh" ] || [ -L "$HOME/.ssh/authorized_keys" ]; then exit 41; fi; '
+    )
+    verify_key = (
+        'test -f "$HOME/.ssh/authorized_keys" || exit 43; '
+        'IFS= read -r key || exit 43; '
+        'grep -Fxq -- "$key" "$HOME/.ssh/authorized_keys" || exit 43; '
+    )
+    verified_marker = "WILDCONTROL_KEY_VERIFIED"
+    registered_marker = "WILDCONTROL_KEY_REGISTERED"
+    verification = ["ssh", *flags, alias, "set -eu; " + preflight + safe_path + verify_key + f"printf '%s\\n' {verified_marker}"]
+    existing = ssh_command(verification, "key_verification", 20, input=public_key, capture_stdout=True)
     if existing.returncode == 0:
+        confirm_key_command(existing, "key_verification", verified_marker)
         return alias
-    if existing.returncode == 4:
-        existing.check_returncode()
+    failure = bootstrap_failure(existing, "key_verification")
+    if existing.returncode != 43 and failure.category != "public_key":
+        raise failure
     # Only the generated public management key crosses SSH stdin. The original
     # credential lives in anonymous memory and is inaccessible to the Controller.
     command = (
-        'set -eu; ' + preflight + 'umask 077; mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"; '
-        'test ! -L "$HOME/.ssh/authorized_keys"; touch "$HOME/.ssh/authorized_keys"; '
-        'chmod 600 "$HOME/.ssh/authorized_keys"; IFS= read -r key; '
+        'set -eu; ' + preflight + safe_path + 'umask 077; '
+        'mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" || exit 42; '
+        'if [ -e "$HOME/.ssh/authorized_keys" ] && [ ! -f "$HOME/.ssh/authorized_keys" ]; then exit 41; fi; '
+        'touch "$HOME/.ssh/authorized_keys" && chmod 600 "$HOME/.ssh/authorized_keys" || exit 42; '
+        'IFS= read -r key || exit 42; '
         'grep -Fxq -- "$key" "$HOME/.ssh/authorized_keys" || '
-        'printf "\\n%s\\n" "$key" >> "$HOME/.ssh/authorized_keys"'
+        'printf "\\n%s\\n" "$key" >> "$HOME/.ssh/authorized_keys" || exit 42; '
+        'grep -Fxq -- "$key" "$HOME/.ssh/authorized_keys" || exit 43; '
+        f"printf '%s\\n' {registered_marker}"
     )
-    public_key = setup.managed_ssh_authorization(alias)["key"] + "\n"
     with tempfile.TemporaryDirectory(dir=RUNTIME, prefix="bootstrap-") as tmp:
         askpass = pathlib.Path(tmp) / "askpass"
         askpass.write_text('#!/bin/sh\nexec /bin/cat "$WILDCONTROL_SECRET_FD"\n')
@@ -183,26 +304,39 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
                 args += ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
             else:
                 private, private_path = secret_fd(data["private_key"].rstrip() + "\n")
+                # Validate key decoding locally. OpenSSH can reject an offered
+                # public key without attempting to decrypt the private key, and
+                # some clients otherwise report incorrect passphrases as a
+                # generic authentication failure.
+                checked = ssh_command(["ssh-keygen", "-y", "-f", private_path], "private_key_validation", 15,
+                                      env=env, stdin=subprocess.DEVNULL)
+                if checked.returncode != 0:
+                    reason = ssh_failure("private_key_validation", checked.stderr, checked.returncode)
+                    if reason.category == "private_key":
+                        raise reason
+                    raise SSHFailure("private_key", "private_key_validation", "The supplied SSH private key could not be decoded. Check its format and passphrase.")
                 args += ["-o", "PreferredAuthentications=publickey", "-o", "IdentitiesOnly=yes", "-i", private_path]
-            subprocess.run([*args, address, command], input=public_key, text=True, env=env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=35)
+            registered = ssh_command([*args, address, command], "key_registration", 35,
+                                     input=public_key, env=env, capture_stdout=True)
+            confirm_key_command(registered, "key_registration", registered_marker, data["auth"])
         finally:
             os.close(secret)
             if private is not None:
                 os.close(private)
-    subprocess.run(["ssh", *flags, alias, "true"], check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    verified = ssh_command(verification, "key_verification", 20, input=public_key, capture_stdout=True)
+    confirm_key_command(verified, "key_verification", verified_marker)
     return alias
 
 
 RESULTS = {
     2: "Invalid server details, duplicate server or another enrollment in progress.",
-    3: "SSH authentication or host key verification failed. Check the trusted fingerprint and credentials.",
+    3: "Unable to prepare the local managed SSH identity.",
     4: "SSH privilege or architecture check failed, or a matching release archive is unavailable.",
     5: "Agent installation or heartbeat verification failed. Retry with the same server details.",
 }
 
 
-def install(data):
+def install(data, report=lambda failure: None):
     """Run in a separate process with a bounded lifetime and no credential logs."""
     config = setup.load(CONFIG)
     plan = pathlib.Path(config["plan"])
@@ -231,8 +365,9 @@ def install(data):
             return 4
         try:
             alias = bootstrap(data, cfg["cluster"], archives)
-        except subprocess.CalledProcessError as error:
-            return 4 if error.returncode == 4 else 3
+        except SSHFailure as failure:
+            report(failure)
+            return 4 if failure.category in ("privilege", "architecture") else 3
         except Exception:
             return 3
         finally:
@@ -241,6 +376,12 @@ def install(data):
         try:
             architecture = setup.ssh_architectures([{"id": name, "ssh": alias}])[name]
             archive = archives[architecture]
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 2:
+                report(SSHFailure("privilege", "preflight", "The SSH user requires root or non-interactive sudo access."))
+            else:
+                report(ssh_failure("preflight", error.stderr, error.returncode))
+            return 4
         except Exception:
             return 4
         try:
@@ -257,6 +398,12 @@ def install(data):
                 selection = pathlib.Path(tmp) / "selection.json"
                 setup.enrollment_prepare(plan, selection, code=code)
                 setup.enrollment_deploy(plan, selection, archive)
+        except subprocess.CalledProcessError as error:
+            command = pathlib.Path(error.cmd[0]).name
+            if command in ("ssh", "scp"):
+                phase = "management_link" if "-R" in error.cmd else "file_transfer" if command == "scp" else "agent_deployment"
+                report(ssh_failure(phase, error.stderr, error.returncode))
+            return 5
         except Exception:
             return 5
     return 0
@@ -271,13 +418,21 @@ class Service:
         process = None
         result = 5
         error = ""
+        diagnostic = {}
         try:
-            process = subprocess.Popen([sys.executable, "-I", "-B", __file__, "--install"], stdin=subprocess.PIPE,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            with process.stdin:
-                process.stdin.write(json.dumps(data).encode())
-            data.clear()
-            result = process.wait(timeout=1200)
+            # Use a private result file for classified messages only. The child
+            # and its remote commands keep ordinary stdout/stderr discarded.
+            with tempfile.TemporaryDirectory(dir=RUNTIME, prefix="result-") as tmp:
+                result_file = pathlib.Path(tmp) / "diagnostic.json"
+                process = subprocess.Popen([sys.executable, "-I", "-B", __file__, "--install", str(result_file)],
+                                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, start_new_session=True)
+                with process.stdin:
+                    process.stdin.write(json.dumps(data).encode())
+                data.clear()
+                result = process.wait(timeout=1200)
+                if result != 0 and result_file.is_file():
+                    diagnostic = setup.load(result_file)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
@@ -290,8 +445,10 @@ class Service:
         finally:
             data.clear()
             with self.lock:
+                job.update(diagnostic)
                 job.update(state="succeeded" if result == 0 else "failed",
-                           result="" if result == 0 else error or RESULTS.get(result, RESULTS[5]))
+                           result="Management public key registered and verified with non-interactive SSH. Agent installation verified."
+                           if result == 0 else error or diagnostic.get("result") or RESULTS.get(result, RESULTS[5]))
 
     def dispatch(self, request):
         action = request.get("action")
@@ -316,8 +473,10 @@ class Service:
         if action == "host_key":
             try:
                 keys = scan_host_keys(*connection_fields(request))
+            except SSHFailure as failure:
+                return 400, str(failure)
             except (ValueError, OSError, subprocess.SubprocessError):
-                return 400, "Unable to read SSH host keys."
+                return 400, "Invalid SSH endpoint or local SSH client unavailable."
             return 200, {"keys": [{"algorithm": key[0], "fingerprint": fp} for fp, key in keys.items()]}
         if action != "install":
             return 400, "Invalid installer action."
@@ -368,9 +527,12 @@ if __name__ == "__main__":
     os.umask(0o077)
     if CONFIG.is_symlink() or CONFIG.stat().st_uid != 0 or CONFIG.stat().st_mode & 0o077:
         sys.exit(2)
-    if sys.argv[1:] == ["--install"]:
+    if len(sys.argv) == 3 and sys.argv[1] == "--install":
         try:
-            sys.exit(install(json.load(sys.stdin)))
+            setup.CAPTURE_SSH_ERRORS = True
+            def report(failure):
+                setup.write(pathlib.Path(sys.argv[2]), failure.diagnostic())
+            sys.exit(install(json.load(sys.stdin), report))
         except Exception:
             sys.exit(2)
     Service().serve()

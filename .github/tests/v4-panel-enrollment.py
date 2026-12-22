@@ -72,6 +72,74 @@ class EnrollmentSecurity(unittest.TestCase):
         status, _ = service.dispatch(dict(request(), action="install"))
         self.assertEqual(status, 409)
 
+    def test_ssh_diagnostics_are_classified_and_safe(self):
+        cases = (
+            ("ssh: Could not resolve hostname example.invalid: Name or service not known", "key", "network"),
+            ("ssh: connect to host example.net port 22: Connection refused", "key", "network"),
+            ("ssh: connect to host example.net port 22: Connection timed out", "key", "network"),
+            ("Host key verification failed.", "key", "fingerprint"),
+            ("root@example.net: Permission denied (publickey,password).", "password", "password"),
+            ("root@example.net: Permission denied (publickey).", "key", "public_key"),
+            ('Load key "/proc/123/fd/4": incorrect passphrase supplied to decrypt private key', "key", "private_key"),
+        )
+        for stderr, auth, category in cases:
+            with self.subTest(category=category):
+                failure = enrollment.ssh_failure("key_registration", stderr + "\nsample-password", 255, auth)
+                self.assertEqual(failure.category, category)
+                self.assertNotIn("sample-password", json.dumps(failure.diagnostic()))
+                self.assertNotIn("/proc/123/fd/4", json.dumps(failure.diagnostic()))
+        failure = enrollment.ssh_failure("file_transfer", "Permission denied (publickey).\nscp: Connection closed", 1)
+        self.assertEqual(failure.category, "public_key")
+        failure = enrollment.ssh_failure("management_link", "Error: remote port forwarding failed for listen port 2222", 255)
+        self.assertEqual(failure.category, "ssh_forwarding")
+
+    def test_key_confirmation_requires_remote_acknowledgement(self):
+        result = subprocess.CompletedProcess([], 0, "", "")
+        with self.assertRaises(enrollment.SSHFailure) as failure:
+            enrollment.confirm_key_command(result, "key_verification", "WILDCONTROL_KEY_VERIFIED")
+        self.assertEqual(failure.exception.category, "public_key_registration")
+
+    def test_worker_reports_classified_failure(self):
+        service = enrollment.Service()
+        job = {"id": "test", "state": "installing", "result": ""}
+        failure = enrollment.SSHFailure("password", "key_registration", "SSH password authentication rejected.")
+        data = request()
+        popen = subprocess.Popen
+        def child(args, **kwargs):
+            code = "import json, pathlib, sys; json.load(sys.stdin); pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); sys.exit(3)"
+            return popen([sys.executable, "-c", code, args[-1], json.dumps(failure.diagnostic())], **kwargs)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(enrollment, "RUNTIME", pathlib.Path(tmp)), \
+                patch.object(enrollment.subprocess, "Popen", side_effect=child):
+            service.worker(data, job)
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["category"], "password")
+        self.assertEqual(job["phase"], "key_registration")
+        self.assertEqual(job["result"], failure.diagnostic()["result"])
+        self.assertEqual(data, {})
+        self.assertNotIn("sample-password", json.dumps(job))
+
+    def test_failed_key_verification_stops_installation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            config = root / "config.json"
+            config.write_text(json.dumps({"plan": str(root), "archives": {"linux/amd64": str(root / "bundle")}}))
+            failure = enrollment.SSHFailure("public_key", "key_verification", "Management key rejected.")
+            report = []
+            data = request()
+            with patch.object(enrollment, "CONFIG", config), \
+                    patch.object(enrollment.setup, "api_client", return_value=({"cluster": "test", "hosts": []}, lambda *args: [])), \
+                    patch.object(enrollment.setup, "archive_metadata", return_value=("linux/amd64", "digest")), \
+                    patch.object(enrollment, "bootstrap", side_effect=failure), \
+                    patch.object(enrollment.setup, "ssh_architectures") as architecture, \
+                    patch.object(enrollment.setup, "enrollment_prepare") as prepare, \
+                    patch.object(enrollment.setup, "enrollment_deploy") as deploy:
+                self.assertEqual(enrollment.install(data, report.append), 3)
+                architecture.assert_not_called()
+                prepare.assert_not_called()
+                deploy.assert_not_called()
+            self.assertEqual(report, [failure])
+            self.assertNotIn("password", data)
+
     def test_socket_peer_identity(self):
         context = multiprocessing.get_context("fork")
         for uid, expected in ((os.getuid(), True), (os.getuid() + 1, False)):
@@ -213,34 +281,83 @@ def ssh_lab(sshd):
             try:
                 enrollment.bootstrap(request(id="unsupported-arch", password=password, fingerprint=fingerprint),
                                      "test", ("linux/arm64",))
-            except subprocess.CalledProcessError as error:
-                assert error.returncode == 4
+            except enrollment.SSHFailure as error:
+                assert error.category == "architecture", error.diagnostic()
             else:
                 raise AssertionError("unsupported target architecture was accepted")
             assert (authorized / "authorized_keys").read_text() == original_keys
             print("Unsupported architecture rejected before management key authorization PASS")
-            for data in (
-                request(id="wrong-fingerprint", password=password),
-                request(id="wrong-password", fingerprint=fingerprint, password="invalid-password"),
+            for data, expected in (
+                (request(id="wrong-fingerprint", password=password), "fingerprint"),
+                (request(id="wrong-password", fingerprint=fingerprint, password="invalid-password"), "password"),
+                (request(id="invalid-key", auth="key", password="", private_key="invalid key", fingerprint=fingerprint), "private_key"),
+                (request(id="wrong-passphrase", auth="key", password="", private_key=user_key.read_text(),
+                         passphrase="wrong", fingerprint=fingerprint), "private_key"),
             ):
                 try:
                     enrollment.bootstrap(data, "test")
-                except (ValueError, subprocess.CalledProcessError):
-                    pass
+                except enrollment.SSHFailure as error:
+                    assert error.category == expected, error.diagnostic()
+                    print(data["id"], "classified as", expected, "PASS")
                 else:
                     raise AssertionError("incorrect SSH credentials were accepted")
+            assert (authorized / "authorized_keys").read_text() == original_keys
+            status, error = enrollment.Service().dispatch({"action": "host_key", "host": "127.0.0.1", "port": 22223})
+            assert status == 400 and "refused" in error.lower(), (status, error)
+            print("Unreachable SSH port classified as connection refused PASS")
+            keys_file = authorized / "authorized_keys"
+            saved_keys = authorized / "saved_keys"
+            keys_file.rename(saved_keys)
+            keys_file.symlink_to(saved_keys)
+            try:
+                enrollment.bootstrap(request(id="unsafe-key-file", password=password, fingerprint=fingerprint), "test")
+            except enrollment.SSHFailure as error:
+                assert error.category == "public_key_registration", error.diagnostic()
+                print("Unsafe authorized_keys rejected PASS")
+            else:
+                raise AssertionError("unsafe authorized_keys accepted")
+            finally:
+                keys_file.unlink()
+                saved_keys.rename(keys_file)
             for data in (
                 request(id="password-node", password=password, fingerprint=fingerprint),
                 request(id="key-node", auth="key", password="", private_key=user_key.read_text(),
                         passphrase=passphrase, fingerprint=fingerprint),
             ):
                 alias = enrollment.bootstrap(data, "test")
+                public_key = enrollment.setup.managed_ssh_authorization(alias)["key"]
+                assert public_key in keys_file.read_text().splitlines()
                 run("ssh", *enrollment.setup.ssh_flags(alias), alias, "true")
                 # Retrying with a bogus original password still works using the
                 # already authorized, pinned management identity.
                 retry = dict(data, auth="password", password="unused", private_key="", passphrase="")
                 assert enrollment.bootstrap(retry, "test") == alias
+                assert keys_file.read_text().splitlines().count(public_key) == 1
                 print(data["id"], "SSH authentication and dedicated key PASS")
+            # Registration can succeed while sshd disallows public-key login.
+            # Enrollment must still fail at the fresh non-interactive check.
+            server.terminate()
+            server.wait(timeout=10)
+            with cfg.open("a") as file:
+                file.write("PubkeyAuthentication no\n")
+            with server_log.open("ab") as log:
+                server = subprocess.Popen([str(sshd), "-D", "-e", "-f", str(cfg)], env=env,
+                                          stdout=subprocess.DEVNULL, stderr=log)
+            for _ in range(20):
+                try:
+                    enrollment.scan_host_keys("127.0.0.1", 22222)
+                    break
+                except enrollment.SSHFailure:
+                    time.sleep(0.25)
+            else:
+                raise RuntimeError("test SSH listener unavailable after restart")
+            try:
+                enrollment.bootstrap(request(id="disabled-public-key", password=password, fingerprint=fingerprint), "test")
+            except enrollment.SSHFailure as error:
+                assert error.category == "public_key" and error.phase == "key_verification", error.diagnostic()
+                print("Registered key rejected by sshd, blocking deployment PASS")
+            else:
+                raise AssertionError("deployment allowed with public-key login disabled")
             for path in enrollment.setup.MANAGED_SSH_DIR.rglob("*"):
                 if path.is_file():
                     assert path.stat().st_mode & 0o077 == 0
