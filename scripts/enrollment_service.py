@@ -562,7 +562,7 @@ def cleanup_details(plan, cfg, api, name):
 
 def remote_cleanup(record, action, config):
     target = record["ssh"]
-    flags = setup.ssh_flags(target)
+    flags = (*setup.ssh_flags(target), "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3")
     request = {key: record[key] for key in ("id", "authorization", "agent_digest", "probe_digest", "ca_digest")}
     request["uploads"] = record.get("uploads", [])
     request["action"] = action
@@ -574,7 +574,12 @@ def remote_cleanup(record, action, config):
             if not member.isfile() or member.size > 128 * 1024:
                 raise ValueError("invalid verified uninstaller")
             request["uninstaller"] = base64.b64encode(package.extractfile(member).read()).decode()
-    remote = setup.run("ssh", *flags, target, "mktemp -d /tmp/wild-v4-XXXXXXXX", capture=True)
+    try:
+        remote = setup.run("ssh", *flags, target, "mktemp -d /tmp/wild-v4-XXXXXXXX", capture=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise SSHFailure("network", "server_cleanup", "SSH timed out while preparing the remote cleanup directory.") from None
+    except subprocess.CalledProcessError as error:
+        raise ssh_failure("server_cleanup", error.stderr, error.returncode) from None
     if not re.fullmatch(r"/tmp/wild-v4-[A-Za-z0-9]{8}", remote):
         raise ValueError("unexpected remote cleanup directory")
     result = None
@@ -631,6 +636,31 @@ def remove_management_link(name):
         setup.run("systemctl", "daemon-reload")
 
 
+def verify_replaced_enrollment(plan, cfg, api, record, config):
+    """Recover an abandoned profile when its original SSH target is now an active leaf."""
+    name = record["id"]
+    # This recovery has no remote artifacts of its own to remove. An old
+    # dedicated SSH identity or recorded upload must still be cleaned normally.
+    if record["alias"] or record["authorization"] or record["remove_key"] or record.get("uploads"):
+        return False
+    if any(node["id"] == name for node in cfg["hosts"]):
+        return False
+    nodes = api("/v1/nodes")
+    if any(node["id"] == name for node in nodes):
+        return False
+    online = {node["id"] for node in nodes if node.get("online")}
+    matches = [node for node in cfg["hosts"] if node["id"] in online and
+               set(node["roles"]) <= {"agent", "probe"} and setup.ssh_target(node["ssh"]) == record["ssh"]]
+    if len(matches) != 1:
+        return False
+    owner = cleanup_details(plan, cfg, api, matches[0]["id"])
+    # Verify the current installation using the active node's private profile
+    # over exactly the SSH target of the abandoned record.
+    owner["ssh"] = record["ssh"]
+    remote_cleanup(owner, "verify", config)
+    return True
+
+
 def remove_server(data, report=lambda failure: None):
     config = setup.load(CONFIG)
     plan = pathlib.Path(config["plan"])
@@ -667,7 +697,12 @@ def remove_server(data, report=lambda failure: None):
                 setup.write(journal, record)
             if record["phase"] == "planned":
                 if record["uninstall"] or record.get("uploads"):
-                    remote_cleanup(record, "inspect", config)
+                    try:
+                        remote_cleanup(record, "inspect", config)
+                    except SSHFailure as failure:
+                        if failure.category != "cleanup_identity" or not verify_replaced_enrollment(plan, cfg, api, record, config):
+                            raise
+                        record["uninstall"] = False
                 elif record["remove_key"]:
                     remote_cleanup(record, "check_key", config)
                 api(f"/v1/nodes/{name}/cleanup/begin", {})
@@ -702,7 +737,19 @@ def remove_server(data, report=lambda failure: None):
         report(failure)
     except urllib.error.HTTPError as error:
         if error.code == 409:
-            report(SSHFailure("cleanup_dependency", "server_cleanup", "Remove the server's tunnels, services, listeners and pending operations before cleanup."))
+            reason = error.read(1024).decode("utf-8", errors="replace").strip()
+            known_reasons = {
+                "wait for a fresh server report before deleting it",
+                "delete all managed instances and listeners on this server first",
+                "delete the server's paired tunnels first",
+                "delete the server's entry group first",
+                "delete the server's services first",
+                "delete the server's service candidates first",
+                "wait for pending operations and delete dependent resources first",
+                "no pending server cleanup",
+            }
+            message = reason.capitalize() + "." if reason in known_reasons else "Remove the server's tunnels, services, listeners and pending operations before cleanup."
+            report(SSHFailure("cleanup_dependency", "server_cleanup", message))
         else:
             report(SSHFailure("cleanup_controller", "server_cleanup", f"Controller rejected cleanup (HTTP {error.code}). Retry the same server cleanup."))
     except Exception:

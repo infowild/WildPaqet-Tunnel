@@ -36,7 +36,7 @@ On a Linux management workstation or server that can connect to the target
 servers over SSH, run:
 
 ```sh
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.11/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.12/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The wizard asks for the first server's IP or DNS name, SSH login, node name,
@@ -59,7 +59,7 @@ listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
 directory as the single script argument to install a different fleet. Downloads
 show progress, have connection and low-speed timeouts, and resume from the
-private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.11` (or the directory set by
+private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.12` (or the directory set by
 `WILDPAQET_DOWNLOAD_CACHE`). Set `WILDPAQET_IPV4_ONLY=1` to restrict the
 installer's downloads to IPv4.
 
@@ -112,6 +112,13 @@ interrupted registrations can be removed from the installation jobs list. An
 interrupted cleanup retains a private recovery record for retry, including the
 option to supply the original verified SSH credentials if key login fails.
 Emergency node revocation remains available for immediate credential disabling.
+After revocation, remove any dependent listeners and select **Remove surviving
+instance** in Tunnels if the surviving Agent still reports the orphaned tunnel.
+Retry server cleanup after the surviving Agent reports that the instance is gone.
+An abandoned profile with no dedicated SSH key or leftover upload can also be
+removed if its original SSH target now hosts a different online Fleet node,
+after verifying that node's private deployment identity. Its active services
+are preserved.
 
 Fleet installation and upgrade enable this service automatically when they run
 on the original Controller host. For a manually upgraded Controller, enable it

@@ -5,7 +5,7 @@ let availableNodes = [];
 let removalPlans = [];
 let metricRevision = 0, metricSamples = [], rankingRevision = 0;
 let activePage = "", pollTimer = null;
-let installerAvailable = false, installerRunning = false, installerPoll = null;
+let installerAvailable = false, installerRunning = false, installerPoll = null, installerJobsSignature = "";
 let updateAvailable = false, updateRunning = false, updateBusy = false, updatePoll = null, updateCandidate = "";
 const pages = {
   overview: ["Overview", "Monitor the health and activity of your network."],
@@ -417,6 +417,10 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
     if(!t.current_job&&t.state==="active")actionButton(actions,"Stop",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"stop"},`Stop both ends of ${t.id}?`));
     if(!t.current_job&&t.state==="stopped")actionButton(actions,"Start",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"start"},`Start and verify ${t.id}?`));
     if(t.state!=="unmanaged")actionButton(actions,"Delete",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"remove"},`Delete ${t.id} on both servers? Associated routes will be updated. Listeners with no remaining candidates and their settings will be deleted. An active operation may need to finish first.`),true);
+    else {
+      if (nodes.some(node => node.online && [t.entry,t.exit].includes(node.id) && node.instances?.some(instance => instance.id === t.id && instance.managed))) actionButton(actions,"Remove surviving instance",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"cleanup-peer"},`Remove the remaining managed instance of ${t.id} on its surviving peer? Then retry server cleanup.`),true);
+      actionButton(actions,"Server cleanup",()=>{navigate("servers");notice(`Retry cleanup for the revoked server associated with ${t.id}. The surviving peer must report that the tunnel and its listeners are gone.`);});
+    }
   }
   if(!tunnels.length)emptyRow(rows,11,"No managed deployments.");
   const routeRows=$("routes"),healthRows=$("route-health");routeRows.replaceChildren();healthRows.replaceChildren();for(const node of nodes)for(const route of node.routes||[]){const row=routeRows.insertRow();for(const value of [node.id,route.id,route.spec?.listen||"—",route.active||"—",route.previous||"—",route.reason])cell(row,value);const actions=row.insertCell();actions.className="actions";const pendingRemoval=removals.some(p=>p.routes.some(r=>r.node===node.id&&r.id===route.id));const group=groups.find(g=>g.id===route.id&&g.members.includes(node.id));if(pendingRemoval){actionButton(actions,"View deletion",()=>navigate("operations"));}else{if(route.spec)actionButton(actions,"Edit",()=>editRoute(route.spec));const baseline=tunnels.find(t=>t.id===route.active&&!t.deleting&&!t.advanced&&t.settings);if(route.spec?.optimize&&baseline)actionButton(actions,"Pool trial",()=>{if(baseline.settings.auto_setup){editQuickTunnel(baseline,route.id);return;}editTunnel(baseline);$("tunnel-form").elements.trial_route.value=route.id;$("tunnel-form").elements.trial_baseline.value=baseline.id;notice("Choose spare ports and probe credentials. The controller will select a candidate pool size from recent measurements.");});if(group)actionButton(actions,"Manage HA",()=>navigate("failover"));else actionButton(actions,"Delete port",()=>perform(`/v1/routes/${encodeURIComponent(route.id)}/remove`,{node:node.id},`Delete public listener ${route.id}? If it belongs to a multi-location service, the service-owned tunnel pairs will also be removed.`),true);}
@@ -500,7 +504,7 @@ $("login").addEventListener("submit", async event => {
 function disconnect(message = true) {
   generation++; rankingRevision++; token = ""; connected = false; refreshTask = null; tunnelInventory = []; availableNodes = []; removalPlans=[];
   setConnection("disconnected", "Disconnected", "Connect to start");
-  installerAvailable = false; installerRunning = false; installerPoll = null;
+  installerAvailable = false; installerRunning = false; installerPoll = null; installerJobsSignature = "";
   $("installer-jobs").replaceChildren();
   $("installer-availability").textContent = "Connect to check installer availability.";
   $("installer-fingerprints").textContent = "Compare the displayed fingerprint with your server provider or a previously trusted SSH host key.";
@@ -874,28 +878,43 @@ async function refreshInstaller() {
     if (generation !== current) return;
     installerAvailable = result.available;
     installerRunning = result.jobs.some(job => ["installing", "removing"].includes(job.state));
-    $("installer-availability").textContent = installerAvailable
-      ? "Installer ready on this Controller."
+    const availability = installerAvailable
+      ? (installerRunning ? "A server operation is in progress. Other installation and cleanup actions will become available when it finishes." : "Installer ready on this Controller.")
       : "Panel installer unavailable. Enable it on the original fleet management host.";
+    if ($("installer-availability").textContent !== availability) $("installer-availability").textContent = availability;
     const list = $("installer-jobs");
-    list.replaceChildren();
     const jobs = [...result.jobs];
     for (const ticket of pending) {
       if (!jobs.some(job => job.id === ticket.id)) jobs.push({id: ticket.id, state: "unfinished", result: "Unused enrollment code."});
     }
-    for (const job of jobs) {
-      const line = document.createElement("p");
-      line.className = "notice";
-      line.textContent = `${job.id} · ${job.state}${job.category ? " · " + job.category.replaceAll("_", " ") : ""}${job.result ? " · " + job.result : ""}`;
-      if (installerAvailable && ["failed", "unfinished", "cleanup_pending"].includes(job.state) && (job.action === "remove" || !job.registered)) {
-        const button = actionButton(line, job.action === "remove" ? "Retry cleanup" : "Remove unfinished enrollment", () => removeManagedServer(job.id), true);
-        button.disabled = installerRunning;
+    const signature = JSON.stringify([installerAvailable, installerRunning, jobs]);
+    if (signature !== installerJobsSignature) {
+      installerJobsSignature = signature;
+      const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.cleanupId : null;
+      list.replaceChildren();
+      for (const job of jobs) {
+        const line = document.createElement("div"), title = document.createElement("strong"), detail = document.createElement("p");
+        line.className = "installer-job";
+        line.dataset.state = job.state;
+        title.textContent = `${job.id} · ${job.state.replaceAll("_", " ")}`;
+        detail.textContent = [job.category?.replaceAll("_", " "), job.result].filter(Boolean).join(" · ");
+        detail.hidden = !detail.textContent;
+        line.append(title, detail);
+        if (installerAvailable && ["failed", "unfinished", "cleanup_pending"].includes(job.state) && (job.action === "remove" || !job.registered)) {
+          const button = actionButton(line, job.action === "remove" ? "Retry cleanup" : "Remove unfinished enrollment", () => removeManagedServer(job.id), true);
+          button.dataset.cleanupId = job.id;
+          button.disabled = installerRunning;
+          if (installerRunning) button.title = "Wait for the current server operation to finish.";
+        }
+        list.append(line);
       }
-      list.append(line);
+      if (focusedId) Array.from(list.querySelectorAll("button")).find(button => button.dataset.cleanupId === focusedId && !button.disabled)?.focus({preventScroll: true});
     }
   } catch {
     if (generation !== current) return;
     installerAvailable = false;
+    installerJobsSignature = "";
+    for (const button of $("installer-jobs").querySelectorAll("button")) button.disabled = true;
     $("installer-availability").textContent = "Could not reach the panel installer.";
   } finally {
     if (installerPoll === request) installerPoll = null;

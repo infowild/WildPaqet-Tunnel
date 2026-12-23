@@ -298,6 +298,55 @@ class EnrollmentSecurity(unittest.TestCase):
             self.assertEqual(actions, ["inspect", "uninstall", "uninstall"])
             self.assertEqual(calls, [f"/v1/nodes/{name}/cleanup/begin", f"/v1/nodes/{name}/cleanup/finish"])
 
+    def test_cleanup_abandoned_profile_at_active_node_address(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            plan = root / "plan"
+            (plan / "ca").mkdir(parents=True)
+            (plan / "ca/ca.crt").write_text("test-ca")
+            host = {"id": "active", "ssh": "root@127.0.0.1", "roles": ["agent", "probe"]}
+            fleet = {"cluster": "test", "hosts": [host]}
+            profile = plan / "active"
+            profile.mkdir()
+            enrollment.setup.write(profile / "agent.json", {"id": "active", "token": "active-token"})
+            pending = plan / ".onboarding/old"
+            (pending / "profile").mkdir(parents=True)
+            enrollment.setup.write(pending / "join.json", {"node": dict(host, id="old"), "address": "127.0.0.1"})
+            enrollment.setup.write(pending / "profile/agent.json", {"id": "old", "token": "old-token"})
+            config = root / "config.json"
+            enrollment.setup.write(config, {"plan": str(plan), "archives": {}})
+            enrollment.setup.write(plan / "fleet.json", fleet)
+            actions = []
+            def api(path, payload=None):
+                return [{"id": "active", "online": True}] if path == "/v1/nodes" else {}
+            def remove_tree(path):
+                if path.exists():
+                    shutil.rmtree(path)
+            def remote(record, action, config):
+                actions.append((record["id"], action))
+                if action == "inspect":
+                    raise enrollment.SSHFailure("cleanup_identity", "server_cleanup", "Different installation")
+                self.assertEqual(record["id"], "active")
+                self.assertEqual(action, "verify")
+                self.assertEqual(record["agent_digest"], enrollment.hashlib.sha256(b"active-token").hexdigest())
+            with patch.object(enrollment, "CONFIG", config), patch.object(enrollment.setup, "MANAGED_SSH_DIR", root / "managed"), \
+                    patch.object(enrollment.setup, "api_client", side_effect=lambda p: (enrollment.setup.load(p / "fleet.json"), api)), \
+                    patch.object(enrollment, "private_directory", side_effect=lambda p: p.mkdir(parents=True, exist_ok=True)), \
+                    patch.object(enrollment, "protected_tree", side_effect=remove_tree), \
+                    patch.object(enrollment, "remote_cleanup", side_effect=remote), patch.object(enrollment, "remove_management_link"):
+                self.assertEqual(enrollment.remove_server({"id": "old"}), 0)
+            self.assertEqual(actions, [("old", "inspect"), ("active", "verify")])
+            self.assertFalse(pending.exists())
+            self.assertTrue((profile / "agent.json").exists())
+            self.assertEqual(enrollment.setup.load(plan / "fleet.json")["hosts"], [host])
+
+    def test_replaced_enrollment_does_not_discard_managed_ssh_key(self):
+        record = {"id": "old", "ssh": "root@127.0.0.1", "alias": "wp-managed-" + "a" * 24,
+                  "authorization": {"user": "root", "key": "fixture"}, "remove_key": True, "uploads": []}
+        with patch.object(enrollment, "remote_cleanup") as remote:
+            self.assertFalse(enrollment.verify_replaced_enrollment(pathlib.Path("unused"), {}, None, record, {}))
+            remote.assert_not_called()
+
     def test_bulk_upload_failure_uses_verified_pull_and_chunked_profile(self):
         setup = enrollment.setup
         target = "wp-managed-" + "a" * 24

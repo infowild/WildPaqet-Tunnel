@@ -151,6 +151,11 @@ input[type=checkbox] { width: 20px; height: 20px; margin: 0; flex: 0 0 20px; acc
 .editor button[type=submit] { min-width: min(100%, 174px); }
 .section-description { margin-bottom: 1rem; }
 .notice { color: var(--muted); font-size: .85rem; margin: .65rem 0 0; overflow-wrap: anywhere; }
+.installer-job { display: grid; justify-items: start; gap: .35rem; margin-top: .75rem; padding: .75rem; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; min-width: 0; }
+.installer-job strong { font-size: .9rem; }
+.installer-job p { color: var(--muted); font-size: .85rem; }
+.installer-job[data-state="failed"] strong { color: var(--danger); }
+.installer-job[data-state="removing"] strong, .installer-job[data-state="installing"] strong { color: var(--warning); }
 .form-feedback { grid-column: 1 / -1; flex: 1 1 100%; padding: .7rem .85rem; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 6px; color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
 .form-feedback[data-kind="error"] { border-left-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 details { border: 1px solid var(--border); background: var(--field); padding: 0 .85rem; border-radius: 9px; margin-bottom: 1rem; min-width: 0; }

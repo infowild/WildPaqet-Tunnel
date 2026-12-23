@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-tag=core-v4.0.0-rc.11
+tag=core-v4.0.0-rc.12
 base="https://github.com/infowild/WildPaqet-Tunnel/releases/download/$tag"
 usage() {
     cat <<'EOF'

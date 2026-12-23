@@ -141,9 +141,11 @@ def main(request):
     if os.geteuid() != 0:
         return 64
     action = request["action"]
-    if action in ("inspect", "uninstall"):
+    if action in ("inspect", "verify", "uninstall"):
         try:
             installed = owns_installation(request)
+            if action == "verify" and (not installed or not (ETC / "agent.json").is_file()):
+                return 61
         except (OSError, ValueError, KeyError, TypeError):
             return 61
         if action == "uninstall" and installed:

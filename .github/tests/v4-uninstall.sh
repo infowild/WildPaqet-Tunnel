@@ -132,12 +132,15 @@ def cleanup(action, **changes):
 assert cleanup("uninstall", id="other").returncode == 61
 assert pathlib.Path("/etc/wildcontrol/agent.json").is_file()
 assert cleanup("inspect").returncode == 0
+assert cleanup("verify").returncode == 0
+assert cleanup("verify", id="other").returncode == 61
 result = cleanup("uninstall")
 assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
 assert "WILDCONTROL_CLEANUP_CONFIRMED" in result.stdout
 authorized = pathlib.Path(os.environ["HOME"]) / ".ssh/authorized_keys"
 assert key in authorized.read_text().splitlines()
 assert not pathlib.Path("/etc/wildcontrol").exists()
+assert cleanup("verify").returncode == 61
 assert not pathlib.Path("/var/lib/wildcontrol-node-cleanup.json").exists()
 assert not pathlib.Path("/tmp/wild-v4-DeF12345").exists()
 assert pathlib.Path("/etc/unrelated.conf").exists()

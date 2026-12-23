@@ -82,6 +82,59 @@ func (c *Controller) beginNodeCleanup(w http.ResponseWriter, r *http.Request) {
 	c.removeNodeState(w, r, true)
 }
 
+// A revoked node is cleaned through the installer. Its surviving peer may
+// remove only the orphaned native instance after dependent listeners are gone.
+func (c *Controller) unmanagedCleanupPeer(id string, tunnel Tunnel) (string, bool) {
+	if tunnel.State != "unmanaged" || !c.revoked[id] || tunnel.CurrentJob != "" || c.tunnelRemoving(tunnel.ID) {
+		return "", false
+	}
+	peer := tunnel.Exit
+	if peer == id {
+		peer = tunnel.Entry
+	}
+	status, exists := c.nodes[peer]
+	if !exists || c.revoked[peer] || c.cleanups[peer] || status.LastSeen.IsZero() || time.Since(status.LastSeen) >= time.Minute {
+		return "", false
+	}
+	ids := map[string]bool{tunnel.ID: true}
+	for _, node := range c.nodes {
+		for _, route := range node.Routes {
+			if route.Active == tunnel.ID || (route.Spec != nil && len(withoutCandidates(route.Spec.Candidates, ids)) != len(route.Spec.Candidates)) {
+				return "", false
+			}
+		}
+	}
+	for _, service := range c.services {
+		for _, port := range service.Ports {
+			if len(withoutCandidates(port.Route.Candidates, ids)) != len(port.Route.Candidates) {
+				return "", false
+			}
+		}
+	}
+	for _, job := range c.jobs {
+		if job.State != "pending" && !c.jobProtected(job.ID) {
+			continue
+		}
+		if job.Parent == tunnel.ID || job.Instance == tunnel.ID || (job.Route != nil && len(withoutCandidates(job.Route.Candidates, ids)) != len(job.Route.Candidates)) {
+			return "", false
+		}
+	}
+	return peer, true
+}
+
+func (c *Controller) canRetireUnmanagedTunnel(id string, tunnel Tunnel) bool {
+	peer, ok := c.unmanagedCleanupPeer(id, tunnel)
+	if !ok {
+		return false
+	}
+	for _, instance := range c.nodes[peer].Instances {
+		if instance.ID == tunnel.ID {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Controller) removeNodeState(w http.ResponseWriter, r *http.Request, cleanup bool) {
 	id := r.PathValue("id")
 	if !validID(id) {
@@ -107,10 +160,21 @@ func (c *Controller) removeNodeState(w http.ResponseWriter, r *http.Request, cle
 		http.Error(w, "delete all managed instances and listeners on this server first", 409)
 		return
 	}
+	removedTunnels := make(map[string]bool)
 	for _, tunnel := range c.tunnels {
-		if (tunnel.Entry == id || tunnel.Exit == id) && (tunnel.State != "removed" || c.tunnelRemoving(tunnel.ID)) {
+		if tunnel.Entry != id && tunnel.Exit != id {
+			continue
+		}
+		if cleanup && c.canRetireUnmanagedTunnel(id, tunnel) {
+			removedTunnels[tunnel.ID] = true
+			continue
+		}
+		if tunnel.State != "removed" || c.tunnelRemoving(tunnel.ID) {
 			http.Error(w, "delete the server's paired tunnels first", 409)
 			return
+		}
+		if cleanup {
+			removedTunnels[tunnel.ID] = true
 		}
 	}
 	for _, group := range c.entryGroups {
@@ -170,14 +234,8 @@ func (c *Controller) removeNodeState(w http.ResponseWriter, r *http.Request, cle
 	}
 	delete(c.nodes, id)
 	delete(c.metrics, id)
-	removedTunnels := make(map[string]bool)
-	if cleanup {
-		for tunnelID, tunnel := range c.tunnels {
-			if (tunnel.Entry == id || tunnel.Exit == id) && tunnel.State == "removed" && !c.tunnelRemoving(tunnelID) {
-				removedTunnels[tunnelID] = true
-				delete(c.tunnels, tunnelID)
-			}
-		}
+	for tunnelID := range removedTunnels {
+		delete(c.tunnels, tunnelID)
 	}
 	for jobID, job := range c.jobs {
 		if job.Node == id || (removedTunnels[job.Parent] && job.State != "pending" && !c.jobProtected(jobID)) {

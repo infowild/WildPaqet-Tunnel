@@ -348,6 +348,10 @@ func (c *Controller) tunnelAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown tunnel", 404)
 		return
 	}
+	if request.Action == "cleanup-peer" {
+		c.cleanupUnmanagedPeer(w, t)
+		return
+	}
 	if request.Action == "remove" {
 		plan, status, err := c.beginRemoval("tunnel", t.ID, 0)
 		if err != nil {
@@ -430,6 +434,43 @@ func (c *Controller) tunnelAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, t)
+}
+
+// A direct Agent removal keeps the unmanaged tunnel record and the revoked
+// node reservation until the installer confirms the remote cleanup.
+func (c *Controller) cleanupUnmanagedPeer(w http.ResponseWriter, t Tunnel) {
+	revoked := t.Entry
+	if !c.revoked[revoked] {
+		revoked = t.Exit
+	}
+	peer, ok := c.unmanagedCleanupPeer(revoked, t)
+	if !ok {
+		http.Error(w, "wait for a fresh surviving peer report and remove dependent listeners and operations first", 409)
+		return
+	}
+	for _, instance := range c.nodes[peer].Instances {
+		if instance.ID != t.ID {
+			continue
+		}
+		if !instance.Managed || instance.Engine != t.Engine {
+			http.Error(w, "surviving instance does not match the managed tunnel", 409)
+			return
+		}
+		job, err := c.newJob(peer, t.ID, "remove", t.ID, nil)
+		if err != nil {
+			http.Error(w, "cannot allocate cleanup job", 500)
+			return
+		}
+		c.jobs[job.ID] = job
+		if err := c.saveJobs(); err != nil {
+			delete(c.jobs, job.ID)
+			http.Error(w, "could not persist cleanup job", 500)
+			return
+		}
+		respond(w, job)
+		return
+	}
+	http.Error(w, "surviving instance is already absent; retry server cleanup", 409)
 }
 
 // advanceTunnel is idempotent: each transition references its completed job.
