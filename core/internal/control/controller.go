@@ -529,13 +529,30 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not persist service route", 500)
 		return
 	}
+	respond(w, c.nextPendingJob(id))
+}
+
+func (c *Controller) nextPendingJob(node string) *Job {
+	var next *Job
+	// Prioritize cleanup and recovery, preserving FIFO order within each class.
+	cleanup := func(action string) bool {
+		switch action {
+		case "remove", "route-remove", "stop", "edit-rollback", "edit-commit":
+			return true
+		}
+		return false
+	}
 	for _, job := range c.jobs {
-		if job.Node == id && job.State == "pending" {
-			respond(w, &job)
-			return
+		if job.Node != node || job.State != "pending" {
+			continue
+		}
+		if next == nil || (cleanup(job.Action) && !cleanup(next.Action)) ||
+			(cleanup(job.Action) == cleanup(next.Action) && (job.CreatedAt.Before(next.CreatedAt) ||
+				(job.CreatedAt.Equal(next.CreatedAt) && job.ID < next.ID))) {
+			next = &job
 		}
 	}
-	respond(w, nil)
+	return next
 }
 
 func (c *Controller) inventory(w http.ResponseWriter, r *http.Request) {

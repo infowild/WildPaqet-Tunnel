@@ -255,10 +255,30 @@ func (c *Controller) beginRemoval(kind, target string, port int) (Removal, int, 
 		return plan, 500, fmt.Errorf("cannot allocate removal ID")
 	}
 	plan.ID = job.ID
-	c.removals[plan.ID] = plan
+	// Stage the first cleanup operations in the same transaction as the plan.
+	// A report from an idle Agent is no longer needed just to queue these jobs.
+	oldJobs, oldTunnels, oldServices, oldGroups := maps.Clone(c.jobs), maps.Clone(c.tunnels), maps.Clone(c.services), maps.Clone(c.entryGroups)
+	_, finished, err := c.stepRemoval(&plan)
+	if err != nil {
+		c.jobs, c.tunnels, c.services, c.entryGroups = oldJobs, oldTunnels, oldServices, oldGroups
+		return plan, 409, err
+	}
+	if finished {
+		plan.State = "succeeded"
+		c.finishRemoval(plan)
+	} else {
+		c.removals[plan.ID] = plan
+	}
 	if err := c.saveJobs(); err != nil {
+		c.jobs, c.tunnels, c.services, c.entryGroups = oldJobs, oldTunnels, oldServices, oldGroups
 		delete(c.removals, plan.ID)
 		return plan, 500, fmt.Errorf("could not persist removal")
+	}
+	if finished {
+		for _, tunnel := range plan.Tunnels {
+			delete(c.metrics[tunnel.Entry], tunnel.ID)
+			delete(c.metrics[tunnel.Exit], tunnel.ID)
+		}
 	}
 	return plan, 200, nil
 }

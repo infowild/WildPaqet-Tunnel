@@ -253,9 +253,7 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 	coreVersion := a.installedCoreVersion(ctx)
 	report := Report{Result: a.result, Instances: make([]InstanceStatus, 0, len(a.Instances)), EntryHealth: a.HealthListen != ""}
 	report.Resources = sampleResources(&a.cpu)
-	for _, i := range a.Instances {
-		report.Instances = append(report.Instances, i.Observe(ctx))
-	}
+	report.Instances = append(report.Instances, observeInstances(ctx, a.Instances)...)
 	if a.managed != nil {
 		report.Instances = append(report.Instances, a.managed.observe(ctx)...)
 		report.Engines = make([]Engine, 0, len(a.EngineBinaries))
@@ -487,8 +485,15 @@ func (a *Agent) Run(ctx context.Context, client *http.Client, onError func(error
 		interval = time.Duration(a.SyncIntervalSeconds) * time.Second
 	}
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err := a.Sync(ctx, client); err != nil {
 			onError(err)
+		} else if a.result != nil {
+			// Report the result and receive the next queued operation immediately.
+			// Only idle or unsuccessful exchanges need the polling delay.
+			continue
 		}
 		timer := time.NewTimer(interval)
 		select {

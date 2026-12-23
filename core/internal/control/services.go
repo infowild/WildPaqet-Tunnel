@@ -121,8 +121,14 @@ func (c *Controller) planService(req ServiceRequest) (ServicePlan, int, error) {
 	used := c.reservedPorts()
 	ports := make(map[int]bool)
 	for _, mapping := range req.Mappings {
-		if mapping.Port < 1 || mapping.Port > 65535 || ports[mapping.Port] || used[req.Entry][mapping.Port] {
-			return ServicePlan{}, 409, fmt.Errorf("public service port %d is invalid or already reserved", mapping.Port)
+		if mapping.Port < 1 || mapping.Port > 65535 {
+			return ServicePlan{}, 400, fmt.Errorf("invalid public service port %d", mapping.Port)
+		}
+		if ports[mapping.Port] {
+			return ServicePlan{}, 409, fmt.Errorf("public service port %d appears more than once in this request", mapping.Port)
+		}
+		if used[req.Entry][mapping.Port] {
+			return ServicePlan{}, 409, c.servicePortConflict(req.Entry, mapping.Port)
 		}
 		if _, _, err := splitEndpoint(mapping.Target); err != nil {
 			return ServicePlan{}, 400, fmt.Errorf("each service requires a valid destination endpoint")
@@ -171,6 +177,38 @@ func (c *Controller) planService(req ServiceRequest) (ServicePlan, int, error) {
 	}
 	committed = true
 	return plan, 200, nil
+}
+
+func (c *Controller) servicePortConflict(node string, port int) error {
+	for _, plan := range c.removals {
+		for _, route := range plan.Routes {
+			_, reserved, _ := splitEndpoint(route.Listen)
+			if route.Node == node && reserved == port {
+				return fmt.Errorf("public service port %d on %s is reserved by deletion of %s (%s); check Operations for cleanup status", port, node, plan.Target, plan.State)
+			}
+		}
+	}
+	for _, service := range c.services {
+		if service.Entry != node {
+			continue
+		}
+		for _, mapping := range service.Ports {
+			_, reserved, _ := splitEndpoint(mapping.Route.Listen)
+			if reserved == port {
+				return fmt.Errorf("public service port %d on %s belongs to service %s (%s)", port, node, service.ID, mapping.State)
+			}
+		}
+	}
+	for _, route := range c.nodes[node].Routes {
+		if route.Spec == nil {
+			continue
+		}
+		_, reserved, _ := splitEndpoint(route.Spec.Listen)
+		if reserved == port {
+			return fmt.Errorf("public service port %d on %s belongs to listener %s", port, node, route.ID)
+		}
+	}
+	return fmt.Errorf("public service port %d is already reserved on %s", port, node)
 }
 
 // Called while processing authenticated Agent reports. Each port is published

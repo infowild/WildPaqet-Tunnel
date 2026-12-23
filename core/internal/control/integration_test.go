@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -84,6 +85,103 @@ func TestControllerAgent(t *testing.T) {
 	}
 	if len(jobs) != 1 || jobs[0].State != "failed" {
 		t.Fatalf("unexpected job result: %+v", jobs)
+	}
+}
+
+func TestAgentReportsQueuedJobResultsWithoutWaitingForIdleInterval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	jobs := []string{"first", "second", "third"}
+	var completed atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var report Report
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+			t.Errorf("decode report: %v", err)
+			http.Error(w, "invalid report", http.StatusBadRequest)
+			return
+		}
+		index := int(completed.Load())
+		if report.Result != nil {
+			if index >= len(jobs) || report.Result.ID != jobs[index] {
+				t.Errorf("unexpected result %q", report.Result.ID)
+				http.Error(w, "unexpected result", http.StatusBadRequest)
+				return
+			}
+			index = int(completed.Add(1))
+		}
+		if index == len(jobs) {
+			respond(w, nil)
+			cancel()
+			return
+		}
+		respond(w, Job{ID: jobs[index], Node: "entry", Instance: "missing", Action: "inspect", State: "pending"})
+	}))
+	defer server.Close()
+	agent := Agent{ID: "entry", Controller: server.URL, Token: strings.Repeat("a", 32), SyncIntervalSeconds: 30}
+	started := time.Now()
+	if err := agent.Run(ctx, server.Client(), func(error) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got := int(completed.Load()); got != len(jobs) {
+		t.Fatalf("only %d/%d job results reported in %v", got, len(jobs), time.Since(started))
+	}
+}
+
+func TestObserveInstancesDoesNotSerializeMetricsRequests(t *testing.T) {
+	const count = 4
+	var arrived atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if arrived.Add(1) == count {
+			close(release)
+		}
+		select {
+		case <-release:
+			respond(w, map[string]any{"active_transport": "tcp-tls", "pool_healthy": 2, "pool_size": 2})
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	config := filepath.Join(t.TempDir(), "engine.toml")
+	if err := os.WriteFile(config, []byte("[pool]\nsize = 2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances := make([]Instance, 0, count)
+	for _, id := range []string{"first", "second", "third", "fourth"} {
+		instances = append(instances, Instance{ID: id, Engine: WildGuard, Binary: binary, Config: config, StatusEndpoint: server.Listener.Addr().String()})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	statuses := observeInstances(ctx, instances)
+	for index, status := range statuses {
+		if status.ID != instances[index].ID || status.Telemetry == nil || status.Telemetry.HealthyPool != 2 {
+			t.Fatalf("metrics requests did not run concurrently: %+v", status)
+		}
+	}
+}
+
+func TestPendingJobDispatchPrioritizesCleanupAndKeepsFIFO(t *testing.T) {
+	now := time.Now()
+	c := &Controller{jobs: map[string]Job{
+		"probe":     {ID: "probe", Node: "entry", Action: "probe", State: "pending", CreatedAt: now},
+		"deploy":    {ID: "deploy", Node: "entry", Action: "deploy", State: "pending", CreatedAt: now.Add(time.Second)},
+		"remove":    {ID: "remove", Node: "entry", Action: "remove", State: "pending", CreatedAt: now.Add(2 * time.Second)},
+		"route":     {ID: "route", Node: "entry", Action: "route-remove", State: "pending", CreatedAt: now.Add(3 * time.Second)},
+		"unrelated": {ID: "unrelated", Node: "exit", Action: "remove", State: "pending", CreatedAt: now},
+	}}
+	for _, expected := range []string{"remove", "route", "probe", "deploy"} {
+		job := c.nextPendingJob("entry")
+		if job == nil || job.ID != expected {
+			t.Fatalf("expected %s, got %+v", expected, job)
+		}
+		delete(c.jobs, job.ID)
+	}
+	if job := c.nextPendingJob("entry"); job != nil {
+		t.Fatalf("unexpected job: %+v", job)
 	}
 }
 

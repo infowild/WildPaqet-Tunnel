@@ -3,7 +3,7 @@ package buildinfo
 import "runtime/debug"
 
 // Version is the release base shared by the Controller, Agent and core.
-const Version = "v4.0.0-rc.12"
+const Version = "v4.0.0-rc.13"
 
 func setting(name string) string {
 	if info, ok := debug.ReadBuildInfo(); ok {

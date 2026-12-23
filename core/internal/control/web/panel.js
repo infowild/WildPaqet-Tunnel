@@ -300,11 +300,12 @@ async function perform(path, payload, message) {
   if (!token || !connected) return;
   const current = generation;
   if (button) button.disabled = true;
+  notice("Submitting operation…");
   try {
     await api(path, token, payload);
     if (generation !== current) return;
+    notice("Operation accepted. Track progress in Operations.");
     await refresh(true);
-    if (generation === current) notice("Operation accepted. Track progress in Operations.");
   } catch (err) { if (generation === current) notice(err.message, "error"); }
   finally { if (button?.isConnected) button.disabled = false; }
 }
@@ -323,8 +324,9 @@ async function submitMutation(form, path, payload, message, onSuccess = () => {}
     const result = await api(path, token, payload);
     if (generation !== current) return;
     onSuccess(result);
+    formFeedback(form, message);
+    notice(message);
     await refresh(true);
-    if (generation === current) { formFeedback(form, message); notice(message); }
   } catch (error) {
     if (generation === current) { formFeedback(form, error.message, "error"); notice(error.message, "error"); }
   } finally {

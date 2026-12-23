@@ -467,18 +467,23 @@ func (r *managedRuntime) clean(id string) error {
 	return os.RemoveAll(dir)
 }
 func (r *managedRuntime) observe(ctx context.Context) []InstanceStatus {
-	var result []InstanceStatus
+	instances := make([]Instance, 0, len(r.instances))
+	managed := make([]*managedInstance, 0, len(r.instances))
 	for _, i := range r.instances {
 		if i.manifest.Running && !i.alive() && time.Since(i.lastAttempt) > 10*time.Second {
 			_ = i.start(ctx)
 		}
-		s := i.Observe(ctx)
+		instances = append(instances, i.Instance)
+		managed = append(managed, i)
+	}
+	result := observeInstances(ctx, instances)
+	for index, i := range managed {
+		s := &result[index]
 		s.Managed = true
 		s.State = "inactive"
 		if i.alive() {
 			s.State = "active"
 		}
-		result = append(result, s)
 	}
 	return result
 }

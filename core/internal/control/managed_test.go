@@ -202,6 +202,12 @@ func TestDeletionDetachesCandidateAndReleasesPortAfterAcknowledgement(t *testing
 	if !c.tunnelRemoving(firstID) || len(plan.Routes) != 1 || plan.Routes[0].Spec == nil || len(plan.Routes[0].Spec.Candidates) != 1 {
 		t.Fatal("candidate replacement not planned")
 	}
+	if job := c.jobs[plan.Routes[0].Job]; job.Action != "route" || job.State != "pending" {
+		t.Fatal("first removal operation was not queued immediately")
+	}
+	if err := c.servicePortConflict("entry", 8444); !strings.Contains(err.Error(), "deletion of "+firstID) {
+		t.Fatalf("incorrect port reservation diagnostic: %v", err)
+	}
 	if err := c.reconcileRemovals(); err != nil {
 		t.Fatal(err)
 	}

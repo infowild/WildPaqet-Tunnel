@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sync"
 	"time"
 
 	"github.com/goccy/go-yaml"
@@ -101,6 +102,28 @@ func (i Instance) Observe(ctx context.Context) InstanceStatus {
 		}
 	}
 	return s
+}
+
+// Poll independent engine statuses concurrently, with a bounded number of
+// readers so a slow metrics endpoint cannot delay every subsequent instance.
+func observeInstances(ctx context.Context, instances []Instance) []InstanceStatus {
+	if len(instances) == 1 {
+		return []InstanceStatus{instances[0].Observe(ctx)}
+	}
+	statuses := make([]InstanceStatus, len(instances))
+	var wg sync.WaitGroup
+	limit := make(chan struct{}, 8)
+	for index, instance := range instances {
+		limit <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-limit }()
+			statuses[index] = instance.Observe(ctx)
+		}()
+	}
+	wg.Wait()
+	return statuses
 }
 
 func (i Instance) nativeStatus(ctx context.Context) (*Telemetry, error) {
