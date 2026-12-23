@@ -80,6 +80,7 @@ class EnrollmentSecurity(unittest.TestCase):
             ("Host key verification failed.", "key", "fingerprint"),
             ("root@example.net: Permission denied (publickey,password).", "password", "password"),
             ("root@example.net: Permission denied (publickey).", "key", "public_key"),
+            ("ssh_askpass: exec(/run/wildcontrol-enrollment/askpass): Permission denied\nroot@example.net: Permission denied (publickey,password).", "password", "ssh_askpass"),
             ('Load key "/proc/123/fd/4": incorrect passphrase supplied to decrypt private key', "key", "private_key"),
         )
         for stderr, auth, category in cases:
@@ -213,6 +214,37 @@ class EnrollmentSecurity(unittest.TestCase):
                 self.assertEqual(any(path == "/v1/onboarding" for path, _ in requests), not resumed)
 
 
+def askpass_noexec_lab():
+    """Exercise the installed helper with a real noexec runtime mount."""
+    if os.geteuid() != 0 or os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt"):
+        raise RuntimeError("AskPass test requires an isolated root mount namespace")
+    with tempfile.TemporaryDirectory(prefix="wild-askpass-") as tmp:
+        root = pathlib.Path(tmp)
+        runtime = root / "runtime"
+        runtime.mkdir(mode=0o700)
+        helper = root / "ssh-askpass.sh"
+        helper.write_bytes((ROOT / "scripts/ssh-askpass.sh").read_bytes())
+        helper.chmod(0o700)
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "noexec,nosuid,nodev,mode=0700", "tmpfs", str(runtime)], check=True)
+        try:
+            blocked_helper = runtime / "ssh-askpass.sh"
+            blocked_helper.write_bytes(helper.read_bytes())
+            blocked_helper.chmod(0o700)
+            with patch.object(enrollment, "RUNTIME", runtime), patch.object(enrollment, "ASKPASS", blocked_helper):
+                try:
+                    enrollment.check_askpass()
+                except enrollment.SSHFailure as error:
+                    assert error.category == "ssh_askpass", error.diagnostic()
+                    print("Noexec credential helper classified before authentication PASS")
+                else:
+                    raise AssertionError("noexec credential helper was accepted")
+            with patch.object(enrollment, "RUNTIME", runtime), patch.object(enrollment, "ASKPASS", helper):
+                assert enrollment.check_askpass() == helper
+                print("Installed AskPass reads anonymous memory with noexec runtime PASS")
+        finally:
+            subprocess.run(["umount", str(runtime)], check=True)
+
+
 def ssh_lab(sshd):
     """Run only inside a dedicated mount and network namespace."""
     for kind in ("mnt", "net"):
@@ -240,7 +272,7 @@ def ssh_lab(sshd):
         passwd = root / "passwd"
         passwd.write_text(pathlib.Path("/etc/passwd").read_text() + "\nsshd:x:987:65534:SSH sandbox:/run/sshd:/usr/sbin/nologin\n")
         run("mount", "--bind", passwd, "/etc/passwd")
-        run("mount", "-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/run")
+        run("mount", "-t", "tmpfs", "-o", "noexec,nosuid,nodev,mode=0755", "tmpfs", "/run")
         pathlib.Path("/run/sshd").mkdir()
         # New OpenSSH releases split the session process out of the server binary.
         run("mount", "--bind", sshd.parents[1] / "lib/openssh", "/usr/lib/openssh")
@@ -274,9 +306,13 @@ def ssh_lab(sshd):
                     time.sleep(0.25)
             else:
                 raise RuntimeError("test SSH listener unavailable")
-            enrollment.RUNTIME = root / "runtime"
+            enrollment.RUNTIME = pathlib.Path("/run/wildcontrol-enrollment")
             enrollment.RUNTIME.mkdir(mode=0o700)
             enrollment.setup.MANAGED_SSH_DIR = root / "managed"
+            enrollment.ASKPASS = root / "ssh-askpass.sh"
+            enrollment.ASKPASS.write_bytes((ROOT / "scripts/ssh-askpass.sh").read_bytes())
+            enrollment.ASKPASS.chmod(0o700)
+            print("SSH enrollment lab running with /run mounted noexec")
             original_keys = (authorized / "authorized_keys").read_text()
             try:
                 enrollment.bootstrap(request(id="unsupported-arch", password=password, fingerprint=fingerprint),
@@ -421,15 +457,21 @@ def verify_bundle(archive):
         assert setup.archive_metadata(cached) == (architecture, digest)
         for file in (cached, cached.with_name(cached.name + ".sha256"), etc / "enrollment-service.json",
                      binaries / "installer/setup-v4.py", binaries / "installer/enrollment_service.py",
-                     binaries / "installer/fleet_update.py"):
+                     binaries / "installer/fleet_update.py", binaries / "installer/ssh-askpass.sh"):
             assert file.stat().st_mode & 0o077 == 0
+        helper = binaries / "installer/ssh-askpass.sh"
+        assert helper.stat().st_mode & 0o777 == 0o700
+        with patch.object(enrollment, "ASKPASS", helper):
+            assert enrollment.check_askpass() == helper
         assert ("systemctl", "enable", "--now", "wildcontrol-enrollment.service") in systemctl
         assert (units / "wildcontrol-enrollment.service").stat().st_mode & 0o777 == 0o644
         print("Verified archive cache, installer files, root-private configuration and unit activation PASS")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--ssh-lab":
+    if sys.argv[1:] == ["--askpass-noexec"]:
+        askpass_noexec_lab()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--ssh-lab":
         ssh_lab(pathlib.Path(sys.argv[2]).resolve())
     elif len(sys.argv) == 3 and sys.argv[1] == "--verify-bundle":
         verify_bundle(pathlib.Path(sys.argv[2]))

@@ -1630,6 +1630,7 @@ def configure_panel_enrollment(plan, archives):
     members = {
         "scripts/setup-v4.py": installer / "setup-v4.py",
         "scripts/enrollment_service.py": installer / "enrollment_service.py",
+        "scripts/ssh-askpass.sh": installer / "ssh-askpass.sh",
         "scripts/fleet_update.py": installer / "fleet_update.py",
         "deploy/systemd/wildcontrol-enrollment.service": pathlib.Path("/etc/systemd/system/wildcontrol-enrollment.service"),
     }
@@ -1667,7 +1668,8 @@ def configure_panel_enrollment(plan, archives):
                 source.replace(path + suffix)
         for index, destination in enumerate(members.values()):
             # install handles a potential separate /usr or /etc filesystem.
-            run("install", "-m", "0644" if destination.suffix == ".service" else "0600", staged / str(index), destination)
+            mode = "0644" if destination.suffix == ".service" else "0700" if destination.name == "ssh-askpass.sh" else "0600"
+            run("install", "-m", mode, staged / str(index), destination)
         write(ETC / "enrollment-service.json", {"plan": str(plan), "archives": cached})
         run("systemctl", "daemon-reload")
         run("systemctl", "enable", "--now", service)

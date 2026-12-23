@@ -11,6 +11,7 @@ import pwd
 import re
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -27,6 +28,7 @@ fleet_update = importlib.util.module_from_spec(UPDATE_SPEC)
 UPDATE_SPEC.loader.exec_module(fleet_update)
 CONFIG = pathlib.Path("/etc/wildcontrol/enrollment-service.json")
 RUNTIME = pathlib.Path("/run/wildcontrol-enrollment")
+ASKPASS = pathlib.Path(__file__).resolve().with_name("ssh-askpass.sh")
 SOCKET = RUNTIME / "socket"
 MAX_REQUEST = 128 * 1024
 KEY_TYPES = {"ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"}
@@ -52,6 +54,8 @@ def ssh_failure(phase, stderr, returncode, auth="key"):
     if isinstance(stderr, bytes):
         stderr = stderr.decode(errors="replace")
     error = (stderr or "").lower()
+    if "ssh_askpass:" in error or "cat: /proc/" in error:
+        return SSHFailure("ssh_askpass", phase, "The local SSH credential helper could not execute or read protected memory.")
     network_errors = (
         (("could not resolve hostname", "getaddrinfo", "name or service not known", "temporary failure in name resolution"), "DNS resolution failed."),
         (("connection refused",), "TCP connection refused by the SSH endpoint."),
@@ -209,6 +213,29 @@ def secret_fd(value):
     return fd, f"/proc/{os.getpid()}/fd/{fd}"
 
 
+def check_askpass():
+    """Verify the installed executable and anonymous-memory access before login."""
+    try:
+        info = ASKPASS.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or not info.st_mode & stat.S_IXUSR:
+            raise ValueError("insecure credential helper")
+        # Use an unrelated probe so a local execution failure cannot be reported
+        # as a wrong password or consume an authentication attempt on the host.
+        probe = "wildcontrol-askpass-check"
+        fd, path = secret_fd(probe)
+        try:
+            result = subprocess.run([str(ASKPASS)], input=b"", capture_output=True, timeout=5,
+                                    env=dict(os.environ, WILDCONTROL_SECRET_FD=path))
+        finally:
+            os.close(fd)
+        if result.returncode != 0 or result.stdout != probe.encode():
+            raise ValueError("credential helper probe failed")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SSHFailure("ssh_askpass", "credential_helper",
+                         "Local SSH credential helper unavailable. Check the installed helper, permissions and executable mount.") from None
+    return ASKPASS
+
+
 def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
     name, tunnel_host, address, port, user, fingerprint = installation_fields(data)
     remote_architectures = {"linux/amd64": "'Linux x86_64'", "linux/arm64": "'Linux aarch64'"}
@@ -286,43 +313,42 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
         'grep -Fxq -- "$key" "$HOME/.ssh/authorized_keys" || exit 43; '
         f"printf '%s\\n' {registered_marker}"
     )
-    with tempfile.TemporaryDirectory(dir=RUNTIME, prefix="bootstrap-") as tmp:
-        askpass = pathlib.Path(tmp) / "askpass"
-        askpass.write_text('#!/bin/sh\nexec /bin/cat "$WILDCONTROL_SECRET_FD"\n')
-        askpass.chmod(0o700)
-        secret, secret_path = secret_fd(data["password"] if data["auth"] == "password" else data.get("passphrase", ""))
-        private = None
-        try:
-            env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force",
-                       DISPLAY="wildcontrol", WILDCONTROL_SECRET_FD=secret_path)
-            args = ["ssh", "-F", "/dev/null", "-p", str(port), "-l", user,
-                    "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-                    "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
-                    "-o", "ConnectTimeout=10", "-o", "NumberOfPasswordPrompts=1",
-                    "-o", "IdentityAgent=none", "-o", "ForwardAgent=no", "-o", "RequestTTY=no"]
-            if data["auth"] == "password":
-                args += ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
-            else:
-                private, private_path = secret_fd(data["private_key"].rstrip() + "\n")
-                # Validate key decoding locally. OpenSSH can reject an offered
-                # public key without attempting to decrypt the private key, and
-                # some clients otherwise report incorrect passphrases as a
-                # generic authentication failure.
-                checked = ssh_command(["ssh-keygen", "-y", "-f", private_path], "private_key_validation", 15,
-                                      env=env, stdin=subprocess.DEVNULL)
-                if checked.returncode != 0:
-                    reason = ssh_failure("private_key_validation", checked.stderr, checked.returncode)
-                    if reason.category == "private_key":
-                        raise reason
-                    raise SSHFailure("private_key", "private_key_validation", "The supplied SSH private key could not be decoded. Check its format and passphrase.")
-                args += ["-o", "PreferredAuthentications=publickey", "-o", "IdentitiesOnly=yes", "-i", private_path]
-            registered = ssh_command([*args, address, command], "key_registration", 35,
-                                     input=public_key, env=env, capture_stdout=True)
-            confirm_key_command(registered, "key_registration", registered_marker, data["auth"])
-        finally:
-            os.close(secret)
-            if private is not None:
-                os.close(private)
+    # /run can be mounted noexec. The helper is installed in the private
+    # executable directory, independently of the runtime and credential files.
+    askpass = check_askpass()
+    secret, secret_path = secret_fd(data["password"] if data["auth"] == "password" else data.get("passphrase", ""))
+    private = None
+    try:
+        env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force",
+                   DISPLAY="wildcontrol", WILDCONTROL_SECRET_FD=secret_path)
+        args = ["ssh", "-F", "/dev/null", "-p", str(port), "-l", user,
+                "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
+                "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
+                "-o", "ConnectTimeout=10", "-o", "NumberOfPasswordPrompts=1",
+                "-o", "IdentityAgent=none", "-o", "ForwardAgent=no", "-o", "RequestTTY=no"]
+        if data["auth"] == "password":
+            args += ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
+        else:
+            private, private_path = secret_fd(data["private_key"].rstrip() + "\n")
+            # Validate key decoding locally. OpenSSH can reject an offered
+            # public key without attempting to decrypt the private key, and
+            # some clients otherwise report incorrect passphrases as a
+            # generic authentication failure.
+            checked = ssh_command(["ssh-keygen", "-y", "-f", private_path], "private_key_validation", 15,
+                                  env=env, stdin=subprocess.DEVNULL)
+            if checked.returncode != 0:
+                reason = ssh_failure("private_key_validation", checked.stderr, checked.returncode)
+                if reason.category in ("private_key", "ssh_askpass"):
+                    raise reason
+                raise SSHFailure("private_key", "private_key_validation", "The supplied SSH private key could not be decoded. Check its format and passphrase.")
+            args += ["-o", "PreferredAuthentications=publickey", "-o", "IdentitiesOnly=yes", "-i", private_path]
+        registered = ssh_command([*args, address, command], "key_registration", 35,
+                                 input=public_key, env=env, capture_stdout=True)
+        confirm_key_command(registered, "key_registration", registered_marker, data["auth"])
+    finally:
+        os.close(secret)
+        if private is not None:
+            os.close(private)
     verified = ssh_command(verification, "key_verification", 20, input=public_key, capture_stdout=True)
     confirm_key_command(verified, "key_verification", verified_marker)
     return alias

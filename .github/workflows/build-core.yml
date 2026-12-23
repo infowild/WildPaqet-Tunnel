@@ -89,6 +89,9 @@ jobs:
           python3 .github/tests/v4-panel-enrollment.py
           python3 .github/tests/v4-fleet-update.py
 
+      - name: Test panel credential helper on noexec runtime
+        run: sudo unshare --mount --propagation private python3 .github/tests/v4-panel-enrollment.py --askpass-noexec
+
       - name: Validate easy installer syntax
         run: |
           bash -n scripts/easy-install-v4.sh
@@ -293,6 +296,8 @@ jobs:
           tar -xzf wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
           cd wildpaqet-v4/bin
           sha256sum --check SHA256SUMS
+      - name: Verify packaged panel installer and credential helper
+        run: sudo python3 .github/tests/v4-panel-enrollment.py --verify-bundle dist-v4/wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
       - name: Test four native engines and WildBack carriers
         run: sudo unshare --net python3 .github/tests/v4-wildback.py "$PWD/dist-v4/wildpaqet-v4/bin"
 
