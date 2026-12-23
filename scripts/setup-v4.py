@@ -63,7 +63,7 @@ APT_OPTIONS = (
 )
 
 
-def run(*args, capture=False, env=None, quiet=False):
+def run(*args, capture=False, env=None, quiet=False, timeout=None):
     capture_ssh = CAPTURE_SSH_ERRORS and args[0] in ("ssh", "scp")
     result = subprocess.run(
         list(map(str, args)),
@@ -73,6 +73,7 @@ def run(*args, capture=False, env=None, quiet=False):
         stderr=subprocess.PIPE if quiet or capture_ssh else None,
         errors="replace" if capture_ssh else None,
         env=dict(env if env is not None else os.environ, LC_ALL="C") if capture_ssh else env,
+        timeout=timeout,
     )
     return result.stdout.strip() if capture else None
 
@@ -923,10 +924,20 @@ def apply(directory, dependencies):
             "system CA bundle missing; install ca-certificates or use --dependencies"
         )
     installer = ROOT / "scripts/install-v4-service.sh"
+    ETC.mkdir(mode=0o755, exist_ok=True)
+    if "agent" in roles and set(roles) <= {"agent", "probe"}:
+        # Record ownership before service preparation can leave partial files.
+        agent = load(directory / "agent.json")
+        marker = ETC / "node-ownership.json"
+        ownership = {"id": identity(profile["id"]),
+                     "agent_digest": hashlib.sha256(agent["token"].encode()).hexdigest(),
+                     "ca_digest": hashlib.sha256((directory / "fleet-ca.crt").read_bytes()).hexdigest()}
+        if marker.is_symlink() or marker.exists() and load(marker) != ownership:
+            raise ValueError("existing installation ownership differs")
+        write(marker, ownership)
     for role in roles:
         if role != "lb":
             run("bash", installer, "--prepare", role)
-    ETC.mkdir(mode=0o755, exist_ok=True)
     if authorization:
         write(ETC / "managed-ssh.json", authorization)
     install_identical(directory / "fleet-ca.crt", ETC / "fleet-ca.crt", mode="0644")
@@ -1499,22 +1510,131 @@ def remote_prerequisites_command(dependencies):
     return command
 
 
-def transfer_profile(node, profile, archive, digest, dependencies):
+def pull_release_bundle(archive, target, flags, remote):
+    """Pull the published bundle from the target when bulk SSH upload fails."""
+    with tarfile.open(archive, "r:gz") as package:
+        script = package.extractfile("wildpaqet-v4/scripts/easy-install-v4.sh").read(32768).decode()
+        match = re.search(r"(?m)^tag=(core-v4\.\d{1,5}\.\d{1,5}(?:-rc\.\d{1,5})?)$", script)
+        if not match:
+            raise ValueError("no verified release tag in deployment archive")
+        tag = match.group(1)
+        arch = package.extractfile("wildpaqet-v4/bin/PLATFORM.txt").read(64).decode().strip()
+        manifest = package.extractfile("wildpaqet-v4/bin/SHA256SUMS").read(4096).decode().strip()
+    if arch not in ("linux/amd64", "linux/arm64"):
+        raise ValueError("invalid release architecture")
+    filename = "wildpaqet-v4-" + arch.replace("/", "-") + ".tar.gz"
+    repository = "infowild/WildPaqet-Tunnel"
+    url = f"https://github.com/{repository}/releases/download/{tag}/{filename}"
+    endpoint = f"https://api.github.com/repos/{repository}/releases/tags/{tag}"
+    request = urllib.request.Request(endpoint, headers={"Accept": "application/vnd.github+json", "User-Agent": "WildControl"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=15) as response:
+        metadata = json.loads(response.read(1 << 20))
+    if metadata.get("tag_name") != tag or metadata.get("draft") or not metadata.get("published_at"):
+        raise ValueError("release is unavailable")
+    asset = next(a for a in metadata["assets"] if a["name"] == filename)
+    checksum = asset.get("digest", "")
+    size = asset.get("size")
+    if asset.get("browser_download_url") != url or asset.get("state") != "uploaded" or not re.fullmatch(r"sha256:[0-9a-f]{64}", checksum) or type(size) is not int or not 0 < size <= 2 << 30:
+        raise ValueError("unverified release download metadata")
+    digest = checksum.removeprefix("sha256:")
+    destination = remote + "/bundle.tar.gz"
+    curl = shlex.join(["curl", "-4", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
+                       "--max-time", "300", "--max-filesize", str(size), "--output", destination, url])
+    download = """import sys, urllib.request
+url, path, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with urllib.request.urlopen(url, timeout=15) as response, open(path, 'wb') as output:
+    if not response.geturl().startswith('https://'):
+        raise ValueError('insecure release redirect')
+    total = 0
+    while block := response.read(65536):
+        total += len(block)
+        if total > size:
+            raise ValueError('release exceeds expected size')
+        output.write(block)
+    if total != size:
+        raise ValueError('incomplete release download')
+"""
+    command = f"if command -v curl >/dev/null; then {curl}; else {shlex.join(['python3', '-c', download, url, destination, str(size)])}; fi"
+    verify = shlex.join(["sha256sum", "--check", "--strict"])
+    verification = f"printf '%s  %s\\n' {digest} {destination} | {verify}"
+    run("ssh", *flags, target, command + " && " + verification, timeout=330)
+    actual = run("ssh", *flags, target, f"tar -xOf {destination} wildpaqet-v4/bin/SHA256SUMS", capture=True)
+    if actual != manifest:
+        raise ValueError("downloaded release binary manifest differs from the private verified archive")
+    return digest
+
+
+def transfer_profile_chunks(profile, target, flags, remote):
+    directory = remote + "/profile"
+    # The enclosing directory was created exclusively for this deployment.
+    run("ssh", *flags, target, f"rm -rf -- {directory} && mkdir -m 700 {directory}")
+    for file in sorted(profile.iterdir()):
+        if not file.is_file() or file.is_symlink() or not re.fullmatch(r"[A-Za-z0-9_.-]+", file.name):
+            raise ValueError("unexpected private profile member")
+        destination = directory + "/" + file.name
+        run("ssh", *flags, target, f"umask 077; : > {destination}")
+        contents = file.read_bytes()
+        for offset in range(0, len(contents), 1024):
+            command = f"umask 077; dd of={destination} bs=1 seek={offset} conv=notrunc status=none"
+            # Keep private profile bytes in SSH stdin and verify each complete
+            # file. Repeating an interrupted write at the same offset is safe.
+            for attempt in range(2):
+                try:
+                    subprocess.run(["ssh", *flags, target, command], input=contents[offset:offset+1024],
+                                   check=True, timeout=30, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE if CAPTURE_SSH_ERRORS else None)
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if attempt == 1:
+                        raise
+        received = run("ssh", *flags, target, f"sha256sum {destination}", capture=True).split()[0]
+        if received != hashlib.sha256(contents).hexdigest():
+            raise ValueError("private profile file checksum mismatch")
+
+
+def transfer_profile(node, profile, archive, digest, dependencies, upload_record=None):
     target = ssh_target(node["ssh"])
     flags = ssh_flags(target)
     remote = run("ssh", *flags, target, "mktemp -d /tmp/wild-v4-XXXXXXXX", capture=True)
-    if not re.fullmatch(r"/tmp/wild-v4-[A-Za-z0-9]+", remote):
+    if not re.fullmatch(r"/tmp/wild-v4-[A-Za-z0-9]{8}", remote):
         raise RuntimeError("unexpected remote directory")
+    recorded = False
     try:
-        run("scp", *flags, str(archive), target + ":" + remote + "/bundle.tar.gz")
+        if upload_record is not None:
+            record = load(upload_record)
+            record.setdefault("uploads", []).append(remote)
+            write(upload_record, record)
+            recorded = True
+        pulled = False
+        try:
+            run("scp", *flags, str(archive), target + ":" + remote + "/bundle.tar.gz", timeout=120 if MANAGED_SSH.fullmatch(target) else 300)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            print("Bulk SSH upload failed; testing verified release download on target.", flush=True)
+            digest = pull_release_bundle(archive, target, flags, remote)
+            pulled = True
         if profile is not None:
-            run("scp", *flags, "-r", str(profile), target + ":" + remote + "/profile")
+            if pulled:
+                transfer_profile_chunks(profile, target, flags, remote)
+            else:
+                try:
+                    run("scp", *flags, "-r", str(profile), target + ":" + remote + "/profile", timeout=60)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    transfer_profile_chunks(profile, target, flags, remote)
         command = f"set -eu; cd {shlex.quote(remote)}; printf '%s  bundle.tar.gz\\n' {digest} | sha256sum -c -; tar -xzf bundle.tar.gz; "
         action = "upgrade-local" if profile is None else "apply profile" + (" --dependencies" if dependencies else "")
         command += f"if [ $(id -u) -eq 0 ]; then bash wildpaqet-v4/scripts/setup-v4.sh {action}; else sudo -n bash wildpaqet-v4/scripts/setup-v4.sh {action}; fi"
         run("ssh", *flags, target, command)
     finally:
-        if subprocess.run(["ssh", *flags, target, f"rm -rf -- {shlex.quote(remote)}"]).returncode != 0:
+        try:
+            removed = subprocess.run(["ssh", *flags, target, f"rm -rf -- {shlex.quote(remote)}"], timeout=20).returncode == 0
+        except (subprocess.SubprocessError, OSError):
+            removed = False
+        if removed and recorded:
+            record = load(upload_record)
+            record["uploads"] = [path for path in record.get("uploads", []) if path != remote]
+            write(upload_record, record)
+        if not removed:
             print(f"Could not remove private temporary upload on {node['id']}", file=sys.stderr)
 
 
@@ -1631,6 +1751,7 @@ def configure_panel_enrollment(plan, archives):
         "scripts/setup-v4.py": installer / "setup-v4.py",
         "scripts/enrollment_service.py": installer / "enrollment_service.py",
         "scripts/ssh-askpass.sh": installer / "ssh-askpass.sh",
+        "scripts/remove-enrolled-node.py": installer / "remove-enrolled-node.py",
         "scripts/fleet_update.py": installer / "fleet_update.py",
         "deploy/systemd/wildcontrol-enrollment.service": pathlib.Path("/etc/systemd/system/wildcontrol-enrollment.service"),
     }
@@ -1875,7 +1996,7 @@ def enrollment_deploy(plan, selection, archive):
     if relay:
         profile["reserved_ports"] = [relay]
     api("/v1/onboarding/claim", {"id": name, "code": record["code"], "agent_token": record["agent_token"], "profile": profile})
-    transfer_profile(node, profile_dir, archive, digest, True)
+    transfer_profile(node, profile_dir, archive, digest, True, upload_record=directory / "join.json")
     wait_for(lambda: any(n["id"] == name and n["online"] and n.get("probe_configured") for n in api("/v1/nodes")),
              f"{name} Agent heartbeat and probe configuration")
     # Preserve the generated credentials for clean, repeatable fleet management.

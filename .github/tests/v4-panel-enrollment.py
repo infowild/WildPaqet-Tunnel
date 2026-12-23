@@ -2,14 +2,17 @@
 """Security and SSH authentication regression tests for panel installation."""
 
 import importlib.util
+import io
 import json
 import multiprocessing
 import os
 import pathlib
+import shutil
 import secrets
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -180,7 +183,7 @@ class EnrollmentSecurity(unittest.TestCase):
                         self.fail("overlapping operation accepted")
 
     def test_installation_reuses_existing_enrollment_pipeline(self):
-        for resumed in (False, True):
+        for resumed in (False, True, "manual"):
             with self.subTest(resumed=resumed), tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
                 plan = root / "plan"
@@ -189,11 +192,11 @@ class EnrollmentSecurity(unittest.TestCase):
                 config.write_text(json.dumps({"plan": str(plan), "archives": {"linux/amd64": str(root / "bundle")}}))
                 runtime = root / "run"
                 runtime.mkdir()
-                alias = "wp-managed-" + "a" * 24
+                alias = "wp-managed-" + enrollment.hashlib.sha256(b"test/test-node").hexdigest()[:24]
                 if resumed:
                     pending = plan / ".onboarding/test-node"
                     pending.mkdir(parents=True)
-                    (pending / "join.json").write_text(json.dumps({"node": {"ssh": alias}, "address": "127.0.0.1"}))
+                    (pending / "join.json").write_text(json.dumps({"node": {"ssh": "root@127.0.0.1" if resumed == "manual" else alias}, "address": "127.0.0.1"}))
                 requests = []
                 def api(path, payload=None):
                     requests.append((path, payload))
@@ -209,9 +212,160 @@ class EnrollmentSecurity(unittest.TestCase):
                     self.assertEqual(enrollment.install(data), 0)
                     self.assertEqual(prepare.call_args.kwargs["code"], "test-node" if resumed else "ticket")
                     deploy.assert_called_once()
+                    if resumed:
+                        self.assertEqual(enrollment.setup.load(pending / "join.json")["node"]["ssh"], alias)
                 self.assertNotIn("password", data)
                 self.assertNotIn("sample-password", json.dumps(requests))
                 self.assertEqual(any(path == "/v1/onboarding" for path, _ in requests), not resumed)
+
+    def test_cleanup_unfinished_registration_without_remote_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, name = pathlib.Path(tmp), "test-node"
+            plan, managed = root / "plan", root / "managed"
+            (plan / "ca").mkdir(parents=True)
+            (plan / "ca/ca.crt").write_text("test-ca")
+            alias = "wp-managed-" + enrollment.hashlib.sha256(f"test/{name}".encode()).hexdigest()[:24]
+            identity = managed / alias
+            identity.mkdir(parents=True)
+            enrollment.setup.write(identity / "identity.json", dict(id=name, user="root", host="127.0.0.1", tunnel_host="127.0.0.1"))
+            enrollment.setup.write(identity / "authorization-state.json", {"state": "not_registered"})
+            config = root / "config.json"
+            enrollment.setup.write(config, {"plan": str(plan), "archives": {}})
+            enrollment.setup.write(plan / "fleet.json", {"cluster": "test", "hosts": []})
+            calls = []
+            def api(path, payload=None):
+                calls.append(path)
+                return [] if path == "/v1/nodes" else {}
+            def private_directory(path):
+                path.mkdir(parents=True, exist_ok=True)
+            def remove_tree(path):
+                if path.exists():
+                    shutil.rmtree(path)
+            with patch.object(enrollment, "CONFIG", config), patch.object(enrollment.setup, "MANAGED_SSH_DIR", managed), \
+                    patch.object(enrollment.setup, "api_client", return_value=(enrollment.setup.load(plan / "fleet.json"), api)), \
+                    patch.object(enrollment, "private_directory", side_effect=private_directory), \
+                    patch.object(enrollment, "managed_identity_metadata", side_effect=enrollment.setup.load), \
+                    patch.object(enrollment, "protected_tree", side_effect=remove_tree), \
+                    patch.object(enrollment, "remote_cleanup") as remote, patch.object(enrollment, "remove_management_link"):
+                self.assertEqual(enrollment.remove_server({"id": name}), 0)
+                remote.assert_not_called()
+            self.assertFalse(identity.exists())
+            self.assertEqual(calls[-2:], [f"/v1/nodes/{name}/cleanup/begin", f"/v1/nodes/{name}/cleanup/finish"])
+
+    def test_cleanup_retry_retains_private_profile_until_remote_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, name = pathlib.Path(tmp), "test-node"
+            plan = root / "plan"
+            (plan / "ca").mkdir(parents=True)
+            (plan / "ca/ca.crt").write_text("test-ca")
+            profile = plan / name
+            profile.mkdir()
+            enrollment.setup.write(profile / "agent.json", {"id": name, "token": "test-token"})
+            enrollment.setup.write(profile / "probe-server.json", {"token": "probe-token"})
+            config = root / "config.json"
+            host = {"id": name, "ssh": "root@127.0.0.1", "roles": ["agent", "probe"]}
+            fleet = {"cluster": "test", "hosts": [host]}
+            enrollment.setup.write(plan / "fleet.json", fleet)
+            enrollment.setup.write(config, {"plan": str(plan), "archives": {}})
+            calls, actions = [], []
+            def api(path, payload=None):
+                calls.append(path)
+                return {}
+            def remove_tree(path):
+                if path.exists():
+                    shutil.rmtree(path)
+            def remote(record, action, config):
+                actions.append(action)
+                if action == "uninstall" and actions.count("uninstall") == 1:
+                    raise enrollment.SSHFailure("network", "server_cleanup", "Connection lost")
+            journal = plan / ".onboarding/.deletions" / (name + ".json")
+            with patch.object(enrollment, "CONFIG", config), \
+                    patch.object(enrollment.setup, "MANAGED_SSH_DIR", root / "managed"), \
+                    patch.object(enrollment.setup, "api_client", side_effect=lambda p: (enrollment.setup.load(p / "fleet.json"), api)), \
+                    patch.object(enrollment, "private_directory", side_effect=lambda p: p.mkdir(parents=True, exist_ok=True)), \
+                    patch.object(enrollment, "protected_tree", side_effect=remove_tree), \
+                    patch.object(enrollment, "remote_cleanup", side_effect=remote), patch.object(enrollment, "remove_management_link"):
+                messages = []
+                self.assertEqual(enrollment.remove_server({"id": name}, messages.append), 5)
+                self.assertEqual(messages[0].category, "network")
+                self.assertEqual(enrollment.setup.load(journal)["phase"], "reserved")
+                self.assertTrue(profile.is_dir())
+                self.assertEqual(enrollment.setup.load(plan / "fleet.json")["hosts"], [host])
+                self.assertEqual(enrollment.remove_server({"id": name}), 0)
+            self.assertFalse(profile.exists())
+            self.assertFalse(journal.exists())
+            self.assertEqual(enrollment.setup.load(plan / "fleet.json")["hosts"], [])
+            self.assertEqual(actions, ["inspect", "uninstall", "uninstall"])
+            self.assertEqual(calls, [f"/v1/nodes/{name}/cleanup/begin", f"/v1/nodes/{name}/cleanup/finish"])
+
+    def test_bulk_upload_failure_uses_verified_pull_and_chunked_profile(self):
+        setup = enrollment.setup
+        target = "wp-managed-" + "a" * 24
+        command_calls = []
+        def remote(*args, **kwargs):
+            command_calls.append(args)
+            if args[0] == "scp":
+                raise subprocess.CalledProcessError(1, args, stderr=b"Connection reset")
+            if args[-1].startswith("mktemp"):
+                return "/tmp/wild-v4-abcdefgh"
+        profile = pathlib.Path("profile")
+        with patch.object(setup, "ssh_flags", return_value=()), patch.object(setup, "run", side_effect=remote), \
+                patch.object(setup, "pull_release_bundle", return_value="b" * 64) as pull, \
+                patch.object(setup, "transfer_profile_chunks") as chunks, \
+                patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            setup.transfer_profile({"id": "iran", "ssh": target}, profile, pathlib.Path("bundle"), "a" * 64, True)
+        pull.assert_called_once()
+        chunks.assert_called_once_with(profile, target, (), "/tmp/wild-v4-abcdefgh")
+        self.assertTrue(any("b" * 64 in call[-1] and "sha256sum -c" in call[-1] for call in command_calls))
+
+    def test_chunked_profile_retry_is_offset_safe_and_checksum_verified(self):
+        setup = enrollment.setup
+        contents = b"private-profile-data" * 130
+        attempts = []
+        def remote(*args, **kwargs):
+            if "sha256sum" in args[-1]:
+                return enrollment.hashlib.sha256(contents).hexdigest() + "  remote-file"
+        def send(args, **kwargs):
+            attempts.append((args[-1], kwargs["input"]))
+            if len(attempts) == 1:
+                raise subprocess.TimeoutExpired(args, 30)
+            return subprocess.CompletedProcess(args, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = pathlib.Path(tmp)
+            (profile / "agent.json").write_bytes(contents)
+            with patch.object(setup, "run", side_effect=remote), patch.object(setup.subprocess, "run", side_effect=send):
+                setup.transfer_profile_chunks(profile, "target", (), "/tmp/wild-v4-abcdefgh")
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(b"".join(data for _, data in attempts[1:]), contents)
+        self.assertTrue(all(len(data) <= 1024 and "private-profile-data" not in command for command, data in attempts))
+
+    def test_release_pull_validates_official_digest_and_binary_manifest(self):
+        setup = enrollment.setup
+        tag, manifest = "core-v4.0.0-rc.10", "verified-manifest"
+        filename = "wildpaqet-v4-linux-amd64.tar.gz"
+        sha = "b" * 64
+        url = f"https://github.com/infowild/WildPaqet-Tunnel/releases/download/{tag}/{filename}"
+        metadata = {"tag_name": tag, "draft": False, "published_at": "published", "assets": [
+            {"name": filename, "digest": "sha256:" + sha, "size": 123, "state": "uploaded", "browser_download_url": url}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = pathlib.Path(tmp) / "bundle.tar.gz"
+            with tarfile.open(archive, "w:gz") as package:
+                for name, text in {"scripts/easy-install-v4.sh": f"tag={tag}\n", "bin/PLATFORM.txt": "linux/amd64\n", "bin/SHA256SUMS": manifest}.items():
+                    data = text.encode()
+                    member = tarfile.TarInfo("wildpaqet-v4/" + name)
+                    member.size = len(data)
+                    package.addfile(member, io.BytesIO(data))
+            def opener(*args, **kwargs):
+                return SimpleNamespace(open=lambda *a, **kw: io.BytesIO(json.dumps(metadata).encode()))
+            with patch.object(setup.urllib.request, "build_opener", side_effect=opener), \
+                    patch.object(setup, "run", side_effect=[None, manifest]) as run:
+                self.assertEqual(setup.pull_release_bundle(archive, "target", (), "/tmp/wild-v4-abcdefgh"), sha)
+                self.assertIn(url, run.call_args_list[0].args[-1])
+                self.assertIn(sha, run.call_args_list[0].args[-1])
+            with patch.object(setup.urllib.request, "build_opener", side_effect=opener), \
+                    patch.object(setup, "run", side_effect=[None, "wrong-manifest"]):
+                with self.assertRaisesRegex(ValueError, "manifest differs"):
+                    setup.pull_release_bundle(archive, "target", (), "/tmp/wild-v4-abcdefgh")
 
 
 def askpass_noexec_lab():
@@ -370,6 +524,18 @@ def ssh_lab(sshd):
                 assert enrollment.bootstrap(retry, "test") == alias
                 assert keys_file.read_text().splitlines().count(public_key) == 1
                 print(data["id"], "SSH authentication and dedicated key PASS")
+            cleanup_alias = "wp-managed-" + enrollment.hashlib.sha256(b"test/password-node").hexdigest()[:24]
+            authorization = enrollment.setup.managed_ssh_authorization(cleanup_alias)
+            record = {"id": "password-node", "ssh": cleanup_alias, "authorization": authorization,
+                      "agent_digest": "", "probe_digest": "", "ca_digest": ""}
+            enrollment.remote_cleanup(record, "check_key", {})
+            enrollment.remote_cleanup(record, "key", {})
+            assert authorization["key"] not in keys_file.read_text().splitlines()
+            assert original_keys.strip() in keys_file.read_text().splitlines()
+            rejected = subprocess.run(["ssh", *enrollment.setup.ssh_flags(cleanup_alias), cleanup_alias, "true"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            assert rejected.returncode == 255
+            print("Removed only the dedicated management key; old login denied PASS")
             # Registration can succeed while sshd disallows public-key login.
             # Enrollment must still fail at the fresh non-interactive check.
             server.terminate()
@@ -457,7 +623,8 @@ def verify_bundle(archive):
         assert setup.archive_metadata(cached) == (architecture, digest)
         for file in (cached, cached.with_name(cached.name + ".sha256"), etc / "enrollment-service.json",
                      binaries / "installer/setup-v4.py", binaries / "installer/enrollment_service.py",
-                     binaries / "installer/fleet_update.py", binaries / "installer/ssh-askpass.sh"):
+                     binaries / "installer/fleet_update.py", binaries / "installer/ssh-askpass.sh",
+                     binaries / "installer/remove-enrolled-node.py"):
             assert file.stat().st_mode & 0o077 == 0
         helper = binaries / "installer/ssh-askpass.sh"
         assert helper.stat().st_mode & 0o777 == 0o700

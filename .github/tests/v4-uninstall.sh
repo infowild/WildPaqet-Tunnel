@@ -102,3 +102,47 @@ done
 [[ $(find "$work" -maxdepth 1 -name 'accounts.*' | wc -l) == 0 ]]
 bash "$root/scripts/uninstall-v4.sh" --apply --operator-data
 echo 'V4 uninstall dry-run, cleanup, shared-resource preservation and retry passed.'
+
+# Exercise the same verified remote cleanup used by the panel against a
+# separate leaf installation. The original operator key must survive until
+# and after dedicated-key cleanup.
+mkdir -p /etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-agent /tmp/wild-v4-DeF12345/profile
+touch /usr/local/libexec/wildpaqet/wildcontrol /tmp/wild-v4-DeF12345/profile/agent.json
+for unit in agent probe; do
+    touch "/etc/systemd/system/wildcontrol-$unit.service"
+    touch "$ACCOUNTS.wildcontrol-$unit.user" "$ACCOUNTS.wildcontrol-$unit.group"
+done
+printf '%s\n' "$managed_key" >> "$HOME/.ssh/authorized_keys"
+printf '{"user":"root","key":"%s"}\n' "$managed_key" > /etc/wildcontrol/managed-ssh.json
+chmod 0600 /etc/wildcontrol/managed-ssh.json
+printf '{"id":"iran","token":"agent-fixture"}\n' > /etc/wildcontrol/agent.json
+printf '{"token":"probe-fixture"}\n' > /etc/wildcontrol/probe-server.json
+printf 'ca-fixture\n' > /etc/wildcontrol/fleet-ca.crt
+python3 - "$root" "$managed_key" "$operator_key" <<'PY'
+import base64, hashlib, json, os, pathlib, subprocess, sys
+root, key, operator = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+request = {"id": "iran", "agent_digest": hashlib.sha256(b"agent-fixture").hexdigest(),
+           "probe_digest": hashlib.sha256(b"probe-fixture").hexdigest(),
+           "ca_digest": hashlib.sha256(pathlib.Path("/etc/wildcontrol/fleet-ca.crt").read_bytes()).hexdigest(),
+           "authorization": {"user": "root", "key": key}, "uploads": ["/tmp/wild-v4-DeF12345"],
+           "uninstaller": base64.b64encode((root / "scripts/uninstall-v4.sh").read_bytes()).decode()}
+def cleanup(action, **changes):
+    return subprocess.run(["python3", str(root / "scripts/remove-enrolled-node.py")],
+                          input=json.dumps(dict(request, action=action, **changes)), text=True, capture_output=True)
+assert cleanup("uninstall", id="other").returncode == 61
+assert pathlib.Path("/etc/wildcontrol/agent.json").is_file()
+assert cleanup("inspect").returncode == 0
+result = cleanup("uninstall")
+assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+assert "WILDCONTROL_CLEANUP_CONFIRMED" in result.stdout
+authorized = pathlib.Path(os.environ["HOME"]) / ".ssh/authorized_keys"
+assert key in authorized.read_text().splitlines()
+assert not pathlib.Path("/etc/wildcontrol").exists()
+assert not pathlib.Path("/var/lib/wildcontrol-node-cleanup.json").exists()
+assert not pathlib.Path("/tmp/wild-v4-DeF12345").exists()
+assert pathlib.Path("/etc/unrelated.conf").exists()
+assert cleanup("key").returncode == 0
+assert authorized.read_text().splitlines() == [operator]
+assert cleanup("uninstall").returncode == 0
+print("Verified panel leaf cleanup, ownership rejection, dedicated key removal and retry PASS")
+PY

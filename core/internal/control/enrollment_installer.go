@@ -146,6 +146,19 @@ func (c *Controller) installServer(w http.ResponseWriter, r *http.Request) {
 	relayInstaller(w, request)
 }
 
+func (c *Controller) removeInstalledServer(w http.ResponseWriter, r *http.Request) {
+	var request installerRequest
+	if !decode(w, r, &request) {
+		return
+	}
+	if !installerID.MatchString(request.ID) || (request.Auth != "" && !request.validInstallation()) {
+		http.Error(w, "invalid server ID", 400)
+		return
+	}
+	request.Action = "remove"
+	relayInstaller(w, request)
+}
+
 func (c *Controller) updateStatus(w http.ResponseWriter, r *http.Request) {
 	relayInstaller(w, installerRequest{Action: "update_status"})
 }

@@ -38,7 +38,7 @@ func (c *Controller) issueEnrollment(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.nodes[ticket.ID]; exists || c.revoked[ticket.ID] || c.detached[ticket.ID] {
+	if _, exists := c.nodes[ticket.ID]; exists || c.enrollmentBlocked(ticket.ID) {
 		http.Error(w, "server identity already used", 409)
 		return
 	}
@@ -119,7 +119,7 @@ func (c *Controller) claimEnrollment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expired or invalid enrollment code", 404)
 		return
 	}
-	if _, exists := c.nodes[req.ID]; exists || c.revoked[req.ID] || c.detached[req.ID] {
+	if _, exists := c.nodes[req.ID]; exists || c.enrollmentBlocked(req.ID) {
 		http.Error(w, "server identity already used", 409)
 		return
 	}
@@ -160,4 +160,14 @@ func (c *Controller) claimEnrollment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, map[string]string{"id": req.ID})
+}
+
+func (c *Controller) pendingEnrollments(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tickets := make([]EnrollmentTicket, 0, len(c.onboarding))
+	for _, ticket := range c.onboarding {
+		tickets = append(tickets, ticket)
+	}
+	respond(w, tickets)
 }

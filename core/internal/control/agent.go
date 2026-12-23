@@ -378,8 +378,10 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 				if job.Parent != "" {
 					readyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 					ready := false
+					var lastProbeError error
 					for readyCtx.Err() == nil {
-						if CheckProbe(readyCtx, client, *i.Probe) {
+						lastProbeError = checkProbeError(readyCtx, client, *i.Probe)
+						if lastProbeError == nil {
 							ready = true
 							break
 						}
@@ -390,7 +392,10 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 					}
 					cancel()
 					if !ready {
-						err = fmt.Errorf("authenticated tunnel path did not become ready")
+						if lastProbeError == nil {
+							lastProbeError = readyCtx.Err()
+						}
+						err = fmt.Errorf("authenticated tunnel path did not become ready: %w", lastProbeError)
 						break
 					}
 				}

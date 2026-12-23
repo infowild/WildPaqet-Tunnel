@@ -9,15 +9,19 @@ import os
 import pathlib
 import pwd
 import re
+import shlex
+import shutil
 import signal
 import socket
 import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 
 
 SPEC = importlib.util.spec_from_file_location("setup_v4", pathlib.Path(__file__).with_name("setup-v4.py"))
@@ -29,6 +33,7 @@ UPDATE_SPEC.loader.exec_module(fleet_update)
 CONFIG = pathlib.Path("/etc/wildcontrol/enrollment-service.json")
 RUNTIME = pathlib.Path("/run/wildcontrol-enrollment")
 ASKPASS = pathlib.Path(__file__).resolve().with_name("ssh-askpass.sh")
+REMOTE_CLEANUP = pathlib.Path(__file__).resolve().with_name("remove-enrolled-node.py")
 SOCKET = RUNTIME / "socket"
 MAX_REQUEST = 128 * 1024
 KEY_TYPES = {"ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"}
@@ -265,7 +270,9 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
     known_hosts.chmod(0o600)
     setup.write(record, metadata)
     key = directory / "id_ed25519"
+    authorization_state = directory / "authorization-state.json"
     if not key.exists():
+        setup.write(authorization_state, {"state": "not_registered"})
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", alias, "-f", str(key)], check=True, timeout=15)
     key.with_suffix(".pub").chmod(0o600)
     config = directory / "config"
@@ -296,6 +303,7 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
     existing = ssh_command(verification, "key_verification", 20, input=public_key, capture_stdout=True)
     if existing.returncode == 0:
         confirm_key_command(existing, "key_verification", verified_marker)
+        setup.write(authorization_state, {"state": "registered"})
         return alias
     failure = bootstrap_failure(existing, "key_verification")
     if existing.returncode != 43 and failure.category != "public_key":
@@ -342,9 +350,16 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
                     raise reason
                 raise SSHFailure("private_key", "private_key_validation", "The supplied SSH private key could not be decoded. Check its format and passphrase.")
             args += ["-o", "PreferredAuthentications=publickey", "-o", "IdentitiesOnly=yes", "-i", private_path]
+        previous = setup.load(authorization_state).get("state") if authorization_state.is_file() else "unknown"
+        setup.write(authorization_state, {"state": "registration_started"})
         registered = ssh_command([*args, address, command], "key_registration", 35,
                                  input=public_key, env=env, capture_stdout=True)
+        if registered.returncode != 0 and previous == "not_registered":
+            reason = bootstrap_failure(registered, "key_registration", data["auth"])
+            if reason.category in ("password", "public_key", "private_key", "fingerprint", "architecture", "privilege") or registered.returncode == 41:
+                setup.write(authorization_state, {"state": "not_registered"})
         confirm_key_command(registered, "key_registration", registered_marker, data["auth"])
+        setup.write(authorization_state, {"state": "registered"})
     finally:
         os.close(secret)
         if private is not None:
@@ -369,14 +384,27 @@ def install(data, report=lambda failure: None):
     name, tunnel_host, *_ = installation_fields(data)
     pending = plan / ".onboarding"
     with setup.fleet_lock(plan):
+        if (pending / ".deletions" / (name + ".json")).is_file():
+            report(SSHFailure("cleanup_pending", "preflight", "Complete the existing server cleanup before enrolling this ID again."))
+            return 2
         try:
             cfg, api = setup.api_client(plan)
             unfinished = pending / name / "join.json"
             if any(n["id"] == name for n in cfg["hosts"]):
+                report(SSHFailure("duplicate_server", "preflight", "This server ID is already in the private fleet plan."))
                 return 2
             if not unfinished.is_file() and any(n["id"] == name for n in api("/v1/nodes")):
+                report(SSHFailure("duplicate_server", "preflight", "This server ID is already registered on the Controller."))
                 return 2
+            if unfinished.is_file():
+                prior = setup.load(unfinished)
+                expected_alias = "wp-managed-" + hashlib.sha256(f"{cfg['cluster']}/{name}".encode()).hexdigest()[:24]
+                manual_target = f"{data['user']}@{data['host']}"
+                if prior["address"] != tunnel_host or prior["node"]["ssh"] not in (expected_alias, manual_target):
+                    report(SSHFailure("unfinished_enrollment", "preflight", "An unfinished enrollment has different SSH details. Remove it before retrying this ID."))
+                    return 2
         except Exception:
+            report(SSHFailure("controller", "preflight", "Could not inspect the private fleet and existing Controller registrations."))
             return 2
         try:
             archives = {}
@@ -414,7 +442,22 @@ def install(data, report=lambda failure: None):
             if unfinished.is_file():
                 record = setup.load(unfinished)
                 if (record["node"]["ssh"], record["address"]) != (alias, tunnel_host):
-                    return 2
+                    # The original direct SSH account and the pinned managed
+                    # identity were already matched above. Adopt the latter so
+                    # a manual attempt can resume through the panel.
+                    profile_path = unfinished.parent / "profile/profile.json"
+                    if profile_path.is_file():
+                        profile = setup.load(profile_path)
+                        authorization = setup.managed_ssh_authorization(alias)
+                        if profile.get("managed_ssh_authorization") not in (None, authorization):
+                            report(SSHFailure("unfinished_enrollment", "preflight", "Unfinished profile has a different management key; clean it up first."))
+                            return 2
+                        profile["managed_ssh_authorization"] = authorization
+                        setup.write(profile_path, profile)
+                    if record.get("relay"):
+                        remove_management_link(name)
+                    record["node"]["ssh"] = alias
+                    setup.write(unfinished, record)
             nodes = api("/v1/nodes")
             if unfinished.is_file() and any(n["id"] == name for n in nodes):
                 code = name
@@ -430,9 +473,241 @@ def install(data, report=lambda failure: None):
                 phase = "management_link" if "-R" in error.cmd else "file_transfer" if command == "scp" else "agent_deployment"
                 report(ssh_failure(phase, error.stderr, error.returncode))
             return 5
+        except subprocess.TimeoutExpired:
+            report(SSHFailure("network", "file_transfer", "The SSH file transfer timed out. Retry the installation after checking network connectivity."))
+            return 5
         except Exception:
             return 5
     return 0
+
+
+def protected_tree(path):
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or not path.is_dir() or path.stat().st_uid != 0 or path.stat().st_mode & 0o077:
+        raise ValueError("unsafe private fleet storage")
+    if os.path.ismount(path) or any(os.path.ismount(pathlib.Path(parent) / child) for parent, children, _ in os.walk(path) for child in children):
+        raise ValueError("mounted storage in private fleet directory")
+    shutil.rmtree(path)
+
+
+def remove_plan_references(cfg, name):
+    removed = {t["id"] for t in cfg.get("tunnels", []) if name in (t.get("entry"), t.get("exit"))}
+    cfg["hosts"] = [n for n in cfg["hosts"] if n["id"] != name]
+    if "tunnels" in cfg:
+        cfg["tunnels"] = [t for t in cfg["tunnels"] if t["id"] not in removed]
+    if "routes" in cfg:
+        cfg["routes"] = [r for r in cfg["routes"] if r.get("node") != name and not any(c["instance"] in removed for c in r.get("candidates", []))]
+    if "entry_groups" in cfg:
+        cfg["entry_groups"] = [g for g in cfg["entry_groups"] if not any(
+            m.get("node") == name or any(c["instance"] in removed for c in m.get("candidates", [])) for m in g.get("members", []))]
+
+
+def managed_identity_metadata(path):
+    private_directory(path.parent.parent)
+    private_directory(path.parent)
+    if path.is_symlink() or path.stat().st_uid != 0 or path.stat().st_mode & 0o077:
+        raise SSHFailure("identity", "preflight", "Saved managed identity storage is insecure.")
+    return setup.load(path)
+
+
+def cleanup_details(plan, cfg, api, name):
+    pending = plan / ".onboarding" / name
+    join = setup.load(pending / "join.json") if (pending / "join.json").is_file() else {}
+    node = next((n for n in cfg["hosts"] if n["id"] == name), None)
+    if node and not set(node["roles"]) <= {"agent", "probe"}:
+        raise SSHFailure("cleanup_protected", "preflight", "The fleet Controller or load balancer cannot be removed through Agent cleanup.")
+    alias = "wp-managed-" + hashlib.sha256(f"{cfg['cluster']}/{name}".encode()).hexdigest()[:24]
+    directory = setup.MANAGED_SSH_DIR / alias
+    identity_path = directory / "identity.json"
+    identity = managed_identity_metadata(identity_path) if identity_path.is_file() else None
+    selected = node or join.get("node")
+    target = setup.ssh_target(selected["ssh"]) if selected else ""
+    authorization = None
+    state = "unknown"
+    if identity:
+        if identity.get("id") != name or (join and join["address"] != identity.get("tunnel_host")):
+            raise SSHFailure("identity", "preflight", "Saved SSH identity does not match the unfinished enrollment.")
+        matching_targets = ("", alias, f"{identity['user']}@{identity['host']}")
+        if target not in matching_targets:
+            raise SSHFailure("identity", "preflight", "Saved SSH identity and fleet target differ. Verify the original server before cleanup.")
+        target = alias
+        if (directory / "id_ed25519.pub").is_file():
+            authorization = setup.managed_ssh_authorization(alias)
+            setup.validate_managed_ssh_authorization(authorization)
+        state_path = directory / "authorization-state.json"
+        if state_path.is_file():
+            state = setup.load(state_path).get("state", "unknown")
+    profile = plan / name if node else pending / "profile"
+    agent_path, probe_path = profile / "agent.json", profile / "probe-server.json"
+    agent = setup.load(agent_path) if agent_path.is_file() else {}
+    probe = setup.load(probe_path) if probe_path.is_file() else {}
+    uninstall = bool(node or agent or probe)
+    if not uninstall and any(n["id"] == name for n in api("/v1/nodes")):
+        raise SSHFailure("cleanup_identity", "preflight", "No private Agent profile exists for this server. Verify its ownership and remove it from its original management host.")
+    if uninstall and (not target or not (agent.get("token") or probe.get("token"))):
+        raise SSHFailure("cleanup_identity", "preflight", "The server has no verified private deployment profile or SSH access.")
+    # A failed password, fingerprint or key validation before any remote
+    # mutation leaves only local identity files. Older records are uncertain
+    # and must be checked using SSH before the local key is discarded.
+    remove_key = bool(authorization and (uninstall or state != "not_registered"))
+    if identity and not authorization and state != "not_registered":
+        raise SSHFailure("cleanup_identity", "preflight", "The dedicated public key is missing. Restore it from its original private key before cleanup.")
+    return {"id": name, "ssh": target, "alias": alias if identity else "", "authorization": authorization,
+            "agent_digest": hashlib.sha256(agent.get("token", "").encode()).hexdigest(),
+            "probe_digest": hashlib.sha256(probe.get("token", "").encode()).hexdigest(),
+            "ca_digest": hashlib.sha256((plan / "ca/ca.crt").read_bytes()).hexdigest(),
+            "uninstall": uninstall, "remove_key": remove_key, "uploads": join.get("uploads", []), "phase": "planned"}
+
+
+def remote_cleanup(record, action, config):
+    target = record["ssh"]
+    flags = setup.ssh_flags(target)
+    request = {key: record[key] for key in ("id", "authorization", "agent_digest", "probe_digest", "ca_digest")}
+    request["uploads"] = record.get("uploads", [])
+    request["action"] = action
+    if action == "uninstall":
+        archive = pathlib.Path(next(iter(config["archives"].values())))
+        setup.archive_metadata(archive)
+        with tarfile.open(archive, "r:gz") as package:
+            member = package.getmember("wildpaqet-v4/scripts/uninstall-v4.sh")
+            if not member.isfile() or member.size > 128 * 1024:
+                raise ValueError("invalid verified uninstaller")
+            request["uninstaller"] = base64.b64encode(package.extractfile(member).read()).decode()
+    remote = setup.run("ssh", *flags, target, "mktemp -d /tmp/wild-v4-XXXXXXXX", capture=True)
+    if not re.fullmatch(r"/tmp/wild-v4-[A-Za-z0-9]{8}", remote):
+        raise ValueError("unexpected remote cleanup directory")
+    result = None
+    try:
+        with tempfile.TemporaryDirectory(dir=RUNTIME, prefix="cleanup-") as temporary:
+            local = pathlib.Path(temporary) / "profile"
+            local.mkdir(mode=0o700)
+            (local / "cleanup.py").write_bytes(REMOTE_CLEANUP.read_bytes())
+            setup.write(local / "request.json", request)
+            try:
+                setup.run("scp", *flags, "-r", str(local), target + ":" + remote + "/profile", timeout=60)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                setup.transfer_profile_chunks(local, target, flags, remote)
+            # The uninstaller and request are verified before executing in the
+            # authenticated SSH session. Remove the temporary directory in the
+            # same session, even when the dedicated SSH key is removed.
+            checks = " && ".join(f"printf '%s  %s\\n' {hashlib.sha256(file.read_bytes()).hexdigest()} {remote}/profile/{file.name} | sha256sum -c -" for file in sorted(local.iterdir()))
+        command = f"python3 {remote}/profile/cleanup.py < {remote}/profile/request.json"
+        invoke = f'if [ "$(id -u)" -eq 0 ]; then {command}; else sudo -n {command}; fi'
+        execute = f"({checks}) && ({invoke}); status=$?; rm -rf -- {remote}; exit $status"
+        result = ssh_command(["ssh", *flags, target, execute], "server_cleanup", 300, capture_stdout=True)
+    finally:
+        if result is None or result.returncode != 0:
+            try:
+                setup.run("ssh", *flags, target, f"rm -rf -- {remote}", timeout=20)
+            except (subprocess.SubprocessError, OSError):
+                pass
+    messages = {
+        61: ("cleanup_identity", "Remote WildControl installation belongs to a different fleet or cannot be identified."),
+        62: ("cleanup_remote", "Remote V4 uninstaller did not confirm complete removal of services and files."),
+        63: ("public_key_registration", "Could not safely remove the dedicated management key from authorized_keys."),
+        64: ("privilege", "Server cleanup requires root or non-interactive sudo."),
+    }
+    if result.returncode in messages:
+        category, message = messages[result.returncode]
+        raise SSHFailure(category, "server_cleanup", message)
+    if result.returncode != 0:
+        reason = ssh_failure("server_cleanup", result.stderr, result.returncode)
+        if reason.category == "public_key":
+            raise SSHFailure("public_key", "server_cleanup", "Management key login failed. Retry cleanup with the original verified SSH credentials.")
+        raise reason
+    if "WILDCONTROL_CLEANUP_CONFIRMED" not in result.stdout.splitlines():
+        raise SSHFailure("cleanup_remote", "server_cleanup", "SSH completed without confirming remote cleanup.")
+
+
+def remove_management_link(name):
+    unit = pathlib.Path("/etc/systemd/system") / ("wildcontrol-management-link-" + name + ".service")
+    if unit.exists() or unit.is_symlink():
+        if unit.is_symlink() or unit.stat().st_uid != 0 or \
+                f"Description=WildControl management link to {name}\n" not in unit.read_text():
+            raise ValueError("unexpected management link")
+        setup.run("systemctl", "disable", "--now", unit.name)
+        unit.unlink()
+        setup.run("systemctl", "daemon-reload")
+
+
+def remove_server(data, report=lambda failure: None):
+    config = setup.load(CONFIG)
+    plan = pathlib.Path(config["plan"])
+    name = setup.identity(data["id"])
+    try:
+        with setup.fleet_lock(plan):
+            cfg, api = setup.api_client(plan)
+            pending = plan / ".onboarding"
+            directory = pending / ".deletions"
+            private_directory(directory)
+            journal = directory / (name + ".json")
+            if journal.is_symlink():
+                raise ValueError("unexpected cleanup record")
+            record = setup.load(journal) if journal.is_file() else cleanup_details(plan, cfg, api, name)
+            if record.get("id") != name or record.get("phase") not in ("planned", "reserved", "remote_uninstalled", "remote_cleaned", "local_cleaned"):
+                raise ValueError("invalid cleanup record")
+            setup.write(journal, record)
+            def advance(phase):
+                record["phase"] = phase
+                setup.write(journal, record)
+            if data.get("auth") and record["phase"] in ("planned", "reserved", "remote_uninstalled") and record["ssh"]:
+                # Use the original pinned managed identity only. Re-authorizing
+                # it enables cleanup of a partially registered or removed key.
+                expected = "wp-managed-" + hashlib.sha256(f"{cfg['cluster']}/{name}".encode()).hexdigest()[:24]
+                expected_target = record["alias"] or f"{data['user']}@{data['host']}"
+                if record["ssh"] != expected_target:
+                    raise SSHFailure("identity", "preflight", "Cleanup credentials must match the original managed SSH identity.")
+                alias = bootstrap(data, cfg["cluster"], config["archives"])
+                if alias != expected or (record["alias"] and alias != record["alias"]):
+                    raise SSHFailure("identity", "preflight", "Cleanup credentials identify a different server.")
+                record["alias"] = record["ssh"] = alias
+                record["authorization"] = setup.managed_ssh_authorization(alias)
+                record["remove_key"] = True
+                setup.write(journal, record)
+            if record["phase"] == "planned":
+                if record["uninstall"] or record.get("uploads"):
+                    remote_cleanup(record, "inspect", config)
+                elif record["remove_key"]:
+                    remote_cleanup(record, "check_key", config)
+                api(f"/v1/nodes/{name}/cleanup/begin", {})
+                advance("reserved")
+            if record["phase"] == "reserved":
+                if record["uninstall"] or record.get("uploads"):
+                    remote_cleanup(record, "uninstall", config)
+                advance("remote_uninstalled")
+            if record["phase"] == "remote_uninstalled":
+                remove_management_link(name)
+                if record["remove_key"]:
+                    remote_cleanup(record, "key", config)
+                advance("remote_cleaned")
+            if record["phase"] == "remote_cleaned":
+                remove_plan_references(cfg, name)
+                inventory = plan / "inventory.json"
+                if inventory.is_file():
+                    source = setup.load(inventory)
+                    remove_plan_references(source, name)
+                    setup.write(inventory, source)
+                    cfg["inventory_hash"] = hashlib.sha256(json.dumps(source, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                setup.write(plan / "fleet.json", cfg)
+                protected_tree(plan / name)
+                protected_tree(pending / name)
+                if record["alias"]:
+                    protected_tree(setup.MANAGED_SSH_DIR / record["alias"])
+                advance("local_cleaned")
+            api(f"/v1/nodes/{name}/cleanup/finish", {})
+            journal.unlink()
+        return 0
+    except SSHFailure as failure:
+        report(failure)
+    except urllib.error.HTTPError as error:
+        if error.code == 409:
+            report(SSHFailure("cleanup_dependency", "server_cleanup", "Remove the server's tunnels, services, listeners and pending operations before cleanup."))
+        else:
+            report(SSHFailure("cleanup_controller", "server_cleanup", f"Controller rejected cleanup (HTTP {error.code}). Retry the same server cleanup."))
+    except Exception:
+        report(SSHFailure("cleanup_local", "server_cleanup", "Server cleanup could not finish. The private cleanup record is preserved for retry."))
+    return 5
 
 
 class Service:
@@ -445,12 +720,13 @@ class Service:
         result = 5
         error = ""
         diagnostic = {}
+        removing = data.get("action") == "remove"
         try:
             # Use a private result file for classified messages only. The child
             # and its remote commands keep ordinary stdout/stderr discarded.
             with tempfile.TemporaryDirectory(dir=RUNTIME, prefix="result-") as tmp:
                 result_file = pathlib.Path(tmp) / "diagnostic.json"
-                process = subprocess.Popen([sys.executable, "-I", "-B", __file__, "--install", str(result_file)],
+                process = subprocess.Popen([sys.executable, "-I", "-B", __file__, "--remove" if removing else "--install", str(result_file)],
                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, start_new_session=True)
                 with process.stdin:
@@ -462,19 +738,50 @@ class Service:
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-            error = "Installation timed out. Retry with the same server details."
+            error = ("Server cleanup timed out. Retry removal; the private cleanup record is preserved." if removing else
+                     "Installation timed out. Retry with the same server details.")
         except Exception:
             if process is not None and process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
-            error = "Installer unavailable."
+            error = "Server cleanup worker unavailable." if removing else "Installer unavailable."
         finally:
             data.clear()
             with self.lock:
                 job.update(diagnostic)
                 job.update(state="succeeded" if result == 0 else "failed",
-                           result="Management public key registered and verified with non-interactive SSH. Agent installation verified."
+                           result=("Server, dedicated management key and private fleet records removed." if removing else
+                                   "Management public key registered and verified with non-interactive SSH. Agent installation verified.")
                            if result == 0 else error or diagnostic.get("result") or RESULTS.get(result, RESULTS[5]))
+                if removing and result == 0:
+                    self.jobs = [other for other in self.jobs if other is job or other["id"] != job["id"]]
+
+    def pending_jobs(self):
+        """Expose recoverable local records even after the installer restarts."""
+        try:
+            plan = pathlib.Path(setup.load(CONFIG)["plan"])
+            cfg = setup.load(plan / "fleet.json")
+            installed = {n["id"] for n in cfg["hosts"]}
+            jobs = {job["id"]: dict(job) for job in reversed(self.jobs)}
+            pending = plan / ".onboarding"
+            for path in pending.glob("*/join.json"):
+                name = setup.identity(path.parent.name)
+                if name not in installed and name not in jobs:
+                    jobs[name] = {"id": name, "state": "unfinished", "result": "Unfinished enrollment can be retried or removed."}
+            for path in setup.MANAGED_SSH_DIR.glob("*/identity.json"):
+                name = setup.identity(setup.load(path)["id"])
+                if name not in installed and name not in jobs:
+                    jobs[name] = {"id": name, "state": "unfinished", "result": "Unfinished managed SSH registration."}
+            for path in (pending / ".deletions").glob("*.json"):
+                name = setup.identity(path.stem)
+                if name not in jobs or jobs[name].get("action") != "remove":
+                    jobs[name] = {"id": name, "action": "remove", "state": "cleanup_pending", "result": "Server cleanup incomplete. Retry removal."}
+            for name, job in jobs.items():
+                if name in installed:
+                    job["registered"] = True
+            return list(jobs.values())
+        except Exception:
+            return [dict(job) for job in self.jobs]
 
     def dispatch(self, request):
         action = request.get("action")
@@ -487,7 +794,7 @@ class Service:
                 return 400, "Unable to check verified releases. Check network access or wait for the active update."
         if action == "update_start":
             with self.lock:
-                if any(j["state"] == "installing" for j in self.jobs):
+                if any(j["state"] in ("installing", "removing") for j in self.jobs):
                     return 409, "An installation is already in progress."
                 try:
                     return 202, fleet_update.launch(request.get("tag", ""))
@@ -495,7 +802,7 @@ class Service:
                     return 400, "Update could not start. Check the release and ensure no fleet operation is active."
         if action == "status":
             with self.lock:
-                return 200, {"available": True, "jobs": [dict(j) for j in self.jobs]}
+                return 200, {"available": True, "jobs": self.pending_jobs()}
         if action == "host_key":
             try:
                 keys = scan_host_keys(*connection_fields(request))
@@ -504,18 +811,18 @@ class Service:
             except (ValueError, OSError, subprocess.SubprocessError):
                 return 400, "Invalid SSH endpoint or local SSH client unavailable."
             return 200, {"keys": [{"algorithm": key[0], "fingerprint": fp} for fp, key in keys.items()]}
-        if action != "install":
+        if action not in ("install", "remove"):
             return 400, "Invalid installer action."
         try:
-            name, *_ = installation_fields(request)
+            name = setup.identity(request.get("id")) if action == "remove" and not request.get("auth") else installation_fields(request)[0]
         except ValueError:
             return 400, "Invalid installation details."
         with self.lock:
             if fleet_update.status()["state"] in fleet_update.ACTIVE:
                 return 409, "A fleet update is already in progress."
-            if any(j["state"] == "installing" for j in self.jobs):
+            if any(j["state"] in ("installing", "removing") for j in self.jobs):
                 return 409, "An installation is already in progress."
-            job = {"id": name, "state": "installing", "result": "", "started": int(time.time())}
+            job = {"id": name, "action": action, "state": "removing" if action == "remove" else "installing", "result": "", "started": int(time.time())}
             self.jobs = [job, *self.jobs[:31]]
             threading.Thread(target=self.worker, args=(request, job), daemon=True).start()
             return 202, dict(job)
@@ -553,12 +860,13 @@ if __name__ == "__main__":
     os.umask(0o077)
     if CONFIG.is_symlink() or CONFIG.stat().st_uid != 0 or CONFIG.stat().st_mode & 0o077:
         sys.exit(2)
-    if len(sys.argv) == 3 and sys.argv[1] == "--install":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--install", "--remove"):
         try:
             setup.CAPTURE_SSH_ERRORS = True
             def report(failure):
                 setup.write(pathlib.Path(sys.argv[2]), failure.diagnostic())
-            sys.exit(install(json.load(sys.stdin), report))
+            operation = remove_server if sys.argv[1] == "--remove" else install
+            sys.exit(operation(json.load(sys.stdin), report))
         except Exception:
             sys.exit(2)
     Service().serve()

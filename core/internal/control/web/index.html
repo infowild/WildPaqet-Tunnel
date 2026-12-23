@@ -102,6 +102,7 @@
   </fieldset>
   <p class="notice wide">The installer needs root or passwordless sudo on the target. It installs the Agent and Probe, registers their certificates, and verifies the heartbeat. A dedicated management key is retained for fleet upgrades.</p>
   <button type="submit" class="primary" id="installer-submit" disabled>Install and register server</button>
+  <button type="button" id="installer-cleanup-credentials" class="danger" disabled>Retry cleanup with these SSH credentials</button>
 </form>
 <div id="installer-jobs" aria-live="polite"></div>
 </details>

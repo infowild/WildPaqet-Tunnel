@@ -36,7 +36,7 @@ On a Linux management workstation or server that can connect to the target
 servers over SSH, run:
 
 ```sh
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.10/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.11/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The wizard asks for the first server's IP or DNS name, SSH login, node name,
@@ -59,7 +59,7 @@ listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
 directory as the single script argument to install a different fleet. Downloads
 show progress, have connection and low-speed timeouts, and resume from the
-private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.10` (or the directory set by
+private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.11` (or the directory set by
 `WILDPAQET_DOWNLOAD_CACHE`). Set `WILDPAQET_IPV4_ONLY=1` to restrict the
 installer's downloads to IPv4.
 
@@ -97,10 +97,21 @@ with other fleet operations.
 Select **Install and register server** and wait for the successful installation
 status and the Agent heartbeat. The installer uses a verified cached archive
 matching the target architecture. An interrupted installation can be retried
-using the same server details. Local V4 uninstall removes the dedicated
-authorization on the installed host. Panel node revocation removes its Agent
-authentication; the original management plan and SSH access are separately
-managed for fleet maintenance.
+using the same server details. If bulk SSH transfer fails, a published release
+can be downloaded directly on the destination and verified against GitHub's
+release digest and the private bundle's binary manifest. Private profile files
+can be transferred in verified, small SSH stdin segments when SCP is unreliable.
+The target must have working authenticated SSH access and a usable route for
+the release archive.
+
+To remove an Agent server, first remove its dependent resources, then select
+**Delete server**. The installer verifies the remote installation's ownership,
+removes its V4 services and private files, revokes its dedicated SSH management
+key and removes the corresponding Controller and Fleet records. Failed or
+interrupted registrations can be removed from the installation jobs list. An
+interrupted cleanup retains a private recovery record for retry, including the
+option to supply the original verified SSH credentials if key login fails.
+Emergency node revocation remains available for immediate credential disabling.
 
 Fleet installation and upgrade enable this service automatically when they run
 on the original Controller host. For a manually upgraded Controller, enable it

@@ -96,30 +96,43 @@ func (cfg ProbeConfig) Validate() error {
 // CheckProbe is a small authenticated health signal, separate from the full
 // quality workload. It never contributes samples to optimizer rankings.
 func CheckProbe(ctx context.Context, client *http.Client, cfg ProbeConfig) bool {
-	if cfg.Validate() != nil {
-		return false
+	return checkProbeError(ctx, client, cfg) == nil
+}
+
+func checkProbeError(ctx context.Context, client *http.Client, cfg ProbeConfig) error {
+	if err := cfg.Validate(); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	frame := make([]byte, probeFrameBytes)
 	if _, err := rand.Read(frame); err != nil {
-		return false
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.URL, "/")+"/echo", bytes.NewReader(frame))
 	if err != nil {
-		return false
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	res, err := client.Do(req)
 	if err != nil {
-		return false
+		if requestError, ok := err.(*url.Error); ok {
+			err = requestError.Err
+		}
+		return fmt.Errorf("probe request: %w", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return false
+		return fmt.Errorf("probe HTTP %d", res.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, probeFrameBytes+1))
-	return err == nil && bytes.Equal(data, frame)
+	if err != nil {
+		return fmt.Errorf("probe response: %w", err)
+	}
+	if !bytes.Equal(data, frame) {
+		return fmt.Errorf("probe echo did not match the request")
+	}
+	return nil
 }
 
 // Measure executes the same bounded workload through an existing candidate

@@ -243,9 +243,12 @@ candidates keep their configuration. A redundant entry group must maintain at
 least two verified candidates per member, so delete the group or add a candidate
 before removing a tunnel that would violate that requirement. Resource IDs and
 ports are released after the entry and exit Agents acknowledge cleanup. Failed
-cleanup work remains available for retry under **Operations**. Server deletion
-removes an empty node from the Controller and disables its credential; its OS
-installation can be removed using the standalone V4 uninstaller.
+cleanup work remains available for retry under **Operations**. From **Servers**,
+deleting an empty Agent node starts verified remote removal of its V4 services,
+dedicated management key and private Fleet records. An unfinished enrollment
+can be removed from the same page. The server ID is reserved until cleanup is
+confirmed, then becomes available for a fresh enrollment. Emergency revocation
+disables the credential immediately and leaves cleanup for the operator.
 
 The optimization API also supports inspecting operator-supplied paired trials.
 The agent performs automatic periodic route measurements and changes the

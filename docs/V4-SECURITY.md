@@ -45,6 +45,13 @@ private-key login through a real isolated OpenSSH server, incorrect credential
 and host-key rejection, custom SSH ports, mode restrictions, retry, socket
 authorization, browser credential clearing and verified archive caching.
 
+Bulk-transfer recovery verifies the published release digest and compares its
+binary manifest to the private archive. Private profile fragments are sent via
+authenticated SSH stdin and each complete file is checksummed. Server cleanup
+checks fleet and node ownership before uninstalling the remote Agent, preserves
+unrelated operator keys, and releases the ID only after remote and local cleanup.
+Its root-private recovery record enables retry after interruption.
+
 The security scans cover published advisories for the exact checked dependency
 versions. Real WAN acceptance and ongoing updates remain part of deployment.
 

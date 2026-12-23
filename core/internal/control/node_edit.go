@@ -36,7 +36,7 @@ func (c *Controller) editNodeProfile(w http.ResponseWriter, r *http.Request) {
 	defer c.mu.Unlock()
 	id := r.PathValue("id")
 	profile, available := c.profiles[id]
-	if !available || c.detached[id] || c.revoked[id] {
+	if !available || c.enrollmentBlocked(id) {
 		http.Error(w, "managed server profile unavailable", 404)
 		return
 	}

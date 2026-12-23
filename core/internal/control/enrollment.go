@@ -11,13 +11,17 @@ import (
 )
 
 func (c *Controller) authorizedNodeLocked(r *http.Request, id string) bool {
-	if c.detached[id] {
+	if c.revoked[id] || c.cleanups[id] {
 		return false
 	}
-	if authorized(r, c.tokens[id]) {
+	if authorizedDigest(r, c.enrolled[id]) || (!c.detached[id] && authorized(r, c.tokens[id])) {
 		return true
 	}
-	return authorizedDigest(r, c.enrolled[id])
+	return false
+}
+
+func (c *Controller) enrollmentBlocked(id string) bool {
+	return c.revoked[id] || c.cleanups[id] || (c.detached[id] && !c.cleanedStatic[id])
 }
 
 func authorizedDigest(r *http.Request, digest string) bool {
@@ -42,7 +46,7 @@ func (c *Controller) enrollNode(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.nodes[req.ID]; ok || c.revoked[req.ID] || c.detached[req.ID] {
+	if _, ok := c.nodes[req.ID]; ok || c.enrollmentBlocked(req.ID) {
 		http.Error(w, "node already enrolled", 409)
 		return
 	}
@@ -71,15 +75,31 @@ func (c *Controller) enrollNode(w http.ResponseWriter, r *http.Request) {
 // remains available when a compromised enrolled credential must be disabled
 // immediately, even if native resources may still exist.
 func (c *Controller) removeNode(w http.ResponseWriter, r *http.Request) {
+	c.removeNodeState(w, r, false)
+}
+
+func (c *Controller) beginNodeCleanup(w http.ResponseWriter, r *http.Request) {
+	c.removeNodeState(w, r, true)
+}
+
+func (c *Controller) removeNodeState(w http.ResponseWriter, r *http.Request, cleanup bool) {
 	id := r.PathValue("id")
+	if !validID(id) {
+		http.Error(w, "invalid node ID", 400)
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if cleanup && c.cleanups[id] {
+		respond(w, map[string]string{"id": id})
+		return
+	}
 	node, ok := c.nodes[id]
-	if !ok {
+	if !ok && !cleanup {
 		http.Error(w, "server unavailable", 404)
 		return
 	}
-	if c.tokens[id] != "" && (node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute) {
+	if ok && c.tokens[id] != "" && c.enrolled[id] == "" && (node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute) {
 		http.Error(w, "wait for a fresh server report before deleting it", 409)
 		return
 	}
@@ -112,34 +132,78 @@ func (c *Controller) removeNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, job := range c.jobs {
-		if job.Node == id && (job.State == "pending" || c.jobProtected(job.ID)) {
+		related := job.Node == id
+		if cleanup {
+			if tunnel, exists := c.tunnels[job.Parent]; exists && (tunnel.Entry == id || tunnel.Exit == id) {
+				related = true
+			}
+		}
+		if related && (job.State == "pending" || c.jobProtected(job.ID)) {
 			http.Error(w, "wait for pending operations and delete dependent resources first", 409)
 			return
 		}
 	}
 	oldJobs := maps.Clone(c.jobs)
+	oldTunnels := maps.Clone(c.tunnels)
+	oldTickets := maps.Clone(c.onboarding)
+	wasDetached, wasRevoked, wasCleaned := c.detached[id], c.revoked[id], c.cleanedStatic[id]
 	digest := c.enrolled[id]
 	profile, hasProfile := c.profiles[id]
 	profileEdit, hasEdit := c.profileEdits[id]
+	metrics, hasMetrics := c.metrics[id]
 	if c.tokens[id] != "" {
 		c.detached[id] = true
+		delete(c.cleanedStatic, id)
 	} else {
-		delete(c.enrolled, id)
-		delete(c.profiles, id)
-		delete(c.profileEdits, id)
 		c.revoked[id] = true
 	}
+	delete(c.enrolled, id)
+	delete(c.profiles, id)
+	delete(c.profileEdits, id)
+	if cleanup {
+		c.cleanups[id] = true
+	}
+	for key, ticket := range c.onboarding {
+		if ticket.ID == id {
+			delete(c.onboarding, key)
+		}
+	}
 	delete(c.nodes, id)
+	delete(c.metrics, id)
+	removedTunnels := make(map[string]bool)
+	if cleanup {
+		for tunnelID, tunnel := range c.tunnels {
+			if (tunnel.Entry == id || tunnel.Exit == id) && tunnel.State == "removed" && !c.tunnelRemoving(tunnelID) {
+				removedTunnels[tunnelID] = true
+				delete(c.tunnels, tunnelID)
+			}
+		}
+	}
 	for jobID, job := range c.jobs {
-		if job.Node == id {
+		if job.Node == id || (removedTunnels[job.Parent] && job.State != "pending" && !c.jobProtected(jobID)) {
 			delete(c.jobs, jobID)
 		}
 	}
 	if err := c.saveJobs(); err != nil {
-		c.nodes[id] = node
+		if ok {
+			c.nodes[id] = node
+		}
 		c.jobs = oldJobs
-		delete(c.detached, id)
-		delete(c.revoked, id)
+		c.tunnels = oldTunnels
+		c.onboarding = oldTickets
+		if hasMetrics {
+			c.metrics[id] = metrics
+		}
+		delete(c.cleanups, id)
+		if !wasDetached {
+			delete(c.detached, id)
+		}
+		if !wasRevoked {
+			delete(c.revoked, id)
+		}
+		if wasCleaned {
+			c.cleanedStatic[id] = true
+		}
 		if digest != "" {
 			c.enrolled[id] = digest
 		}
@@ -152,7 +216,45 @@ func (c *Controller) removeNode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not persist server removal", 500)
 		return
 	}
-	delete(c.metrics, id)
+	respond(w, map[string]string{"id": id})
+}
+
+// The management worker calls finish only after remote and private plan
+// cleanup completed. Retired static credentials remain disabled permanently.
+func (c *Controller) finishNodeCleanup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cleanups[id] {
+		if _, present := c.nodes[id]; !present && validID(id) && !c.enrollmentBlocked(id) {
+			respond(w, map[string]string{"id": id})
+			return
+		}
+		http.Error(w, "no pending server cleanup", 409)
+		return
+	}
+	wasRevoked := c.revoked[id]
+	oldTickets := maps.Clone(c.onboarding)
+	delete(c.cleanups, id)
+	delete(c.revoked, id)
+	if c.detached[id] {
+		c.cleanedStatic[id] = true
+	}
+	for key, ticket := range c.onboarding {
+		if ticket.ID == id {
+			delete(c.onboarding, key)
+		}
+	}
+	if err := c.saveJobs(); err != nil {
+		c.cleanups[id] = true
+		if wasRevoked {
+			c.revoked[id] = true
+		}
+		delete(c.cleanedStatic, id)
+		c.onboarding = oldTickets
+		http.Error(w, "could not persist cleanup completion", 500)
+		return
+	}
 	respond(w, map[string]string{"id": id})
 }
 

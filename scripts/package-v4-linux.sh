@@ -19,7 +19,7 @@ mkdir -p -- "$bundle/scripts" "$bundle/docs" "$bundle/deploy/systemd" "$bundle/d
 bash "$root/scripts/stage-v4-linux.sh" "$bundle/bin"
 install -m 0755 "$root/scripts/install-v4-service.sh" "$bundle/scripts/"
 install -m 0755 "$root/scripts/setup-v4.sh" "$root/scripts/setup-v4.py" "$bundle/scripts/"
-install -m 0755 "$root/scripts/enrollment_service.py" "$root/scripts/fleet_update.py" "$root/scripts/ssh-askpass.sh" "$bundle/scripts/"
+install -m 0755 "$root/scripts/enrollment_service.py" "$root/scripts/fleet_update.py" "$root/scripts/ssh-askpass.sh" "$root/scripts/remove-enrolled-node.py" "$bundle/scripts/"
 install -m 0755 "$root/scripts/build-v4-rust-engines.sh" "$bundle/scripts/"
 mkdir "$bundle/deploy/rust-engines"
 install -m 0644 "$root/deploy/rust-engines/"*.py "$root/deploy/rust-engines/"*.lock "$bundle/deploy/rust-engines/"

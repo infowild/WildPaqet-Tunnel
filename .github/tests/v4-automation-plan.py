@@ -41,7 +41,8 @@ class PlanTest(unittest.TestCase):
                 if path == "/v1/nodes":
                     return [{"id": "iran", "online": True, "probe_configured": True}]
                 self.fail(f"unexpected API call {path}")
-            def transfer(node, profile, archive, digest, dependencies):
+            def transfer(node, profile, archive, digest, dependencies, upload_record=None):
+                self.assertEqual(upload_record, plan / ".onboarding" / "iran" / "join.json")
                 self.assertEqual(node["id"], "iran")
                 self.assertEqual(setup.load(profile / "agent.json")["controller"], "https://panel.example.com:49152")
                 self.assertEqual(setup.load(profile / "profile.json")["management_hostname"], "panel.example.com")

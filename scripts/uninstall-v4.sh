@@ -9,16 +9,19 @@ Usage (root): uninstall-v4.sh [--dry-run | --apply] [--operator-data] [--plan DI
   --apply          Stop services and permanently remove local V4 state.
   --operator-data  Also remove this user's default fleet plan and V4 download cache.
   --plan DIRECTORY Remove a specific verified private fleet plan instead of the default.
+  --preserve-management-key  Retain the dedicated SSH key for verified fleet cleanup.
 EOF
 }
 apply=false
 operator_data=false
+preserve_management_key=false
 plan=''
 while (( $# )); do
     case $1 in
         --dry-run) apply=false ;;
         --apply) apply=true ;;
         --operator-data) operator_data=true ;;
+        --preserve-management-key) preserve_management_key=true ;;
         --plan) [[ $# -ge 2 ]] || { usage; exit 2; }; plan=$2; shift ;;
         --help|-h) usage; exit 0 ;;
         *) usage; exit 2 ;;
@@ -37,6 +40,7 @@ fi
 units=(wildcontrol-enrollment wildcontrol-lb wildcontrol-vrrp wildcontrol-controller wildcontrol-agent wildcontrol-probe)
 accounts=(wildcontrol-controller wildcontrol-agent wildcontrol-probe)
 paths=(/etc/wildcontrol /usr/local/libexec/wildpaqet /var/lib/wildcontrol-controller /var/lib/wildcontrol-agent /var/lib/wildcontrol-enrollment /run/wildcontrol-enrollment /run/wildcontrol-vrrp.pid /run/wildcontrol-vrrp-child.pid)
+if ! "$preserve_management_key"; then paths+=(/var/lib/wildcontrol-node-cleanup.json); fi
 shopt -s nullglob
 for link_unit in /etc/systemd/system/wildcontrol-management-link-*.service; do
     name=${link_unit##*/}
@@ -186,7 +190,7 @@ for name in "${!cert_names[@]}"; do
         fi
     fi
 done
-if [[ -f /etc/wildcontrol/managed-ssh.json ]]; then
+if [[ -f /etc/wildcontrol/managed-ssh.json ]] && ! "$preserve_management_key"; then
     echo '+ Remove the dedicated WildControl management key from its SSH account'
     if "$apply"; then
         python3 - /etc/wildcontrol/managed-ssh.json <<'PY'

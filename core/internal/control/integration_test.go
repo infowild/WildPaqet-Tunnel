@@ -176,6 +176,9 @@ func TestCommonProbe(t *testing.T) {
 		t.Fatalf("invalid probe result: %+v", result)
 	}
 	cfg.Token = strings.Repeat("x", 32)
+	if err := checkProbeError(context.Background(), s.Client(), cfg); err == nil || err.Error() != "probe HTTP 401" {
+		t.Fatalf("probe authorization failure was not diagnosed: %v", err)
+	}
 	result, err = Measure(context.Background(), s.Client(), cfg)
 	if err == nil || result.Verified || result.Received != 0 {
 		t.Fatal("invalid credential accepted")
