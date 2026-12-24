@@ -298,6 +298,8 @@ jobs:
           sha256sum --check SHA256SUMS
       - name: Verify packaged panel installer and credential helper
         run: sudo python3 .github/tests/v4-panel-enrollment.py --verify-bundle dist-v4/wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
+      - name: Test packaged Agent installation on a fresh filesystem
+        run: sudo unshare --mount --propagation private bash .github/tests/v4-fresh-agent-install.sh dist-v4/wildpaqet-v4-linux-${{ matrix.arch }}.tar.gz
       - name: Test four native engines and WildBack carriers
         run: sudo unshare --net python3 .github/tests/v4-wildback.py "$PWD/dist-v4/wildpaqet-v4/bin"
 

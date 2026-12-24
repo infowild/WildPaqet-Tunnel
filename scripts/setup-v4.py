@@ -924,7 +924,9 @@ def apply(directory, dependencies):
             "system CA bundle missing; install ca-certificates or use --dependencies"
         )
     installer = ROOT / "scripts/install-v4-service.sh"
-    ETC.mkdir(mode=0o755, exist_ok=True)
+    # Create the shared directory with an explicit mode despite the private umask.
+    if not ETC.is_dir():
+        run("install", "-d", "-m", "0755", ETC)
     if "agent" in roles and set(roles) <= {"agent", "probe"}:
         # Record ownership before service preparation can leave partial files.
         agent = load(directory / "agent.json")
@@ -934,6 +936,11 @@ def apply(directory, dependencies):
                      "ca_digest": hashlib.sha256((directory / "fleet-ca.crt").read_bytes()).hexdigest()}
         if marker.is_symlink() or marker.exists() and load(marker) != ownership:
             raise ValueError("existing installation ownership differs")
+        if marker.is_file() and not ETC.is_symlink():
+            directory_info = ETC.stat()
+            if directory_info.st_uid == 0 and directory_info.st_mode & 0o7777 == 0o700:
+                # Resume a matching enrollment left by the old mkdir under umask 077.
+                ETC.chmod(0o755)
         write(marker, ownership)
     for role in roles:
         if role != "lb":
