@@ -9,7 +9,7 @@ if [[ $(readlink /proc/self/ns/mnt) == "$(readlink /proc/1/ns/mnt)" ]]; then
 fi
 
 archive=$(realpath "$1")
-lab=$(mktemp -d /run/wild-fresh-agent.XXXXXX)
+lab=$(mktemp -d /tmp/wild-fresh-agent.XXXXXX)
 mounts=()
 cleanup() {
     for (( index=${#mounts[@]}-1; index>=0; index-- )); do
@@ -44,6 +44,8 @@ esac
 SCRIPT
 chmod 0755 "$lab/mock-bin/systemctl"
 export PATH="$lab/mock-bin:$PATH" WILD_INSTALL_LAB="$lab"
+# Fail before installing anything if the runner mounted the shim with noexec.
+"$lab/mock-bin/systemctl" daemon-reload
 
 profile="$lab/profile"
 printf '%s\n' '{"id":"entry","cluster":"install-lab","roles":["agent"]}' > "$profile/profile.json"
