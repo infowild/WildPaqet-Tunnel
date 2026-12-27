@@ -7,6 +7,9 @@ let metricRevision = 0, metricSamples = [], rankingRevision = 0;
 let activePage = "", pollTimer = null;
 let installerAvailable = false, installerRunning = false, installerPoll = null, installerJobsSignature = "";
 let updateAvailable = false, updateRunning = false, updateBusy = false, updatePoll = null, updateCandidate = "";
+const pendingRequests = new Set();
+let trafficSamples = new Map();
+const trafficTotals = new Map();
 const pages = {
   overview: ["Overview", "Monitor the health and activity of your network."],
   servers: ["Servers", "Enroll servers and review their resource usage and connectivity."],
@@ -98,7 +101,13 @@ function setConnection(state, label, detail) {
   if (connected) { $("login-feedback").hidden = true; document.title = `${pages[activePage || "overview"][0]} · WildPaqet Control`; }
   else document.title = "Admin sign in · WildPaqet Control";
   $("login").querySelector("button").textContent = state === "connecting" ? "Connecting…" : "Connect";
-  if(state!=="connected") $("network-flow").dataset.flow="idle";
+  if (state === "stale") {
+    trafficSamples.clear();
+    $("flow-state").textContent = "Last received data";
+    $("throughput").textContent = "—";
+    $("throughput-detail").textContent = "Connection interrupted";
+    for (const rate of $("path-map").querySelectorAll(".path-rate")) rate.textContent = "—";
+  }
   $("login").querySelector("button").disabled = state === "connecting";
   for (const form of document.querySelectorAll(".workspace-page form")) {
     form.inert = !connected;
@@ -113,6 +122,8 @@ const mediaTheme = window.matchMedia("(prefers-color-scheme: light)");
 function applyTheme() {
   const requested = $("theme").value;
   document.documentElement.dataset.theme = requested === "system" ? (mediaTheme.matches ? "light" : "dark") : requested;
+  $("theme-toggle").setAttribute("aria-pressed", String(document.documentElement.dataset.theme === "dark"));
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
   if (activePage === "monitoring") drawMetrics(metricSamples);
 }
 $("theme-toggle").addEventListener("click", () => { $("theme").value = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; savePreference("wildcontrol-theme",$("theme").value); applyTheme(); });
@@ -125,6 +136,12 @@ function renderSearch() {
   if(!result.children.length){const empty=document.createElement("p");empty.className="muted";empty.textContent="No matching pages.";result.append(empty);}
 }
 $("view-search").addEventListener("click",()=>{$("page-query").value="";renderSearch();$("search-dialog").showModal();$("page-query").focus();});
+document.addEventListener("keydown", event => {
+  if (!connected || event.repeat || !(event.ctrlKey || event.metaKey) || event.altKey ||
+      event.shiftKey || event.key.toLowerCase() !== "k" || document.querySelector("dialog[open]")) return;
+  event.preventDefault();
+  $("view-search").click();
+});
 $("page-query").addEventListener("input",renderSearch);
 $("close-search").addEventListener("click",()=>$("search-dialog").close());
 function confirmAction(message) {
@@ -140,7 +157,6 @@ function setPolling() {
   if (connected) {
     const last = $("last-sync").textContent.replace(/ · paused$/, "");
     $("last-sync").textContent = last + (delay === 0 ? " · paused" : "");
-    $("network-flow").dataset.flow=delay>0&&Number($("flow-lanes").textContent)>0?"active":"idle";
   }
 }
 $("theme").addEventListener("change", () => { savePreference("wildcontrol-theme", $("theme").value); applyTheme(); });
@@ -268,23 +284,31 @@ function replaceOptions(select, choices) {
 }
 async function api(path, credential, payload) {
   const current = generation;
-  const response = await fetch(path, {
-    method: payload ? "POST" : "GET",
-    headers: { "Authorization": "Bearer " + credential, "Content-Type": "application/json" },
-    body: payload ? JSON.stringify(payload) : undefined,
-    cache: "no-store", redirect: "error"
-  });
-  if (!response.ok) {
-    const error = new Error((await response.text()).trim() || `HTTP ${response.status}`);
-    error.status = response.status;
-    throw error;
+  const request = {};
+  pendingRequests.add(request);
+  $("top-progress").toggleAttribute("data-busy", true);
+  try {
+    const response = await fetch(path, {
+      method: payload ? "POST" : "GET",
+      headers: { "Authorization": "Bearer " + credential, "Content-Type": "application/json" },
+      body: payload ? JSON.stringify(payload) : undefined,
+      cache: "no-store", redirect: "error"
+    });
+    if (!response.ok) {
+      const error = new Error((await response.text()).trim() || "HTTP " + response.status);
+      error.status = response.status;
+      throw error;
+    }
+    if (path === "/v1/nodes" && generation === current && credential === token) {
+      const version = response.headers.get("X-WildControl-Version") || "Unavailable";
+      $("panel-version").textContent = "WildControl " + version;
+      $("settings-version").textContent = version;
+    }
+    return await response.json();
+  } finally {
+    pendingRequests.delete(request);
+    $("top-progress").toggleAttribute("data-busy", pendingRequests.size > 0);
   }
-  if (path === "/v1/nodes" && generation === current && credential === token) {
-    const version = response.headers.get("X-WildControl-Version") || "Unavailable";
-    $("panel-version").textContent = `WildControl ${version}`;
-    $("settings-version").textContent = version;
-  }
-  return response.json();
 }
 function cell(row, value, style = "") {
   const td = row.insertCell(); td.textContent = value ?? "—"; td.className = style; return td;
@@ -296,9 +320,9 @@ function actionButton(container,label,action,danger=false){const button=document
 async function perform(path, payload, message) {
   if (!token || !connected) return;
   const button = document.activeElement?.closest("button");
-  if (!await confirmAction(message)) return;
-  if (!token || !connected) return;
   const current = generation;
+  if (!await confirmAction(message)) return;
+  if (generation !== current || !token || !connected) return;
   if (button) button.disabled = true;
   notice("Submitting operation…");
   try {
@@ -338,6 +362,180 @@ const engineNames = {wildpaqet: "WildPaqet", wildguard: "WildGuard", wildspeed: 
 const formatProbeSpeed = value => Number.isFinite(value) ? (value / 8).toFixed(2) + " MB/s" : "—";
 const poolLabel = engine => engine === "wildback" ? "native pool connections" : "healthy lanes";
 const hasPoolTelemetry = (engine, value) => !!value && (engine !== "wildguard" || value.total_pool > 0);
+const sampleKey = (node, instance, engine) => JSON.stringify([node, instance, engine]);
+function formatBytes(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let unit = 0;
+  while (bytes >= 1000 && unit < units.length - 1) {
+    bytes /= 1000;
+    unit++;
+  }
+  return bytes.toFixed(unit > 0 && bytes < 10 ? 1 : 0) + " " + units[unit];
+}
+function updateTraffic(nodes) {
+  const samples = new Map();
+  const nodeIDs = new Set(nodes.map(node => node.id));
+  for (const id of trafficTotals.keys()) {
+    if (!nodeIDs.has(id)) trafficTotals.delete(id);
+  }
+  for (const node of nodes) {
+    const at = Date.parse(node.last_seen);
+    if (!node.online || !Number.isFinite(at)) continue;
+    for (const instance of node.instances || []) {
+      const tx = instance.telemetry?.tx_bytes, rx = instance.telemetry?.rx_bytes;
+      if (!Number.isSafeInteger(tx) || tx < 0 || !Number.isSafeInteger(rx) || rx < 0) continue;
+      const key = sampleKey(node.id, instance.id, instance.engine);
+      const previous = trafficSamples.get(key);
+      const sample = {at, tx, rx, rate: null};
+      if (previous && at <= previous.at) {
+        samples.set(key, previous);
+        continue;
+      }
+      if (previous && tx >= previous.tx && rx >= previous.rx) {
+        const sent = tx - previous.tx, received = rx - previous.rx;
+        sample.rate = (sent + received) * 1000 / (at - previous.at);
+        const totals = trafficTotals.get(node.id) || {tx: 0, rx: 0};
+        totals.tx += sent;
+        totals.rx += received;
+        trafficTotals.set(node.id, totals);
+      }
+      samples.set(key, sample);
+    }
+  }
+  trafficSamples = samples;
+  renderTrafficTotals(nodes);
+}
+function renderTrafficTotals(nodes) {
+  const table = $("observed-traffic");
+  table.replaceChildren();
+  for (const node of nodes) {
+    const totals = trafficTotals.get(node.id);
+    if (!totals) continue;
+    const row = table.insertRow();
+    cell(row, node.display_name || node.id);
+    cell(row, formatBytes(totals.tx));
+    cell(row, formatBytes(totals.rx));
+  }
+  $("reset-traffic").disabled = !table.rows.length;
+  if (!table.rows.length) emptyRow(table, 3, "Waiting for consecutive server reports with traffic counters.");
+}
+$("reset-traffic").addEventListener("click", () => {
+  trafficSamples.clear();
+  trafficTotals.clear();
+  updateTraffic(availableNodes);
+  renderLivePaths(availableNodes, tunnelInventory);
+  decorateTable($("observed-traffic"));
+});
+function panelElement(tag, text, className = "") {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+function renderLivePaths(nodes, tunnels) {
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  function endpoint(id, role) {
+    const node = byId.get(id);
+    const element = panelElement("div", "", "path-node");
+    element.toggleAttribute("data-offline", !!node && !node.online);
+    element.append(panelElement("small", role), panelElement("strong", node?.display_name || id));
+    return element;
+  }
+  const rates = new Map();
+  const active = tunnels.filter(tunnel => tunnel.state === "active" && !tunnel.deleting);
+  for (const tunnel of active) {
+    const entry = trafficSamples.get(sampleKey(tunnel.entry, tunnel.id, tunnel.engine));
+    const exit = trafficSamples.get(sampleKey(tunnel.exit, tunnel.id, tunnel.engine));
+    const rate = entry?.rate ?? exit?.rate;
+    if (rate != null) rates.set(tunnel.id, rate);
+  }
+  const total = [...rates.values()].reduce((sum, rate) => sum + rate, 0);
+  $("throughput").textContent = rates.size ? formatBytes(total) + "/s" : "—";
+  $("throughput-detail").textContent = rates.size
+    ? rates.size + " of " + active.length + " active tunnels measured"
+    : active.length ? "Waiting for consecutive server reports" : "No active tunnels";
+  const paths = $("path-map"), limit = 10;
+  paths.replaceChildren();
+  for (const tunnel of tunnels.slice(0, limit)) {
+    const row = panelElement("li", "", "path-row");
+    const center = panelElement("div", "", "path-name");
+    const state = tunnel.deleting ? "Deleting" : tunnel.state.replaceAll("_", " ");
+    const rate = rates.get(tunnel.id);
+    center.append(panelElement("strong", tunnel.id), panelElement("small", (engineNames[tunnel.engine] || tunnel.engine) + " · " + state),
+      panelElement("span", rate == null ? "—" : formatBytes(rate) + "/s", "path-rate"));
+    row.append(endpoint(tunnel.entry, "Entry"), center, endpoint(tunnel.exit, "Exit"));
+    paths.append(row);
+  }
+  paths.hidden = !tunnels.length;
+  $("path-empty").hidden = !!tunnels.length;
+  $("path-more").hidden = tunnels.length <= limit;
+  $("path-more").textContent = tunnels.length > limit ? "View all " + tunnels.length + " tunnels" : "";
+}
+let attentionSignature = "";
+function renderAttention(nodes, jobs, tunnels, groups, services, removals) {
+  const issues = [];
+  const add = (text, page, severity = "crit") => issues.push({text, page, severity});
+  for (const node of nodes) {
+    const name = node.display_name || node.id;
+    if (!node.online) {
+      add(name + " is offline", "servers");
+      continue;
+    }
+    const resources = node.resources;
+    if (resources?.cpu_percent >= 90) add(name + " has high CPU use", "servers", "warn");
+    if (resources?.memory_total > 0 && resources.memory_available <= resources.memory_total * .1) {
+      add(name + " has high memory use", "servers", "warn");
+    }
+    for (const instance of node.instances || []) {
+      const detail = name + " · " + instance.id;
+      const pool = instance.telemetry;
+      if (instance.error) add(detail + " reported an instance error", "monitoring");
+      else if (instance.state === "active" && instance.engine !== "wildback" && pool?.total_pool > pool?.healthy_pool) {
+        add(detail + " has degraded lanes", "monitoring", pool.healthy_pool ? "warn" : "crit");
+      }
+    }
+    for (const route of node.routes || []) {
+      if (route.ready === false) add(name + " · " + route.id + " is not ready", "services", "warn");
+    }
+  }
+  for (const tunnel of tunnels) {
+    if (!tunnel.deleting && (tunnel.error || tunnel.state.includes("failed"))) add(tunnel.id + " reported a tunnel error", "tunnels");
+  }
+  for (const group of groups) {
+    if (group.vip_conflict) add(group.id + " has a virtual IP conflict", "failover");
+    else if (!group.removing && group.ready < 2) add(group.id + " has fewer than two ready entries", "failover", "warn");
+  }
+  for (const service of services) {
+    for (const port of service.ports || []) {
+      if (port.error) add(service.id + " · " + port.route.listen + " reported a service error", "services");
+    }
+  }
+  for (const job of jobs) {
+    if (job.state === "failed") add(job.node + " · " + job.action + " failed", "operations");
+  }
+  for (const removal of removals) {
+    if (removal.state === "failed") add(removal.target + " deletion failed", "operations");
+  }
+  issues.sort((a, b) => a.severity.localeCompare(b.severity) || a.text.localeCompare(b.text));
+  const signature = JSON.stringify(issues);
+  if (signature === attentionSignature) return;
+  attentionSignature = signature;
+  $("attention").hidden = !issues.length;
+  $("attention-summary").textContent = issues.length === 1 ? "1 issue" : issues.length + " issues";
+  const list = $("attention-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const rows = issues.map(issue => {
+    const row = panelElement("li", "", "attention-item");
+    const link = panelElement("a", "Open " + pages[issue.page][0], "text-link attention-link");
+    link.href = "#" + issue.page;
+    row.append(panelElement("strong", issue.text), panelElement("span", issue.severity === "crit" ? "Critical" : "Warning", "badge " + issue.severity), link);
+    return row;
+  });
+  list.replaceChildren(...rows);
+  if (focused) {
+    rows.find(row => row.textContent === focused.parentElement.textContent)?.querySelector("a").focus({preventScroll: true});
+  }
+}
 function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasData = false) {
   const engines = $("engine-health"); engines.replaceChildren();
   for (const [engine, name] of Object.entries(engineNames)) {
@@ -352,7 +550,16 @@ function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasDat
     state.textContent = !hasData ? "Awaiting connection" : !instances.length ? "No instances" : `${active}/${instances.length} active`;
     state.classList.add(active > 0 ? "online" : "muted");
     detail.textContent = reporting.length ? `${healthy}/${lanes} ${poolLabel(engine)} · ${reporting.length} reporting` : "No native pool telemetry reported";
-    row.append(title, state, detail); engines.append(row);
+    row.append(title, state, detail);
+    if (lanes > 0) {
+      const meter = panelElement("div", "", "meter");
+      meter.setAttribute("aria-hidden", "true");
+      meter.dataset.level = healthy === lanes ? "ok" : healthy ? "warn" : "crit";
+      meter.style.setProperty("--v", Math.min(100, 100 * healthy / lanes) + "%");
+      meter.append(document.createElement("i"));
+      row.append(meter);
+    }
+    engines.append(row);
   }
   const routes = nodes.flatMap(node => node.routes || []);
   $("active-tunnels").textContent = hasData ? `${tunnels.filter(t => t.state === "active").length}/${tunnels.length}` : "—";
@@ -364,7 +571,6 @@ function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasDat
   $("nav-pending").hidden = !pending;
   const online=nodes.filter(n=>n.online).length, lanes=nodes.flatMap(n=>n.online?(n.instances||[]):[]).filter(i=>i.engine!=="wildback").reduce((sum,i)=>sum+(i.telemetry?.healthy_pool||0),0);
   $("flow-nodes").textContent=hasData?`${online}/${nodes.length}`:"—";$("flow-lanes").textContent=hasData?lanes:"—";$("flow-state").textContent=hasData?"Reporting":"Awaiting data";
-  $("network-flow").dataset.flow=hasData&&online>0&&lanes>0&&$("polling").value!=="0"?"active":"idle";
 }
 function render(nodes, jobs, tunnels, groups, services, removals) {
   const focus = currentRowFocus();
@@ -460,6 +666,9 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   $("instances").textContent = instances; $("pools").textContent = telemetry ? `${healthy}/${total}` : "—";
   $("pending").textContent = jobs.filter(j => j.state === "pending").length;
   updateMetricTargets(nodes);
+  updateTraffic(nodes);
+  renderLivePaths(nodes, tunnels);
+  renderAttention(nodes, jobs, tunnels, groups, services, removals);
   renderOverview(nodes, jobs, tunnels, groups, true);
   decorateTables();
   restoreRowFocus(focus);
@@ -505,6 +714,10 @@ $("login").addEventListener("submit", async event => {
 });
 function disconnect(message = true) {
   generation++; rankingRevision++; token = ""; connected = false; refreshTask = null; tunnelInventory = []; availableNodes = []; removalPlans=[];
+  pendingRequests.clear(); $("top-progress").removeAttribute("data-busy");
+  trafficSamples.clear(); trafficTotals.clear();
+  renderLivePaths([], []); renderAttention([], [], [], [], [], []);
+  renderTrafficTotals([]);
   setConnection("disconnected", "Disconnected", "Connect to start");
   installerAvailable = false; installerRunning = false; installerPoll = null; installerJobsSignature = "";
   $("installer-jobs").replaceChildren();
@@ -525,7 +738,9 @@ function disconnect(message = true) {
   for (const id of ["nodes","instances","pools","pending"]) $(id).textContent = "—";
   for (const select of document.querySelectorAll("select[multiple]")) syncChoiceList(select);
   for (const filter of tableSearch.values()) filter.search.value = "";
-  for (const body of document.querySelectorAll("tbody")) emptyRow(body, body.closest("table").tHead.rows[0].cells.length, "Connect to view records.");
+  for (const body of document.querySelectorAll("tbody")) {
+    if (body.id !== "observed-traffic") emptyRow(body, body.closest("table").tHead.rows[0].cells.length, "Connect to view records.");
+  }
   updateMetricTargets([]); metricRevision++; drawMetrics([]); renderOverview(); decorateTables();
   if (message) notice("Disconnected. Session data cleared.");
   $("token").focus();
@@ -1114,7 +1329,7 @@ function drawMetrics(samples) {
   ctx.fillText("MB/s", 6, bottom + 18);
   ctx.fillText(new Date(first).toLocaleTimeString(), left, height - 8);
   const endLabel = new Date(end).toLocaleTimeString(); ctx.fillText(endLabel, right - ctx.measureText(endLabel).width, height - 8);
-  for (const [key, color] of [["tx", "--accent"], ["rx", "--blue"]]) {
+  for (const [key, color] of [["tx", "--tx"], ["rx", "--rx"]]) {
     ctx.strokeStyle = colors.getPropertyValue(color).trim(); ctx.lineWidth = 2; ctx.beginPath(); let previous = null;
     ctx.setLineDash(key === "rx" ? [5,3] : []);
     for (const point of points) {
@@ -1132,6 +1347,7 @@ $("metric-target").addEventListener("change", () => { drawMetrics([]); refreshMe
 window.addEventListener("resize", () => { if (activePage === "monitoring") drawMetrics(metricSamples); });
 
 initTables(); initChoices();
+$("reset-traffic").disabled = true;
 for (const body of document.querySelectorAll("tbody")) emptyRow(body, body.closest("table").tHead.rows[0].cells.length, "Connect to view records.");
 for (const [id, key, fallback] of [["theme", "wildcontrol-theme", "dark"], ["polling", "wildcontrol-polling", "2000"]]) {
   const select = $(id), value = readPreference(key, fallback);
