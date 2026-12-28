@@ -103,6 +103,44 @@ class EnrollmentSecurity(unittest.TestCase):
             enrollment.confirm_key_command(result, "key_verification", "WILDCONTROL_KEY_VERIFIED")
         self.assertEqual(failure.exception.category, "public_key_registration")
 
+    def test_key_verification_retries_only_timeouts(self):
+        args = ["ssh", "wp-managed-test"]
+        marker = "WILDCONTROL_KEY_VERIFIED"
+        success = subprocess.CompletedProcess(args, 0, marker + "\n", "")
+        timeout = subprocess.CompletedProcess(args, 255, "", "Connection timed out during banner exchange")
+        process_timeout = subprocess.TimeoutExpired(args, 20)
+        rejected = subprocess.CompletedProcess(args, 255, "", "Permission denied (publickey).")
+        missing = subprocess.CompletedProcess(args, 43, "", "")
+        with patch.object(enrollment.time, "sleep"), patch.object(enrollment.subprocess, "run") as run:
+            run.side_effect = [timeout, success]
+            self.assertTrue(enrollment.verify_management_key(args, "key\n", marker))
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+            run.reset_mock()
+            run.side_effect = [process_timeout, timeout]
+            with self.assertRaisesRegex(enrollment.SSHFailure, "timed out twice"):
+                enrollment.verify_management_key(args, "key\n", marker, allow_unregistered=True)
+            self.assertEqual(run.call_count, 2)
+            for result in (rejected, missing):
+                run.reset_mock()
+                run.side_effect = [result, result]
+                self.assertFalse(enrollment.verify_management_key(args, "key\n", marker, allow_unregistered=True))
+                with self.assertRaises(enrollment.SSHFailure):
+                    enrollment.verify_management_key(args, "key\n", marker)
+                self.assertEqual(run.call_count, 2)
+            for returncode, error, category in (
+                (255, "Host key verification failed.", "fingerprint"),
+                (255, "Connection refused", "network"),
+                (1, "Connection timed out", "network"),
+            ):
+                with self.subTest(error=error, returncode=returncode):
+                    run.reset_mock()
+                    run.side_effect = [subprocess.CompletedProcess(args, returncode, "", error), success]
+                    with self.assertRaises(enrollment.SSHFailure) as failure:
+                        enrollment.verify_management_key(args, "key\n", marker, allow_unregistered=True)
+                    self.assertEqual(failure.exception.category, category)
+                    run.assert_called_once()
+
     def test_worker_reports_classified_failure(self):
         service = enrollment.Service()
         job = {"id": "test", "state": "installing", "result": ""}

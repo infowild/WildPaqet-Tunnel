@@ -43,10 +43,11 @@ FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 class SSHFailure(ValueError):
     """A bounded diagnostic safe to return to the panel, including on retries."""
 
-    def __init__(self, category, phase, message):
+    def __init__(self, category, phase, message, *, timed_out=False):
         super().__init__(message)
         self.category = category
         self.phase = phase
+        self.timed_out = timed_out
 
     def diagnostic(self):
         phase = self.phase.replace("_", " ").capitalize()
@@ -61,10 +62,11 @@ def ssh_failure(phase, stderr, returncode, auth="key"):
     error = (stderr or "").lower()
     if "ssh_askpass:" in error or "cat: /proc/" in error:
         return SSHFailure("ssh_askpass", phase, "The local SSH credential helper could not execute or read protected memory.")
+    timeouts = ("connection timed out", "operation timed out", "connection timeout", "timed out during banner exchange")
     network_errors = (
         (("could not resolve hostname", "getaddrinfo", "name or service not known", "temporary failure in name resolution"), "DNS resolution failed."),
         (("connection refused",), "TCP connection refused by the SSH endpoint."),
-        (("connection timed out", "operation timed out", "connection timeout", "timed out during banner exchange"), "SSH connection timed out."),
+        (timeouts, "SSH connection timed out."),
         (("no route to host", "network is unreachable", "host is unreachable"), "SSH host or network is unreachable."),
         (("connection reset", "connection closed", "broken pipe"), "SSH connection was reset or closed."),
     )
@@ -84,7 +86,7 @@ def ssh_failure(phase, stderr, returncode, auth="key"):
         return SSHFailure("ssh_forwarding", phase, "SSH remote port forwarding failed. Check the server forwarding policy and requested listener.")
     for patterns, message in network_errors:
         if any(pattern in error for pattern in patterns):
-            return SSHFailure("network", phase, message)
+            return SSHFailure("network", phase, message, timed_out=returncode == 255 and patterns == timeouts)
     if any(message in error for message in ("no matching", "protocol mismatch", "invalid ssh", "kex_exchange_identification", "banner exchange")):
         return SSHFailure("ssh_protocol", phase, "SSH protocol negotiation failed. Check the SSH service and supported algorithms.")
     if phase == "management_link" and returncode == 0:
@@ -98,7 +100,7 @@ def ssh_command(args, phase, timeout, *, capture_stdout=False, **kwargs):
         return subprocess.run(args, stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL, stderr=subprocess.PIPE,
                               text=True, errors="replace", env=env, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired:
-        raise SSHFailure("network", phase, "SSH operation timed out.") from None
+        raise SSHFailure("network", phase, "SSH operation timed out.", timed_out=True) from None
     except OSError:
         raise SSHFailure("ssh_client", phase, "Unable to start the local SSH client.") from None
 
@@ -123,6 +125,25 @@ def confirm_key_command(result, phase, marker, auth="key"):
         raise bootstrap_failure(result, phase, auth)
     if marker not in result.stdout.splitlines():
         raise SSHFailure("public_key_registration", phase, "The remote SSH command did not confirm the management key in authorized_keys.")
+
+
+def verify_management_key(args, public_key, marker, *, allow_unregistered=False):
+    phase = "key_verification"
+    for attempt in range(2):
+        try:
+            result = ssh_command(args, phase, 20, input=public_key, capture_stdout=True)
+            if allow_unregistered and result.returncode == 43:
+                return False
+            confirm_key_command(result, phase, marker)
+            return True
+        except SSHFailure as failure:
+            if allow_unregistered and failure.category == "public_key":
+                return False
+            if not failure.timed_out:
+                raise
+            if attempt:
+                raise SSHFailure("network", phase, "SSH timed out twice. Check that the Controller can reach the configured SSH host and port.") from None
+            time.sleep(1)
 
 
 def connection_fields(data):
@@ -271,7 +292,8 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
     setup.write(record, metadata)
     key = directory / "id_ed25519"
     authorization_state = directory / "authorization-state.json"
-    if not key.exists():
+    existing_key = key.exists()
+    if not existing_key:
         setup.write(authorization_state, {"state": "not_registered"})
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", alias, "-f", str(key)], check=True, timeout=15)
     key.with_suffix(".pub").chmod(0o600)
@@ -288,7 +310,7 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
     flags = setup.ssh_flags(alias)
     public_key = setup.managed_ssh_authorization(alias)["key"] + "\n"
     # Check the exact authorization line using a fresh, public-key-only,
-    # BatchMode SSH session. The same gate is used for new and resumed installs.
+    # BatchMode SSH session after registration or when resuming an existing key.
     safe_path = (
         'if [ -L "$HOME/.ssh" ] || [ -L "$HOME/.ssh/authorized_keys" ]; then exit 41; fi; '
     )
@@ -300,14 +322,9 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
     verified_marker = "WILDCONTROL_KEY_VERIFIED"
     registered_marker = "WILDCONTROL_KEY_REGISTERED"
     verification = ["ssh", *flags, alias, "set -eu; " + preflight + safe_path + verify_key + f"printf '%s\\n' {verified_marker}"]
-    existing = ssh_command(verification, "key_verification", 20, input=public_key, capture_stdout=True)
-    if existing.returncode == 0:
-        confirm_key_command(existing, "key_verification", verified_marker)
+    if existing_key and verify_management_key(verification, public_key, verified_marker, allow_unregistered=True):
         setup.write(authorization_state, {"state": "registered"})
         return alias
-    failure = bootstrap_failure(existing, "key_verification")
-    if existing.returncode != 43 and failure.category != "public_key":
-        raise failure
     # Only the generated public management key crosses SSH stdin. The original
     # credential lives in anonymous memory and is inaccessible to the Controller.
     command = (
@@ -364,8 +381,7 @@ def bootstrap(data, cluster, architectures=("linux/amd64", "linux/arm64")):
         os.close(secret)
         if private is not None:
             os.close(private)
-    verified = ssh_command(verification, "key_verification", 20, input=public_key, capture_stdout=True)
-    confirm_key_command(verified, "key_verification", verified_marker)
+    verify_management_key(verification, public_key, verified_marker)
     return alias
 
 

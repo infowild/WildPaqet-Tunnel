@@ -9,7 +9,8 @@ let installerAvailable = false, installerRunning = false, installerPoll = null, 
 let updateAvailable = false, updateRunning = false, updateBusy = false, updatePoll = null, updateCandidate = "";
 const pendingRequests = new Set();
 let trafficSamples = new Map();
-const trafficTotals = new Map();
+const trafficStorageKey = "wildcontrol-observed-traffic-v1";
+let trafficLedger = new Map(), trafficStorageAvailable = true;
 const pages = {
   overview: ["Overview", "Monitor the health and activity of your network."],
   servers: ["Servers", "Enroll servers and review their resource usage and connectivity."],
@@ -20,9 +21,10 @@ const pages = {
   operations: ["Operations", "Track deployment, testing and diagnostic results."],
   settings: ["Settings", "Manage the panel display and refresh preferences."]
 };
-function notice(message, kind = "info") {
+function notice(message, kind = "info", source = "") {
   $("notice").textContent = message;
   $("feedback").dataset.kind = kind;
+  $("feedback").dataset.source = source;
   $("feedback").hidden = !message;
   $("login-feedback").textContent = connected ? "" : message;
   $("login-feedback").hidden = connected || !message;
@@ -94,7 +96,7 @@ function setConnection(state, label, detail) {
   $("connection-indicator").dataset.state = state;
   $("connection-state").textContent = label;
   if (detail !== undefined) $("last-sync").textContent = detail;
-  $("refresh").disabled = !connected || state === "connecting";
+  $("refresh").disabled = !connected || !!refreshTask;
   $("logout").disabled = !token;
   $("login-screen").hidden = connected;
   $("app-shell").hidden = !connected;
@@ -372,44 +374,114 @@ function formatBytes(bytes) {
   }
   return bytes.toFixed(unit > 0 && bytes < 10 ? 1 : 0) + " " + units[unit];
 }
-function updateTraffic(nodes) {
-  const samples = new Map();
-  const nodeIDs = new Set(nodes.map(node => node.id));
-  for (const id of trafficTotals.keys()) {
-    if (!nodeIDs.has(id)) trafficTotals.delete(id);
-  }
+const validByteCount = count => Number.isSafeInteger(count) && count >= 0;
+function trafficReports(nodes) {
+  const reports = [];
   for (const node of nodes) {
     const at = Date.parse(node.last_seen);
     if (!node.online || !Number.isFinite(at)) continue;
+    const counters = {};
     for (const instance of node.instances || []) {
       const tx = instance.telemetry?.tx_bytes, rx = instance.telemetry?.rx_bytes;
-      if (!Number.isSafeInteger(tx) || tx < 0 || !Number.isSafeInteger(rx) || rx < 0) continue;
       const key = sampleKey(node.id, instance.id, instance.engine);
+      counters[key] = validByteCount(tx) && validByteCount(rx) ? {tx, rx} : null;
+    }
+    reports.push({id: node.id, at, counters});
+  }
+  return reports;
+}
+function updateLiveTraffic(reports) {
+  const samples = new Map();
+  for (const {at, counters} of reports) {
+    for (const [key, counter] of Object.entries(counters)) {
+      if (!counter) continue;
+      const {tx, rx} = counter;
       const previous = trafficSamples.get(key);
       const sample = {at, tx, rx, rate: null};
       if (previous && at <= previous.at) {
         samples.set(key, previous);
         continue;
       }
-      if (previous && tx >= previous.tx && rx >= previous.rx) {
-        const sent = tx - previous.tx, received = rx - previous.rx;
-        sample.rate = (sent + received) * 1000 / (at - previous.at);
-        const totals = trafficTotals.get(node.id) || {tx: 0, rx: 0};
-        totals.tx += sent;
-        totals.rx += received;
-        trafficTotals.set(node.id, totals);
+      if (previous && at - previous.at <= 120000 && tx >= previous.tx && rx >= previous.rx) {
+        sample.rate = (tx - previous.tx + rx - previous.rx) * 1000 / (at - previous.at);
       }
       samples.set(key, sample);
     }
   }
   trafficSamples = samples;
-  renderTrafficTotals(nodes);
+}
+function parseTrafficLedger(raw) {
+  let entries;
+  try { entries = JSON.parse(raw); } catch { return new Map(); }
+  if (!Array.isArray(entries)) return new Map();
+  return new Map(entries.filter(entry => {
+    if (!Array.isArray(entry) || typeof entry[0] !== "string") return false;
+    const record = entry[1];
+    return Number.isFinite(record?.at) && Number.isFinite(record.tx) && record.tx >= 0 &&
+      Number.isFinite(record.rx) && record.rx >= 0 && record.counters && typeof record.counters === "object";
+  }));
+}
+function recordTrafficTotals(ledger, reports) {
+  for (const {id, at, counters} of reports) {
+    const previous = ledger.get(id);
+    if (previous && at <= previous.at) continue;
+    if (!previous && !Object.values(counters).some(Boolean)) continue;
+    const record = {at, tx: previous?.tx ?? 0, rx: previous?.rx ?? 0, counters: {}};
+    for (const [key, counter] of Object.entries(counters)) {
+      const baseline = previous?.counters[key];
+      const validBaseline = validByteCount(baseline?.tx) && validByteCount(baseline?.rx);
+      if (!counter) {
+        if (validBaseline) record.counters[key] = baseline;
+        continue;
+      }
+      const {tx, rx} = counter;
+      record.counters[key] = counter;
+      if (!validBaseline || tx < baseline.tx || rx < baseline.rx) continue;
+      record.tx += tx - baseline.tx;
+      record.rx += rx - baseline.rx;
+    }
+    ledger.set(id, record);
+  }
+}
+async function saveTrafficTotals(nodes, reports, reset = false) {
+  const current = generation;
+  const update = () => {
+    if (generation !== current || !connected) return;
+    let stored = null;
+    if (trafficStorageAvailable) {
+      try {
+        stored = localStorage.getItem(trafficStorageKey);
+        trafficLedger = parseTrafficLedger(stored);
+      } catch { trafficStorageAvailable = false; }
+    }
+    recordTrafficTotals(trafficLedger, reports);
+    if (reset) {
+      const enrolled = new Set(nodes.map(node => node.id));
+      for (const [id, record] of trafficLedger) {
+        if (enrolled.has(id)) record.tx = record.rx = 0;
+        else trafficLedger.delete(id);
+      }
+    }
+    if (trafficStorageAvailable) {
+      try {
+        const encoded = JSON.stringify([...trafficLedger]);
+        if (encoded !== stored) localStorage.setItem(trafficStorageKey, encoded);
+      } catch { trafficStorageAvailable = false; }
+    }
+    $("traffic-storage-unavailable").hidden = trafficStorageAvailable;
+    renderTrafficTotals(availableNodes);
+  };
+  if (navigator.locks) {
+    await navigator.locks.request(trafficStorageKey, update);
+  } else {
+    update();
+  }
 }
 function renderTrafficTotals(nodes) {
   const table = $("observed-traffic");
   table.replaceChildren();
   for (const node of nodes) {
-    const totals = trafficTotals.get(node.id);
+    const totals = trafficLedger.get(node.id);
     if (!totals) continue;
     const row = table.insertRow();
     cell(row, node.display_name || node.id);
@@ -417,14 +489,23 @@ function renderTrafficTotals(nodes) {
     cell(row, formatBytes(totals.rx));
   }
   $("reset-traffic").disabled = !table.rows.length;
-  if (!table.rows.length) emptyRow(table, 3, "Waiting for consecutive server reports with traffic counters.");
+  if (!table.rows.length) emptyRow(table, 3, "Waiting for server reports with traffic counters.");
+  decorateTable(table);
 }
-$("reset-traffic").addEventListener("click", () => {
-  trafficSamples.clear();
-  trafficTotals.clear();
-  updateTraffic(availableNodes);
-  renderLivePaths(availableNodes, tunnelInventory);
-  decorateTable($("observed-traffic"));
+window.addEventListener("storage", event => {
+  if (!connected || !trafficStorageAvailable ||
+      (event.key !== trafficStorageKey && event.key !== null)) return;
+  try {
+    if (event.storageArea !== localStorage) return;
+    trafficLedger = parseTrafficLedger(localStorage.getItem(trafficStorageKey));
+    renderTrafficTotals(availableNodes);
+  } catch { trafficStorageAvailable = false; }
+});
+$("reset-traffic").addEventListener("click", async () => {
+  const current = generation;
+  if (!connected || !await confirmAction("Reset the recorded traffic totals in this browser?")) return;
+  if (generation !== current || !connected) return;
+  await saveTrafficTotals(availableNodes, trafficReports(availableNodes), true);
 });
 function panelElement(tag, text, className = "") {
   const element = document.createElement(tag);
@@ -604,9 +685,10 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
         button.disabled = !node.online || !instance.installed || pendingNodes.has(node.id) || (action === "probe" ? !instance.probe_available : action!=="inspect"&&!instance.managed);
         button.className = action === "stop" ? "danger" : "";
         button.addEventListener("click", async () => {
-          if (!token || !connected || !await confirmAction(`${action} ${instance.id} on ${node.id}?`)) return;
-          button.disabled = true;
           const current = generation;
+          if (!token || !connected || !await confirmAction(`${action} ${instance.id} on ${node.id}?`)) return;
+          if (generation !== current || !token || !connected) return;
+          button.disabled = true;
           try { await api("/v1/jobs", token, { node: node.id, instance: instance.id, action }); if (generation === current) { await refresh(); notice("Operation queued. View its result in Operations."); } }
           catch (err) { if (generation === current) notice(err.message, "error"); button.disabled = false; }
         }); actions.append(button);
@@ -666,7 +748,6 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   $("instances").textContent = instances; $("pools").textContent = telemetry ? `${healthy}/${total}` : "—";
   $("pending").textContent = jobs.filter(j => j.state === "pending").length;
   updateMetricTargets(nodes);
-  updateTraffic(nodes);
   renderLivePaths(nodes, tunnels);
   renderAttention(nodes, jobs, tunnels, groups, services, removals);
   renderOverview(nodes, jobs, tunnels, groups, true);
@@ -688,9 +769,14 @@ async function refresh(force = false) {
     try {
       const [nodes, jobs,tunnels,groups,services,removals] = await Promise.all([api("/v1/nodes", credential), api("/v1/jobs", credential),api("/v1/tunnels",credential),api("/v1/entry-groups",credential),api("/v1/services",credential),api("/v1/removals",credential)]);
       if (generation !== current) return;
+      if ($("feedback").dataset.source === "refresh") notice("");
       const wasConnected=connected;connected = true;
       setConnection("connected", "Connected", `Updated ${new Date().toLocaleTimeString()}${$("polling").value === "0" ? " · paused" : ""}`);
+      const reports = trafficReports(nodes);
+      updateLiveTraffic(reports);
       render(nodes, jobs,tunnels,groups,services,removals);
+      await saveTrafficTotals(nodes, reports);
+      if (generation !== current) return;
       if (activePage === "servers") refreshInstaller();
       if (activePage === "settings") refreshUpdates();
       if(!wasConnected)$("page-title").focus({preventScroll:true});
@@ -698,7 +784,7 @@ async function refresh(force = false) {
     } catch (err) {
       if (generation !== current) return;
       if (err.status === 401 || err.status === 403) { disconnect(false); notice("Authentication failed. Check your controller admin token.", "error"); }
-      else if (connected) { setConnection("stale", "Connection interrupted", "Showing last received data"); notice(err.message, "error"); }
+      else if (connected) { setConnection("stale", "Connection interrupted", "Showing last received data"); notice(err.message, "error", "refresh"); }
       else { token = ""; setConnection("error", "Connection failed", "Try connecting again"); notice(err.message, "error"); }
     } finally {
       if (refreshTask === task) refreshTask = null;
@@ -715,7 +801,9 @@ $("login").addEventListener("submit", async event => {
 function disconnect(message = true) {
   generation++; rankingRevision++; token = ""; connected = false; refreshTask = null; tunnelInventory = []; availableNodes = []; removalPlans=[];
   pendingRequests.clear(); $("top-progress").removeAttribute("data-busy");
-  trafficSamples.clear(); trafficTotals.clear();
+  trafficSamples.clear(); trafficLedger.clear();
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close("cancel");
+  $("server-edit").hidden = true;
   renderLivePaths([], []); renderAttention([], [], [], [], [], []);
   renderTrafficTotals([]);
   setConnection("disconnected", "Disconnected", "Connect to start");
@@ -742,7 +830,7 @@ function disconnect(message = true) {
     if (body.id !== "observed-traffic") emptyRow(body, body.closest("table").tHead.rows[0].cells.length, "Connect to view records.");
   }
   updateMetricTargets([]); metricRevision++; drawMetrics([]); renderOverview(); decorateTables();
-  if (message) notice("Disconnected. Session data cleared.");
+  if (message) notice("Disconnected.");
   $("token").focus();
 }
 $("logout").addEventListener("click", () => disconnect());
@@ -866,6 +954,7 @@ function editQuickTunnel(tunnel, route = "", inPlace = false) {
 $("quick-tunnel-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!token || !connected) return;
+  const current = generation;
   const payload = Object.fromEntries(new FormData(event.target));
   const editId = event.target.dataset.editId;
   if (editId) for (const field of ["entry","exit","protocol"]) payload[field] = event.target.elements[field].value;
@@ -874,6 +963,7 @@ $("quick-tunnel-form").addEventListener("submit", async event => {
   payload.tunnel_port = Number(payload.tunnel_port);
   if (payload.entry === payload.exit) { formFeedback(event.target, "Select different entry and exit servers.", "error"); return; }
   if (editId && !await confirmAction("Apply these settings to the existing tunnel? The engines will briefly restart.")) return;
+  if (generation !== current) return;
   await submitMutation(event.target, editId ? `/v1/tunnels/${encodeURIComponent(editId)}/edit` : "/v1/tunnels", payload, editId ? "Edit queued. Operations will show verification or automatic rollback." : "Tunnel deployment queued. Wait for verification before publishing the service.", resetQuickForm);
 });
 function publishTunnel(tunnel) {
@@ -1310,6 +1400,7 @@ function drawMetrics(samples) {
   const ratio = Math.min(window.devicePixelRatio || 1, 3);
   canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
   const ctx = canvas.getContext("2d");
+  if (!ctx) return;
   ctx.scale(ratio, ratio);
   const points = samples.map(sample => ({time: Date.parse(sample.at), tx: sample.tx_bytes_per_second, rx: sample.rx_bytes_per_second}));
   if (points.length < 2) return;

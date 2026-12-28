@@ -176,7 +176,7 @@
       <table><thead><tr><th>Group</th><th>Listener</th><th>Ready entries</th><th>Members and operations</th><th>Actions</th></tr></thead><tbody id="entry-groups"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-monitoring" data-page="monitoring" aria-label="Monitoring" hidden>
-<section class="panel"><div class="panel-heading"><div><h2>Observed server traffic</h2><p>Changes in each server’s byte counters during this session. Traffic can appear at both ends of a tunnel.</p></div><button type="button" id="reset-traffic">Reset totals</button></div>
+<section class="panel"><div class="panel-heading"><div><h2>Observed server traffic</h2><p>Totals are saved in this browser. Traffic can appear at both ends of a tunnel.</p><p id="traffic-storage-unavailable" hidden>Browser storage is unavailable. Totals last until this tab closes.</p></div><button type="button" id="reset-traffic">Reset totals</button></div>
 <table><thead><tr><th>Server</th><th>Transmitted</th><th>Received</th></tr></thead><tbody id="observed-traffic"></tbody></table></section>
 <section class="panel"><h2>Traffic history</h2><div class="chart-toolbar"><select id="metric-target" aria-label="Traffic history instance"><option value="">Select a tunnel instance</option></select><div class="chart-legend"><span class="tx" id="metric-tx">TX —</span><span class="rx" id="metric-rx">RX —</span></div></div><canvas id="traffic-chart" class="traffic-chart" width="1000" height="230" role="img" aria-label="Tunnel traffic rates over time"></canvas><p class="chart-caption" id="metric-caption" aria-live="polite">Select an instance to view its recent telemetry.</p></section>
 <section class="panel"><h2>Native engine instances</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Engine</th><th>State</th><th>Configured pool</th><th>Live pool</th><th>Carrier</th><th>Streams / TX / RX bytes</th><th>Actions</th></tr></thead><tbody id="inventory"></tbody></table></section>
@@ -198,7 +198,7 @@
     <p id="update-release" class="notice" role="status" hidden></p>
     <p id="update-job" class="notice" role="status" hidden></p>
   </section>
-  <section class="panel"><h2>Session</h2><p class="section-description">Your admin token is held in memory for this browser session. Disconnect to clear your authenticated data. Server enrollment is available under Servers.</p><a href="#servers" class="text-link">Manage servers →</a></section>
+  <section class="panel"><h2>Session</h2><p class="section-description">Your admin token is held in memory. Disconnect to clear the token and close the panel.</p><a href="#servers" class="text-link">Manage servers →</a></section>
 </section>
 </main>
 </div>
