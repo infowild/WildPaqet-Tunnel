@@ -1711,7 +1711,7 @@ def upgrade_fleet(plan, archives):
     nodes = api("/v1/nodes")
     if not expected <= {n["id"] for n in nodes if n["online"]}:
         raise RuntimeError("all Agents in the private plan must be online before upgrading")
-    ready = {(n["id"], r["id"]) for n in nodes for r in n.get("routes", []) if r.get("ready")}
+    ready = {(n["id"], r["id"]) for n in nodes if n["online"] for r in n.get("routes", []) if r.get("ready")}
     available = {}
     for archive in archives:
         arch, digest = archive_metadata(archive)
@@ -1729,9 +1729,22 @@ def upgrade_fleet(plan, archives):
         print(f"Upgrading {node['id']}...", flush=True)
         archive, digest = available[architectures[node["id"]]]
         transfer_profile(node, None, archive, digest, False)
-    wait_for(lambda: expected <= {n["id"] for n in api("/v1/nodes") if n["online"]}, "all Agent heartbeats after upgrade")
-    wait_for(lambda: ready <= {(n["id"], r["id"]) for n in api("/v1/nodes") for r in n.get("routes", []) if r.get("ready")},
-             "previously ready published routes after upgrade", 240)
+        after_activation = None
+
+        def recovered():
+            nonlocal after_activation
+            reported = api("/v1/nodes")
+            if after_activation is None:
+                # Uploads can take several heartbeats. Start the comparison
+                # after activation so a report from an old process cannot pass.
+                after_activation = {n["id"]: n.get("last_seen") for n in reported}
+                return False
+            fresh = [n for n in reported if n["online"] and n.get("last_seen")
+                     and n["last_seen"] != after_activation.get(n["id"])]
+            return (expected <= {n["id"] for n in fresh}
+                    and ready <= {(n["id"], r["id"]) for n in fresh for r in n.get("routes", []) if r.get("ready")})
+
+        wait_for(recovered, f"fresh Agent reports and previously ready routes after upgrading {node['id']}", 240)
     configure_panel_enrollment(plan, archives)
     print("Fleet upgrade completed and previously ready routes verified.")
 

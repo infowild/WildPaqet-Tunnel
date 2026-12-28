@@ -142,6 +142,51 @@ class FleetUpdateTests(unittest.TestCase):
         self.assertEqual(update.read_state()["state"], "failed")
         self.assertFalse(update.GATE.exists())
 
+    def test_upgrade_waits_for_fresh_healthy_routes_before_next_host(self):
+        setup = update.setup
+        cfg = {"hosts": [{"id": "entry", "roles": ["agent"]}, {"id": "controller", "roles": ["controller"]}]}
+        archive = self.root / "bundle.tar.gz"
+        for route_recovers in (True, False):
+            with self.subTest(route_recovers=route_recovers):
+                def report(stamp, ready):
+                    return [{"id": "entry", "online": True, "last_seen": stamp,
+                             "routes": [{"id": "active-route", "ready": ready}]}]
+
+                reports = iter([report("before", True), report("during-upload", True),
+                                report("during-upload", True), report("fresh", False),
+                                report("ready", route_recovers), report("controller-started", True),
+                                report("controller-ready", True)])
+
+                def api(path):
+                    return [] if path == "/v1/jobs" else next(reports)
+
+                def wait(check, description, timeout):
+                    self.assertEqual(timeout, 240)
+                    self.assertFalse(check(), "the first report after uploading may be stale")
+                    if "upgrading entry" in description:
+                        self.assertFalse(check(), "unchanged heartbeat must be rejected")
+                        self.assertFalse(check(), "a fresh report must also show the existing route ready")
+                        if not route_recovers:
+                            self.assertFalse(check())
+                            raise RuntimeError("route did not return")
+                    self.assertTrue(check())
+
+                with patch.object(setup, "api_client", return_value=(cfg, api)), \
+                     patch.object(setup, "archive_metadata", return_value=("linux/amd64", "digest")), \
+                     patch.object(setup, "ssh_architectures", return_value={"entry": "linux/amd64", "controller": "linux/amd64"}), \
+                     patch.object(setup, "transfer_profile") as transfer, \
+                     patch.object(setup, "wait_for", side_effect=wait), \
+                     patch.object(setup, "configure_panel_enrollment") as enrollment:
+                    if route_recovers:
+                        setup.upgrade_fleet(self.plan, [archive])
+                        self.assertEqual([call.args[0]["id"] for call in transfer.call_args_list], ["entry", "controller"])
+                        enrollment.assert_called_once_with(self.plan, [archive])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "route did not return"):
+                            setup.upgrade_fleet(self.plan, [archive])
+                        self.assertEqual([call.args[0]["id"] for call in transfer.call_args_list], ["entry"])
+                        enrollment.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

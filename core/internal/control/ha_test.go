@@ -159,6 +159,206 @@ func TestVRRPConfiguration(t *testing.T) {
 	}
 }
 
+func TestStandbyPreservesExistingPublicPortsAndThreeExits(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	tokens := make(map[string]string)
+	profiles := make(map[string]NodeProfile)
+	for i, id := range []string{"iran-one", "Ir-Oxin", "east", "west", "north"} {
+		tokens[id] = strings.Repeat(string(rune('b'+i)), 32)
+		profiles[id] = NodeProfile{TunnelHost: id + ".example.com", ProbePort: 25100, ProbeToken: strings.Repeat(string(rune('p'+i)), 32)}
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	c, err := NewPersistentController(admin, tokens, path, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range tokens {
+		c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), Online: true, EntryHealth: true, Engines: []Engine{WildPaqet}}
+	}
+	source, _, err := c.planService(ServiceRequest{ID: "existing", Entry: "iran-one", Exits: []string{"east", "west", "north"}, Engine: WildPaqet, Carrier: "stealth", TunnelPort: 7100,
+		Mappings: []ServiceMapping{{Port: 8443, Target: "127.0.0.1:443", Protocol: "tcp"}, {Port: 8053, Target: "127.0.0.1:53", Protocol: "both"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishTunnel := func(id, state string) {
+		tunnel := c.tunnels[id]
+		job := c.jobs[tunnel.CurrentJob]
+		job.State = "succeeded"
+		if state == "failed" {
+			job.State, tunnel.Error = "failed", "end-to-end verification failed"
+		}
+		tunnel.State, tunnel.CurrentJob, tunnel.EntryDeployment = state, "", nil
+		c.tunnels[id], c.jobs[job.ID] = tunnel, job
+	}
+	for id := range c.tunnels {
+		finishTunnel(id, "active")
+	}
+	publish := func(plan ServicePlan) {
+		node := c.nodes[plan.Entry]
+		for i := range plan.Ports {
+			mapping := &plan.Ports[i]
+			spec := mapping.Route
+			if job := c.jobs[mapping.RouteJob]; job.Route != nil {
+				spec = *job.Route
+				job.State = "succeeded"
+				c.jobs[job.ID] = job
+			}
+			node.Routes = append(node.Routes, RouteStatus{ID: spec.ID, Spec: &spec, Ready: true,
+				Active: spec.Candidates[0].Instance, HealthCheckedAt: time.Now()})
+			mapping.State = "published"
+		}
+		c.nodes[plan.Entry], c.services[plan.ID] = node, plan
+	}
+	publish(source)
+	original, _ := json.Marshal(c.nodes[source.Entry])
+	reservations := c.reservedPorts()
+	request := func(path string, body any, authorized bool) *httptest.ResponseRecorder {
+		payload, _ := json.Marshal(body)
+		r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload))
+		if authorized {
+			r.Header.Set("Authorization", "Bearer "+admin)
+		}
+		w := httptest.NewRecorder()
+		c.Handler().ServeHTTP(w, r)
+		return w
+	}
+	req := standbyRequest{ID: "iran-backup", Primary: "iran-one", Standby: "Ir-Oxin",
+		Routes: []string{"existing-p8443", "existing-p8053"}, FirstPort: 7100, LastPort: 7120}
+	if w := request("/v1/standby/preview", req, false); w.Code != 401 {
+		t.Fatalf("unauthenticated preview accepted: %d", w.Code)
+	}
+	narrow := req
+	narrow.LastPort = 7100
+	if w := request("/v1/standby/preview", narrow, true); w.Code != 409 || len(c.tunnels) != 6 || len(c.jobs) != 6 || len(c.services) != 1 {
+		t.Fatalf("conflicting plan left partial state: %d %s", w.Code, w.Body)
+	}
+	w := request("/v1/standby/preview", req, true)
+	var preview standbyPreview
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &preview) != nil || len(preview.Ports) != 2 ||
+		len(c.jobs) != 6 || len(c.tunnels) != 6 || len(c.services) != 1 {
+		t.Fatalf("preview failed or changed state: %d %s", w.Code, w.Body)
+	}
+	for _, port := range preview.Ports {
+		expectedProtocol, expectedTarget := "tcp", "127.0.0.1:443"
+		if port.Port == 8053 {
+			expectedProtocol, expectedTarget = "both", "127.0.0.1:53"
+		}
+		if len(port.Paths) != 3 || port.Protocol != expectedProtocol {
+			t.Fatalf("incomplete preview for public port %d: %+v", port.Port, port)
+		}
+		for i, pair := range port.Paths {
+			if pair.Exit != source.Exits[i] || pair.Target != expectedTarget || pair.Listener != pair.Exit ||
+				reservations[pair.Listener][pair.NativePort] || pair.Tunnel == pair.SourceTunnel {
+				t.Fatalf("the standby changed exits or reused an active bind: %+v", pair)
+			}
+		}
+	}
+	req.PreviewHash = preview.PreviewHash
+	changed := req
+	changed.FirstPort = 7115
+	if w := request("/v1/standby", changed, true); w.Code != 409 || len(c.tunnels) != 6 {
+		t.Fatalf("stale preview accepted: %d %s", w.Code, w.Body)
+	}
+	if w := request("/v1/standby", req, true); w.Code != 200 || len(c.tunnels) != 12 || len(c.jobs) != 12 {
+		t.Fatalf("standby commit failed: %d %s", w.Code, w.Body)
+	}
+	if w := request("/v1/standby", req, true); w.Code != 409 || len(c.tunnels) != 12 {
+		t.Fatalf("duplicate standby commit accepted: %d %s", w.Code, w.Body)
+	}
+	after, _ := json.Marshal(c.nodes[source.Entry])
+	if !bytes.Equal(original, after) {
+		t.Fatal("preparing the standby changed the primary entry")
+	}
+	persisted, err := NewPersistentController(admin, tokens, path, profiles)
+	if err != nil || len(persisted.services["iran-backup"].Ports) != 2 || len(persisted.jobs) != 12 {
+		t.Fatal("standby jobs and mapping did not survive reloading", err)
+	}
+	plan := c.services["iran-backup"]
+	lost := plan.Ports[0].Route.Candidates[2].Instance
+	for _, mapping := range plan.Ports {
+		for _, candidate := range mapping.Route.Candidates {
+			state := "active"
+			if candidate.Instance == lost {
+				state = "failed"
+			}
+			finishTunnel(candidate.Instance, state)
+		}
+	}
+	if err := c.reconcileServices(); err != nil || c.services[plan.ID].Ports[0].State != "failed" || c.services[plan.ID].Ports[1].State != "publishing" {
+		t.Fatal("standby accepted an incomplete exit set or blocked a separate healthy port", err)
+	}
+	cutover := map[string]any{
+		"virtual_ip": "10.1.0.100/24", "router_id": 100,
+		"primary": standbyVRRPHost{Interface: "eth0", SourceIP: "10.1.0.11", HealthAddress: "127.0.0.1:26000"},
+		"standby": standbyVRRPHost{Interface: "eth1", SourceIP: "10.1.0.12", HealthAddress: "127.0.0.1:26000"},
+	}
+	cutoverPath := "/v1/standby/iran-backup/vrrp"
+	if w := request(cutoverPath, cutover, true); w.Code != 409 {
+		t.Fatalf("VRRP exported without healthy standby ports: %d %s", w.Code, w.Body)
+	}
+	if w := request("/v1/services/iran-backup/retry", map[string]int{"port": 8053}, true); w.Code != 200 {
+		t.Fatalf("retry could not prepare the missing standby exit: %d %s", w.Code, w.Body)
+	}
+	finishTunnel(lost, "active")
+	if err := c.reconcileServices(); err != nil {
+		t.Fatal(err)
+	}
+	publish(c.services[plan.ID])
+	if w := request("/v1/routes", c.services[plan.ID].Ports[0].Route, true); w.Code != 409 {
+		t.Fatalf("an independent route edit could overwrite the standby topology: %d %s", w.Code, w.Body)
+	}
+	w = request(cutoverPath, cutover, true)
+	var configs map[string]string
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &configs) != nil {
+		t.Fatalf("ready failover did not export two configs: %d %s", w.Code, w.Body)
+	}
+	for host, config := range configs {
+		idPrefix, priority := "existing", "150"
+		if host == "standby" {
+			idPrefix, priority = plan.ID, "100"
+		}
+		for _, required := range []string{"-route " + idPrefix + "-p8443", "-route " + idPrefix + "-p8053", "priority " + priority,
+			"wildv4_iran-backup_ready_1\n        wildv4_iran-backup_ready_2", "nopreempt"} {
+			if !strings.Contains(config, required) {
+				t.Fatalf("missing %q from %s VRRP: %s", required, host, config)
+			}
+		}
+	}
+	node := c.nodes[plan.Primary]
+	node.Routes[0].HealthCheckedAt = time.Now().Add(-time.Minute)
+	c.nodes[plan.Primary] = node
+	if w := request(cutoverPath, cutover, true); w.Code != 409 {
+		t.Fatalf("stale data-plane health passed cutover checks: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestEntryReadinessSetFailsWhenOnePortLosesItsPath(t *testing.T) {
+	now := time.Now()
+	route := func(id, protocol string) *routeRuntime {
+		r := &routeRuntime{spec: RouteSpec{ID: id, Protocol: protocol, IntervalSeconds: 60},
+			status: RouteStatus{Active: "path", Health: map[string]bool{"path": true}, HealthCheckedAt: now,
+				Measurements: []Measurement{{CandidateID: "path", Verified: true, MeasuredAt: now}}}}
+		r.tcpReady.Store(true)
+		r.udpReady.Store(true)
+		return r
+	}
+	a := Agent{routes: map[string]*routeRuntime{"port-one": route("port-one", "tcp"), "port-two": route("port-two", "both")}}
+	check := func(path string, expected int) {
+		w := httptest.NewRecorder()
+		a.healthHandler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != expected {
+			t.Fatalf("%s: got %d, want %d", path, w.Code, expected)
+		}
+	}
+	path := "/ready-set?route=port-one&route=port-two"
+	check(path, 204)
+	a.routes["port-two"].udpReady.Store(false)
+	check(path, 503)
+	check("/ready/port-one", 204)
+	check("/ready-set?route=port-one&route=port-one", 400)
+	check("/ready-set?route=port-one&route=missing", 503)
+}
+
 func TestSharedControllerReplicas(t *testing.T) {
 	dsn := os.Getenv("WILD_V4_TEST_POSTGRES_DSN")
 	if dsn == "" {

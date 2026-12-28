@@ -120,6 +120,10 @@ func (c *Controller) createEntryGroup(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "entry members must be distinct nodes with local health enabled", 409)
 			return
 		}
+		if c.standbyOwnsRoute(member.Node, group.ID) {
+			http.Error(w, "a listener with this ID is managed by a standby plan", http.StatusConflict)
+			return
+		}
 		seen[member.Node] = true
 		group.Members = append(group.Members, member.Node)
 	}

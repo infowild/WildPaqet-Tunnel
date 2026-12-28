@@ -70,6 +70,110 @@ func TestPanelFirstManagedTunnel(t *testing.T) {
 	}
 }
 
+func TestRetryServiceAndTunnel(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	tokens := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}
+	profiles := map[string]NodeProfile{
+		"entry": {TunnelHost: "entry.example.com"},
+		"east":  {TunnelHost: "east.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("e", 32)},
+		"west":  {TunnelHost: "west.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("f", 32)},
+	}
+	c, err := NewController(admin, tokens, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range tokens {
+		c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), Online: true, Engines: []Engine{WildPaqet}}
+	}
+	created, _, err := c.planService(ServiceRequest{ID: "svc", Entry: "entry", Exits: []string{"east", "west"}, Engine: WildPaqet, Carrier: "stealth", TunnelPort: 7100,
+		Mappings: []ServiceMapping{{Port: 8444, Target: "127.0.0.1:443", Protocol: "tcp"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapping := &created.Ports[0]
+	activeID, failedID := mapping.Route.Candidates[0].Instance, mapping.Route.Candidates[1].Instance
+	failedJobs := make(map[string]string)
+	for _, id := range []string{activeID, failedID} {
+		tunnel := c.tunnels[id]
+		job := c.jobs[tunnel.CurrentJob]
+		tunnel.State, job.State = "active", "succeeded"
+		if id == failedID {
+			tunnel.State, tunnel.Error, job.State = "failed", "end-to-end verification failed", "failed"
+		}
+		failedJobs[id] = job.ID
+		tunnel.CurrentJob, tunnel.EntryDeployment, job.Deployment = "", nil, nil
+		c.tunnels[id], c.jobs[job.ID] = tunnel, job
+	}
+	mapping.State = "published"
+	live := mapping.Route
+	live.Candidates = live.Candidates[:1:1]
+	node := c.nodes["entry"]
+	node.Routes = []RouteStatus{{ID: live.ID, Spec: &live, Active: activeID, Ready: true}}
+	c.nodes["entry"] = node
+	request := func(path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+admin)
+		w := httptest.NewRecorder()
+		c.Handler().ServeHTTP(w, r)
+		return w
+	}
+	if w := request("/v1/tunnels/"+activeID+"/retry", "{}"); w.Code != http.StatusConflict {
+		t.Fatalf("active tunnel retried: %d %s", w.Code, w.Body)
+	}
+	if w := request("/v1/services/svc/retry", `{"port":8444}`); w.Code != http.StatusOK {
+		t.Fatalf("service retry failed: %d %s", w.Code, w.Body)
+	}
+	retry := c.tunnels[failedID]
+	if retry.State != "deploying_exit" || retry.CurrentJob == failedJobs[failedID] || retry.CurrentJob == "" || c.tunnels[activeID].State != "active" ||
+		c.nodes["entry"].Routes[0].Active != activeID || c.services["svc"].Ports[0].State != "provisioning" {
+		t.Fatalf("retry did not queue just the failed path: %+v", retry)
+	}
+	if w := request("/v1/services/svc/retry", `{"port":8444}`); w.Code != http.StatusConflict || len(c.jobs) != 3 {
+		t.Fatalf("duplicate service retry accepted: %d %s", w.Code, w.Body)
+	}
+	if err := c.reconcileServices(); err != nil || len(c.jobs) != 3 {
+		t.Fatal("the ready listener was queued for replacement before verification")
+	}
+	job := c.jobs[retry.CurrentJob]
+	job.State, retry.State, retry.CurrentJob = "succeeded", "active", ""
+	c.jobs[job.ID], c.tunnels[failedID] = job, retry
+	if err := c.reconcileServices(); err != nil {
+		t.Fatal(err)
+	}
+	newRoute := c.jobs[c.services["svc"].Ports[0].RouteJob].Route
+	if newRoute == nil || newRoute.ID != live.ID || newRoute.Listen != live.Listen || len(newRoute.Candidates) != 2 {
+		t.Fatalf("the recovered path was not attached to the existing listener: %+v", newRoute)
+	}
+	routeJob := c.jobs[c.services["svc"].Ports[0].RouteJob]
+	routeJob.State = "succeeded"
+	c.jobs[routeJob.ID] = routeJob
+	retry.State, retry.Error = "failed", "end-to-end verification failed"
+	c.tunnels[failedID] = retry
+	if w := request("/v1/tunnels/"+failedID+"/retry", "{}"); w.Code != http.StatusOK ||
+		c.tunnels[failedID].CurrentJob == "" || strings.Contains(w.Body.String(), profiles["west"].ProbeToken) {
+		t.Fatalf("standalone retry failed or leaked a probe credential: %d %s", w.Code, w.Body)
+	}
+	start := c.tunnels[failedID]
+	delete(c.jobs, start.CurrentJob)
+	start.State, start.CurrentJob, start.Error = "failed", "", "verification after start failed"
+	c.tunnels[failedID] = start
+	if w := request("/v1/tunnels/"+failedID+"/retry", "{}"); w.Code != http.StatusConflict {
+		t.Fatalf("start retried without reports from the existing instances: %d %s", w.Code, w.Body)
+	}
+	for _, id := range []string{start.Entry, start.Exit} {
+		node := c.nodes[id]
+		node.Instances = append(node.Instances, InstanceStatus{ID: start.ID, Engine: start.Engine, Managed: true})
+		c.nodes[id] = node
+	}
+	if w := request("/v1/tunnels/"+failedID+"/retry", "{}"); w.Code != http.StatusOK {
+		t.Fatalf("failed start was not retried: %d %s", w.Code, w.Body)
+	}
+	restarted := c.tunnels[failedID]
+	if job := c.jobs[restarted.CurrentJob]; job.Action != "start" || job.Deployment != nil || restarted.State != "starting_exit" {
+		t.Fatalf("start retry tried to deploy over the existing instances: %+v", job)
+	}
+}
+
 func TestMultiLocationMultiPortService(t *testing.T) {
 	admin := strings.Repeat("a", 32)
 	nodes := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}

@@ -32,6 +32,7 @@ fleet_update = importlib.util.module_from_spec(UPDATE_SPEC)
 UPDATE_SPEC.loader.exec_module(fleet_update)
 CONFIG = pathlib.Path("/etc/wildcontrol/enrollment-service.json")
 RUNTIME = pathlib.Path("/run/wildcontrol-enrollment")
+SYSTEMD_UNITS = pathlib.Path("/etc/systemd/system")
 ASKPASS = pathlib.Path(__file__).resolve().with_name("ssh-askpass.sh")
 REMOTE_CLEANUP = pathlib.Path(__file__).resolve().with_name("remove-enrolled-node.py")
 SOCKET = RUNTIME / "socket"
@@ -773,10 +774,70 @@ def remove_server(data, report=lambda failure: None):
     return 5
 
 
+def reconnect_server(name):
+    plan = pathlib.Path(setup.load(CONFIG)["plan"])
+    with setup.fleet_lock(plan):
+        cfg, api = setup.api_client(plan)
+        node = next((host for host in cfg["hosts"] if host["id"] == name and "agent" in host["roles"]), None)
+        if not node:
+            raise SSHFailure("identity", "reconnect", "This Agent is not in the original private fleet.")
+        if (plan / ".onboarding" / ".deletions" / (name + ".json")).exists():
+            raise SSHFailure("cleanup_pending", "reconnect", "Finish server cleanup before recovering its Agent.")
+
+        def observed():
+            return next((item for item in api("/v1/nodes") if item["id"] == name), None)
+
+        before = observed()
+        if before is None:
+            raise SSHFailure("identity", "reconnect", "This server has no current Controller enrollment.")
+        if before.get("online"):
+            return
+        target = setup.ssh_target(node["ssh"])
+        unit = SYSTEMD_UNITS / ("wildcontrol-management-link-" + name + ".service")
+        since = str(int(time.time()))
+        if unit.exists() or unit.is_symlink():
+            info = unit.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or
+                    f"Description=WildControl management link to {name}\n" not in unit.read_text()):
+                raise SSHFailure("identity", "reconnect", "The saved management link does not match this Agent.")
+            setup.run("systemctl", "restart", unit.name, timeout=20)
+        else:
+            # Starting an already-running Agent leaves its routes and engines alone.
+            command = 'if [ "$(id -u)" -eq 0 ]; then systemctl start wildcontrol-agent.service; else sudo -n systemctl start wildcontrol-agent.service; fi'
+            result = ssh_command(["ssh", *setup.ssh_flags(target), target, command], "agent_start", 25)
+            if result.returncode != 0:
+                raise ssh_failure("agent_start", result.stderr, result.returncode)
+        for _ in range(12):
+            current = observed()
+            if current and current.get("online") and current.get("last_seen") != before.get("last_seen"):
+                return
+            time.sleep(3)
+        if unit.is_file():
+            logs = subprocess.run(["journalctl", "-u", unit.name, "--since", "@" + since, "-n", "30", "--no-pager", "-o", "cat"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=5)
+            failure = ssh_failure("management_link", logs.stdout, 255)
+            if failure.category == "ssh_forwarding":
+                raise SSHFailure("ssh_forwarding", "management_link", "SSH could not bind the remote management listener. Check its owner or forwarding policy on the Agent.")
+            if failure.category in ("fingerprint", "public_key", "private_key", "network", "ssh_protocol"):
+                raise failure
+        raise SSHFailure("heartbeat", "reconnect", "The Agent did not send a fresh report. Check its Controller connection and trust settings.")
+
+
 class Service:
     def __init__(self):
         self.jobs = []
         self.lock = threading.Lock()
+
+    def reconnect_worker(self, job):
+        try:
+            reconnect_server(job["id"])
+            result = {"state": "succeeded", "result": "Agent is reporting to the Controller."}
+        except SSHFailure as failure:
+            result = {"state": "failed", **failure.diagnostic()}
+        except Exception:
+            result = {"state": "failed", "category": "reconnect", "result": "Could not check the original fleet or start the saved management connection."}
+        with self.lock:
+            job.update(result)
 
     def worker(self, data, job):
         process = None
@@ -832,9 +893,15 @@ class Service:
                 if name not in installed and name not in jobs:
                     jobs[name] = {"id": name, "state": "unfinished", "result": "Unfinished enrollment can be retried or removed."}
             for path in setup.MANAGED_SSH_DIR.glob("*/identity.json"):
-                name = setup.identity(setup.load(path)["id"])
+                try:
+                    details = managed_identity_metadata(path)
+                    name = setup.identity(details["id"])
+                except (OSError, ValueError, KeyError):
+                    continue
                 if name not in installed and name not in jobs:
                     jobs[name] = {"id": name, "state": "unfinished", "result": "Unfinished managed SSH registration."}
+                if name in jobs and name not in installed and jobs[name].get("action") not in ("remove", "reconnect"):
+                    jobs[name]["connection"] = {key: details[key] for key in ("host", "port", "user", "tunnel_host", "fingerprint") if key in details}
             for path in (pending / ".deletions").glob("*.json"):
                 name = setup.identity(path.stem)
                 if name not in jobs or jobs[name].get("action") != "remove":
@@ -857,7 +924,7 @@ class Service:
                 return 400, "Unable to check verified releases. Check network access or wait for the active update."
         if action == "update_start":
             with self.lock:
-                if any(j["state"] in ("installing", "removing") for j in self.jobs):
+                if any(j["state"] in ("installing", "removing", "reconnecting") for j in self.jobs):
                     return 409, "An installation is already in progress."
                 try:
                     return 202, fleet_update.launch(request.get("tag", ""))
@@ -874,20 +941,27 @@ class Service:
             except (ValueError, OSError, subprocess.SubprocessError):
                 return 400, "Invalid SSH endpoint or local SSH client unavailable."
             return 200, {"keys": [{"algorithm": key[0], "fingerprint": fp} for fp, key in keys.items()]}
-        if action not in ("install", "remove"):
+        if action not in ("install", "remove", "reconnect"):
             return 400, "Invalid installer action."
         try:
-            name = setup.identity(request.get("id")) if action == "remove" and not request.get("auth") else installation_fields(request)[0]
+            if action == "reconnect" or (action == "remove" and not request.get("auth")):
+                name = setup.identity(request.get("id"))
+            else:
+                name = installation_fields(request)[0]
         except ValueError:
             return 400, "Invalid installation details."
         with self.lock:
             if fleet_update.status()["state"] in fleet_update.ACTIVE:
                 return 409, "A fleet update is already in progress."
-            if any(j["state"] in ("installing", "removing") for j in self.jobs):
-                return 409, "An installation is already in progress."
-            job = {"id": name, "action": action, "state": "removing" if action == "remove" else "installing", "result": "", "started": int(time.time())}
+            if any(j["state"] in ("installing", "removing", "reconnecting") for j in self.jobs):
+                return 409, "A server operation is already in progress."
+            state = {"install": "installing", "remove": "removing", "reconnect": "reconnecting"}[action]
+            job = {"id": name, "action": action, "state": state, "result": "", "started": int(time.time())}
             self.jobs = [job, *self.jobs[:31]]
-            threading.Thread(target=self.worker, args=(request, job), daemon=True).start()
+            if action == "reconnect":
+                threading.Thread(target=self.reconnect_worker, args=(job,), daemon=True).start()
+            else:
+                threading.Thread(target=self.worker, args=(request, job), daemon=True).start()
             return 202, dict(job)
 
     def serve(self):

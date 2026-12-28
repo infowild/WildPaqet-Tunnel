@@ -36,18 +36,34 @@ type ServiceRequest struct {
 }
 
 type ServicePortPlan struct {
-	Route    RouteSpec `json:"route"`
-	Target   string    `json:"target"`
-	State    string    `json:"state"`
-	RouteJob string    `json:"route_job,omitempty"`
-	Error    string    `json:"error,omitempty"`
+	Route       RouteSpec `json:"route"`
+	Target      string    `json:"target"`
+	SourceRoute string    `json:"source_route,omitempty"`
+	State       string    `json:"state"`
+	RouteJob    string    `json:"route_job,omitempty"`
+	Error       string    `json:"error,omitempty"`
 }
 
 type ServicePlan struct {
-	ID    string            `json:"id"`
-	Entry string            `json:"entry"`
-	Exits []string          `json:"exits"`
-	Ports []ServicePortPlan `json:"ports"`
+	ID      string            `json:"id"`
+	Entry   string            `json:"entry"`
+	Exits   []string          `json:"exits"`
+	Ports   []ServicePortPlan `json:"ports"`
+	Primary string            `json:"primary,omitempty"`
+}
+
+func (c *Controller) standbyOwnsRoute(node, id string) bool {
+	for _, service := range c.services {
+		if service.Primary == "" || service.Entry != node {
+			continue
+		}
+		for _, port := range service.Ports {
+			if port.Route.ID == id {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *Controller) routeIDs(node string) map[string]bool {
@@ -238,7 +254,9 @@ func (c *Controller) reconcileServices() error {
 			}
 			old := mapping
 			var job Job
-			if len(verified) == 0 {
+			if plan.Primary != "" && len(verified) != len(mapping.Route.Candidates) {
+				mapping.State, mapping.Error = "failed", "Standby requires all of the source locations to complete verification"
+			} else if len(verified) == 0 {
 				mapping.State, mapping.Error = "failed", "No candidate completed end-to-end verification"
 			} else {
 				spec := mapping.Route

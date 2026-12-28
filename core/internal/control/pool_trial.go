@@ -31,6 +31,9 @@ func (c *Controller) preparePoolTrial(input TunnelRequest) (TunnelRequest, *Rout
 	if !ok || baseline.State != "active" || baseline.Settings == nil || baseline.Advanced || c.tunnelRemoving(baseline.ID) || c.routeRemoving(baseline.Entry, input.TrialRoute) {
 		return input, nil, fmt.Errorf("select an active generated baseline tunnel")
 	}
+	if c.standbyOwnsRoute(baseline.Entry, input.TrialRoute) {
+		return input, nil, fmt.Errorf("the standby plan manages this route's candidates")
+	}
 	for _, t := range c.tunnels {
 		if t.CurrentJob != "" && t.TrialSpec != nil && t.TrialSpec.Node == baseline.Entry && t.TrialSpec.ID == input.TrialRoute {
 			return input, nil, fmt.Errorf("another pool trial is pending")

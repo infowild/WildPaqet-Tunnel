@@ -148,12 +148,19 @@ func (c *Controller) createRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.standbyOwnsRoute(spec.Node, spec.ID) {
+		http.Error(w, "this listener is managed by the standby plan; check its deployment in Failover & HA", http.StatusConflict)
+		return
+	}
 	var serviceID string
 	var servicePort int
 	var oldService ServicePlan
 	for id, service := range c.services {
 		for index, mapping := range service.Ports {
-			if mapping.State == "provisioning" && service.Entry == spec.Node && mapping.Route.ID == spec.ID {
+			if service.Entry != spec.Node || mapping.Route.ID != spec.ID {
+				continue
+			}
+			if mapping.State == "provisioning" {
 				if spec.Listen != mapping.Route.Listen || spec.Protocol != mapping.Route.Protocol {
 					http.Error(w, "use the requested service listener and protocol to publish available locations", 409)
 					return

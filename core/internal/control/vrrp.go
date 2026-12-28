@@ -17,15 +17,33 @@ type VRRPConfig struct {
 	RouterID      int      `json:"router_id"`
 	Priority      int      `json:"priority"`
 	HealthAddress string   `json:"health_address"`
-	RouteID       string   `json:"route_id"`
+	RouteID       string   `json:"route_id,omitempty"`
+	RouteIDs      []string `json:"route_ids,omitempty"`
+	InstanceID    string   `json:"instance_id,omitempty"`
 }
 
 // RenderVRRP emits a single keepalived instance with a mandatory unweighted
 // route check. All members start in BACKUP and recovery does not preempt a
 // healthy current owner. Only the operator can install the resulting file.
 func RenderVRRP(w io.Writer, cfg VRRPConfig) error {
-	if !validID(strings.ReplaceAll(cfg.Interface, ".", "_")) || cfg.Interface == "." || cfg.Interface == ".." || len(cfg.Interface) > 15 || !validID(cfg.RouteID) || !validHealthAddress(cfg.HealthAddress) || cfg.RouterID < 1 || cfg.RouterID > 255 || cfg.Priority < 1 || cfg.Priority > 254 || len(cfg.Peers) < 1 || len(cfg.Peers) > 7 {
+	if !validID(strings.ReplaceAll(cfg.Interface, ".", "_")) || cfg.Interface == "." || cfg.Interface == ".." || len(cfg.Interface) > 15 || !validHealthAddress(cfg.HealthAddress) || cfg.RouterID < 1 || cfg.RouterID > 255 || cfg.Priority < 1 || cfg.Priority > 254 || len(cfg.Peers) < 1 || len(cfg.Peers) > 7 {
 		return fmt.Errorf("invalid VRRP interface, route, priority, ID, health or peers")
+	}
+	instanceID, routes := cfg.InstanceID, cfg.RouteIDs
+	if len(routes) == 0 && instanceID == "" {
+		instanceID, routes = cfg.RouteID, []string{cfg.RouteID}
+	} else if cfg.RouteID != "" || len(routes) == 0 || len(routes) > 16 {
+		return fmt.Errorf("choose a single route ID or an instance ID with up to sixteen routes")
+	}
+	if !validID(instanceID) {
+		return fmt.Errorf("invalid VRRP instance ID")
+	}
+	routeSeen := make(map[string]bool)
+	for _, route := range routes {
+		if !validID(route) || routeSeen[route] {
+			return fmt.Errorf("VRRP route IDs must be valid and distinct")
+		}
+		routeSeen[route] = true
 	}
 	vip, err := netip.ParsePrefix(cfg.VirtualIP)
 	if err != nil || !validEntryIP(vip.Addr().String()) || vip.Bits() < 8 || vip.Bits() > 30 || vip.Masked().Addr() == vip.Addr() {
@@ -50,15 +68,23 @@ func RenderVRRP(w io.Writer, cfg VRRPConfig) error {
 		}
 		seen[ip] = true
 	}
-	name := "wildv4_" + cfg.RouteID
+	name := "wildv4_" + instanceID
 	var out strings.Builder
 	fmt.Fprintln(&out, "global_defs {\n    enable_script_security\n    script_user wildcontrol-agent\n}")
-	fmt.Fprintf(&out, "vrrp_script %s_ready {\n    script \"/usr/local/libexec/wildpaqet/wildcontrol route-ready -health %s -route %s\"\n    interval 2\n    timeout 2\n    fall 2\n    rise 2\n    weight 0\n    init_fail\n    user wildcontrol-agent\n}\n", name, cfg.HealthAddress, cfg.RouteID)
+	var scripts []string
+	for i, route := range routes {
+		script := name + "_ready"
+		if cfg.RouteID == "" {
+			script = fmt.Sprintf("%s_%d", script, i+1)
+		}
+		scripts = append(scripts, script)
+		fmt.Fprintf(&out, "vrrp_script %s {\n    script \"/usr/local/libexec/wildpaqet/wildcontrol route-ready -health %s -route %s\"\n    interval 2\n    timeout 2\n    fall 2\n    rise 2\n    weight 0\n    init_fail\n    user wildcontrol-agent\n}\n", script, cfg.HealthAddress, route)
+	}
 	fmt.Fprintf(&out, "vrrp_instance %s {\n    state BACKUP\n    interface %s\n    version 3\n    virtual_router_id %d\n    priority %d\n    advert_int 1\n    nopreempt\n    unicast_src_ip %s\n    check_unicast_src\n    unicast_ttl 255\n    unicast_peer {\n", name, cfg.Interface, cfg.RouterID, cfg.Priority, cfg.SourceIP)
 	for _, peer := range cfg.Peers {
 		fmt.Fprintf(&out, "        %s min_ttl 255 max_ttl 255\n", peer)
 	}
-	fmt.Fprintf(&out, "    }\n    track_script {\n        %s_ready\n    }\n    virtual_ipaddress {\n        %s dev %s\n    }\n}\n", name, vip.String(), cfg.Interface)
+	fmt.Fprintf(&out, "    }\n    track_script {\n        %s\n    }\n    virtual_ipaddress {\n        %s dev %s\n    }\n}\n", strings.Join(scripts, "\n        "), vip.String(), cfg.Interface)
 	_, err = io.WriteString(w, out.String())
 	return err
 }

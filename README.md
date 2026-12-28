@@ -4,8 +4,7 @@
 
 **V4 multi-engine tunnel management, monitoring and measured failover**
 
-[![Version](https://img.shields.io/badge/version-4.0.0--rc.5-0B6E4F?style=for-the-badge)](./docs/V4-CONTROL.md)
-[![Core](https://img.shields.io/badge/core-v4.0.0--rc.5-1B4332?style=for-the-badge)](./core)
+[![Release](https://img.shields.io/badge/release-4.0.0--rc.18-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/releases/tag/core-v4.0.0-rc.18)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 [![Platform](https://img.shields.io/badge/platform-Linux-2D6A4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
@@ -19,10 +18,10 @@
 **Easy installation and panel-first configuration** — run on a Linux management workstation or server with SSH access to the fleet:
 
 ```bash
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.17/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.18/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
-The installer provisions the first Controller, Agent and probe, installs all four engines, and obtains the optional public panel certificate. Add subsequent servers in the web panel with a one-time enrollment code and run the installer with `--add-server` from the management host. Configure tunnels, multiple exit locations and service ports through the panel. Existing V4 installations can use `--upgrade` with their private fleet plan. See the [easy installation guide](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration).
+The installer provisions the first Controller, Agent and probe, installs all four engines, and obtains the optional public panel certificate. Use **Servers → Install a server via SSH** on the original management Controller and verify the SSH host fingerprint. For manual enrollment, use **Servers → Manual enrollment code** and run the same release installer with `--add-server` from the management host. Configure tunnels, exit locations and public ports in **Tunnels** and **Services**. Existing V4 installations can use `--upgrade` with their private fleet plan. See the [easy installation guide](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration).
 
 Download the public bundle from [Releases](https://github.com/infowild/WildPaqet-Tunnel/releases). The [first two-server tunnel](docs/V4-AUTOMATION.md#first-tunnel-with-two-servers) uses the [starter inventory](deploy/examples/fleet-first-tunnel.json) and installs required target-server packages with `--dependencies`.
 
@@ -35,7 +34,8 @@ bash scripts/package-v4-linux.sh ./wildpaqet-v4-linux.tar.gz
 See [V4 control and installation](docs/V4-CONTROL.md) for Controller, Agent,
 engine configuration, TCP/UDP routes, health checks, pool trials and rollback.
 The [HA deployment guide](docs/V4-HA.md) covers shared-state controllers,
-redundant entry hosts, packaging and site acceptance. The [security review](docs/V4-SECURITY.md)
+redundant entry hosts, the standby and Retry workflows in this checkout,
+packaging and site acceptance. The [security review](docs/V4-SECURITY.md)
 records fixes, scan results and deployment trust boundaries.
 For unattended fleet installation use [the inventory-driven installer](docs/V4-AUTOMATION.md). The fourth engine, [WildBack](docs/V4-WILDBACK.md), adds managed reverse tunnels.
 

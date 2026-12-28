@@ -4,8 +4,7 @@
 
 **مدیریت چهار هسته تونل، مانیتورینگ و Failover مبتنی بر اندازه‌گیری در V4**
 
-[![Version](https://img.shields.io/badge/version-4.0.0--rc.5-0B6E4F?style=for-the-badge)](docs/V4-CONTROL.md)
-[![Core](https://img.shields.io/badge/core-v4.0.0--rc.5-1B4332?style=for-the-badge)](./core)
+[![Release](https://img.shields.io/badge/release-4.0.0--rc.18-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/releases/tag/core-v4.0.0-rc.18)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 
@@ -18,10 +17,10 @@
 نصب آسان و کانفیگ از طریق وب‌پنل. روی سیستم مدیریت لینوکسی اجرا کن:
 
 ```bash
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.17/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.18/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
-نصب‌کننده ابتدا Controller، Agent و سرویس تست همان سرور را همراه چهار هسته و گواهی اختیاری پنل آماده می‌کند. سرورهای بعدی را از بخش Servers با کد یک‌بارمصرف و دستور `--add-server` روی سرور مدیریت اضافه کنید. برای ارتقای نصب موجود V4 با فایل‌های خصوصی همان نصب، از `--upgrade` استفاده کنید. [راهنمای نصب آسان](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration)
+نصب‌کننده ابتدا Controller، Agent و سرویس تست همان سرور را همراه چهار هسته و گواهی اختیاری پنل آماده می‌کند. برای نصب سرور بعدی، در پنل مدیریت اصلی **Servers → Install a server via SSH** را باز کنید و اثر انگشت SSH میزبان را تأیید کنید. برای ثبت دستی، در **Servers → Manual enrollment code** کد یک‌بارمصرف بگیرید و روی سرور مدیریت، اسکریپت همان نسخه را با `--add-server` اجرا کنید. تانل‌ها، سرورهای خروجی و پورت‌های عمومی را در **Tunnels** و **Services** تنظیم کنید. برای ارتقای نصب موجود V4 با فایل‌های خصوصی همان نصب، از `--upgrade` استفاده کنید. [راهنمای نصب آسان](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration)
 
 بسته‌های آماده را از [Releases](https://github.com/infowild/WildPaqet-Tunnel/releases) دریافت کنید و برای شروع روی دو سرور ایران و خارج از [راهنمای اولین تانل](docs/V4-AUTOMATION.md#first-tunnel-with-two-servers) و [نمونه Inventory دو سرور](deploy/examples/fleet-first-tunnel.json) استفاده کنید. اسکریپت نصب با `--dependencies` پیش‌نیازهای لازم سرورها را نیز نصب می‌کند.
 
@@ -33,7 +32,7 @@ bash scripts/package-v4-linux.sh ./wildpaqet-v4-linux.tar.gz
 
 راهنمای [Controller، Agent، نصب و مدیریت مسیرها](docs/V4-CONTROL.md) شامل ساخت تونل، Failover، Pool Trial و Rollback است.
 
-برای نصب چند Controller با وضعیت مشترک PostgreSQL، افزونگی ورودی با IP مجازی، انتقال سرویس و آزمایش خرابی در سرور واقعی، از [راهنمای استقرار HA](docs/V4-HA.md) و [گزارش بررسی امنیت](docs/V4-SECURITY.md) استفاده کنید.
+نصب چند Controller با وضعیت مشترک PostgreSQL، آماده‌سازی ورودی جایگزین، انتقال خودکار و Retry در کد فعلی در راهنمای استقرار شرح داده شده‌اند. [راهنمای استقرار HA](docs/V4-HA.md) · [گزارش بررسی امنیت](docs/V4-SECURITY.md)
 
 برای نصب خودکار همه میزبان‌ها با Inventory مشترک از [راهنمای نصب خودکار V4](docs/V4-AUTOMATION.md) استفاده کنید. [WildBack](docs/V4-WILDBACK.md) هسته چهارم برای تانل معکوس است.
 

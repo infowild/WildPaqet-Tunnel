@@ -278,6 +278,61 @@ confirm that users have been migrated. **Remove listeners** queues removal on
 all member Agents. Offline members retain their last local config until they
 receive the removal job. Revoked members require local inspection and cleanup.
 
+### Prepare a standby for existing public ports
+
+In **Failover & HA → Entry failover**, open **Prepare a standby entry**. Select
+the primary, the standby and the published routes to mirror. Both entries must
+report local route health. Update the Controller replicas and the selected
+Agents before preparing a standby. Use managed generated tunnels and IPv4
+wildcard listeners. A multi-location service must have all its configured exits
+published on the primary. Advanced native configs, custom TLS, and reverse dial
+address overrides need a separate migration plan.
+
+Choose a spare native port range that the relevant firewalls will permit. The
+preview lists each public port and protocol, exit destination, and the host and
+port for the new native listener. Direct listeners are on the exit and reverse
+listeners are on the standby entry. **Prepare standby** queues independent
+native pairs. The Controller publishes each standby port only after all of
+that port's expected exits verify. The source routes, native pairs and public
+listeners continue serving independently.
+
+When both entries are ready, choose **Configure cutover**. Carry the same
+public ports on a stable client-facing address.
+
+- **Shared IPv4 address (VRRP)** generates a Keepalived configuration for each
+  host on the same supported Layer 2 subnet. Validate both files with
+  `keepalived -t -f <file>`. Install the primary first and confirm that it owns
+  the VIP before starting the standby. Each host checks every selected port
+  locally. A host with an unready route releases the VIP. A recovered primary
+  stays in backup while the current owner is ready.
+- **External TCP/UDP load balancer** supplies the two backend health paths,
+  using `/ready-set?route=…&route=…` on the Agent. Each path returns HTTP 204 only
+  when every listed route is ready. On each backend, proxy just that check
+  through a private service limited to the balancer. Configure the provider to
+  prefer the primary, use the standby on failure, and listen on the original TCP
+  and UDP ports. Apply the same health decision to all selected ports. Clients
+  that connect straight to the primary's individual IP need to move to the
+  stable frontend.
+
+Test cutover in a maintenance window by interrupting a primary tunnel path and
+checking the public ports through the stable address. Test recovery and verify
+the chosen failback policy. Existing connections may need to reconnect. Update
+the frontend or VRRP configuration before removing any route in its health set.
+
+### Retry failed operations
+
+- **Servers → Check & reconnect** checks for a fresh Agent report. On the
+  original management host, it starts the installed Agent over saved SSH or
+  restarts that Agent's dedicated SSH management link. The Servers page reports
+  stale heartbeat, SSH or forwarding errors. For a failed enrollment, use
+  **Retry enrollment** and supply the current SSH credentials.
+- **Services → Retry failed port** retries failed candidates or publication
+  for that public port. A previously published listener carries traffic while
+  the Controller verifies the new paths.
+- **Tunnels → Retry tunnel** retries a failed generated deployment or a failed
+  start with existing managed instances. Finish outstanding cleanup first if
+  the operation reports an incomplete rollback.
+
 ## 6. Site acceptance and rollback
 
 On the actual site, with a test service and independent client, verify:

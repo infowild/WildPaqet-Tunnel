@@ -169,6 +169,57 @@
       </section>
 </section>
 <section class="workspace-page" id="view-failover" data-page="failover" aria-label="Failover" hidden>
+<section class="panel">
+  <h2>Entry failover</h2>
+  <p class="section-description">Prepare a second entry with the same public ports, protocols and exit destinations. Approve a preview before deploying its independent tunnel pairs.</p>
+  <details class="form-panel"><summary>Prepare a standby entry</summary>
+    <form class="editor" id="standby-form">
+      <label>Failover ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+"></label>
+      <label>Primary entry<select id="standby-primary" name="primary" required></select></label>
+      <label>Standby entry<select id="standby-entry" name="standby" required></select></label>
+      <fieldset class="wide choice-field"><legend>Ready routes on the primary</legend><select id="standby-routes" name="routes" multiple required size="6"></select></fieldset>
+      <label>First spare native port<input name="first_native_port" type="number" min="1024" max="65535" required></label>
+      <label>Last spare native port<input name="last_native_port" type="number" min="1024" max="65535" required></label>
+      <p class="notice wide">Choose a range permitted on the native listeners. The preview shows which host needs each port.</p>
+      <button class="primary" type="submit">Preview standby</button>
+    </form>
+    <div id="standby-preview" hidden>
+      <h3>Standby deployment preview</h3>
+      <table><thead><tr><th>Public port</th><th>Exit</th><th>Destination</th><th>Native listener</th><th>Engine</th></tr></thead><tbody id="standby-preview-ports"></tbody></table>
+      <button type="button" id="prepare-standby" class="primary">Prepare standby</button>
+    </div>
+  </details>
+  <table><thead><tr><th>Failover</th><th>Public port</th><th>Primary</th><th>Standby</th><th>Exit locations</th><th>Actions</th></tr></thead><tbody id="standby-plans"></tbody></table>
+  <details class="form-panel" id="standby-cutover" hidden>
+    <summary id="standby-cutover-title">Configure traffic cutover</summary>
+    <form id="standby-vrrp" class="editor">
+      <label class="wide">Traffic cutover method<select id="standby-method"><option value="vrrp">Shared IPv4 address (VRRP)</option><option value="l4">External TCP/UDP load balancer</option></select></label>
+      <fieldset id="standby-l4" class="wide" hidden>
+        <legend>External load balancer health checks</legend>
+        <p class="notice">On separate networks, use a shared frontend with the original public ports and protocols. Set the primary backend first and the standby as backup. On each backend, a restricted private health proxy should forward only the check below to the Agent's loopback health port. Treat HTTP 204 as ready.</p>
+        <label>Primary health path<textarea id="standby-l4-primary" rows="2" readonly></textarea></label>
+        <label>Standby health path<textarea id="standby-l4-entry" rows="2" readonly></textarea></label>
+      </fieldset>
+      <fieldset class="wide" id="standby-vrrp-settings">
+        <legend>Shared subnet</legend>
+        <p class="notice">Use this on a shared Layer 2 network that supports the floating address. Install the exported configuration on both hosts after verifying it. Clients must use the floating address.</p>
+        <label>Floating IPv4 and prefix<input name="virtual_ip" placeholder="10.0.0.100/24" required></label>
+        <label>VRRP router ID<input name="router_id" type="number" min="1" max="255" required></label>
+        <label>Primary network interface<input name="primary_interface" maxlength="15" required></label>
+        <label>Primary subnet IPv4<input name="primary_ip" required></label>
+        <label>Primary Agent health address<input name="primary_health" value="127.0.0.1:26000" required></label>
+        <label>Standby network interface<input name="standby_interface" maxlength="15" required></label>
+        <label>Standby subnet IPv4<input name="standby_ip" required></label>
+        <label>Standby Agent health address<input name="standby_health" value="127.0.0.1:26000" required></label>
+        <button type="submit" class="primary">Generate VRRP configuration</button>
+      </fieldset>
+      <div class="wide" id="standby-vrrp-output" hidden>
+        <label>Primary Keepalived configuration<textarea id="standby-vrrp-primary" rows="9" readonly></textarea></label>
+        <label>Standby Keepalived configuration<textarea id="standby-vrrp-entry" rows="9" readonly></textarea></label>
+      </div>
+    </form>
+  </details>
+</section>
 <section class="panel"><h2>Route candidate health</h2><table><thead><tr><th>Route</th><th>Candidate</th><th>Exit</th><th>Health</th><th>p95 RTT</th><th>Jitter</th><th>Loss</th><th>Upload</th><th>Download</th></tr></thead><tbody id="route-health"></tbody></table></section>
 <section class="panel"><h2>Redundant entry groups</h2><p class="section-description">Deploy the same listener on multiple entry nodes. Each node requires local route health and its own verified tunnels. Configure the shared virtual IP or upstream load balancer on the hosts.</p><details class="form-panel"><summary>Create or update entry group</summary><form class="editor" id="entry-group-form">
       <label>Group / route ID<input name="id" required pattern="[A-Za-z0-9_\-]+"></label><label>Common IPv4 listener<input name="listen" required placeholder="0.0.0.0:443"></label><label>Protocol<select name="protocol"><option>tcp</option><option>udp</option><option>both</option></select></label>

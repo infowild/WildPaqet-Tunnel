@@ -55,21 +55,42 @@ func (r *routeRuntime) readyLocked(now time.Time) bool {
 
 func (a *Agent) healthHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ready/{route}", func(w http.ResponseWriter, req *http.Request) {
+	writeReadiness := func(w http.ResponseWriter, ids []string) {
 		w.Header().Set("Cache-Control", "no-store")
-		a.routesMu.RLock()
-		route := a.routes[req.PathValue("route")]
-		a.routesMu.RUnlock()
-		if route != nil {
-			route.mu.RLock()
-			ready := route.readyLocked(time.Now())
-			route.mu.RUnlock()
-			if ready {
-				w.WriteHeader(http.StatusNoContent)
+		if len(ids) == 0 || len(ids) > 16 {
+			http.Error(w, "choose up to sixteen routes", http.StatusBadRequest)
+			return
+		}
+		seen := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			if !validID(id) || seen[id] {
+				http.Error(w, "route IDs must be valid and distinct", http.StatusBadRequest)
 				return
 			}
+			seen[id] = true
 		}
-		http.Error(w, "route unavailable", http.StatusServiceUnavailable)
+		a.routesMu.RLock()
+		defer a.routesMu.RUnlock()
+		for _, id := range ids {
+			route := a.routes[id]
+			if route != nil {
+				route.mu.RLock()
+				ready := route.readyLocked(time.Now())
+				route.mu.RUnlock()
+				if ready {
+					continue
+				}
+			}
+			http.Error(w, "route unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+	mux.HandleFunc("GET /ready/{route}", func(w http.ResponseWriter, req *http.Request) {
+		writeReadiness(w, []string{req.PathValue("route")})
+	})
+	mux.HandleFunc("GET /ready-set", func(w http.ResponseWriter, req *http.Request) {
+		writeReadiness(w, req.URL.Query()["route"])
 	})
 	return mux
 }

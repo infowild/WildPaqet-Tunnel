@@ -75,6 +75,7 @@ func TestInstallerEndpointsRequireAdmin(t *testing.T) {
 		{http.MethodGet, "/v1/installations"},
 		{http.MethodPost, "/v1/installations"},
 		{http.MethodPost, "/v1/installations/host-key"},
+		{http.MethodPost, "/v1/installations/reconnect"},
 		{http.MethodGet, "/v1/updates"},
 		{http.MethodPost, "/v1/updates/check"},
 		{http.MethodPost, "/v1/updates"},

@@ -36,7 +36,7 @@ On a Linux management workstation or server that can connect to the target
 servers over SSH, run:
 
 ```sh
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.17/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.18/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The wizard asks for the first server's IP or DNS name, SSH login, node name,
@@ -59,7 +59,7 @@ listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
 directory as the single script argument to install a different fleet. Downloads
 show progress, have connection and low-speed timeouts, and resume from the
-private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.17` (or the directory set by
+private cache at `~/.cache/wildpaqet/core-v4.0.0-rc.18` (or the directory set by
 `WILDPAQET_DOWNLOAD_CACHE`). Set `WILDPAQET_IPV4_ONLY=1` to restrict the
 installer's downloads to IPv4.
 
@@ -156,8 +156,9 @@ upgrade the fleet from the original management host:
 bash /tmp/wild-install.sh --upgrade /root/wildpaqet-fleet
 ```
 
-The installer replaces the verified binaries, starts the existing services and
-checks Agent heartbeats and previously ready service routes. An activation
+The installer replaces the verified binaries and starts the existing services.
+After each host it waits for fresh Agent heartbeats and for the previously ready
+service routes to recover before advancing to the next host. An activation
 failure restores the previous binaries on the affected host. Engine restarts
 can interrupt connections briefly.
 
@@ -172,7 +173,7 @@ release is shown.
 The root updater verifies the release asset digests and SHA-256 manifests,
 detects the architecture of each installed server, and uses the verified
 release's fleet coordinator to upgrade Agents before Controllers. It preserves
-service configuration and checks all previously ready routes. A separate
+service configuration and checks previously ready routes between hosts. A separate
 systemd update service survives Controller and installer restarts, while its
 status and result remain available in Settings. Existing SSH management
 identities and the original private plan are used for the upgrade.

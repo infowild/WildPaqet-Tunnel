@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -35,6 +36,61 @@ def request(**changes):
 
 
 class EnrollmentSecurity(unittest.TestCase):
+    def test_reconnect_uses_saved_identity_and_requires_fresh_heartbeat(self):
+        cfg = {"hosts": [{"id": "test-node", "roles": ["agent"], "ssh": "saved-target"}]}
+        offline = [{"id": "test-node", "online": False, "last_seen": "old"}]
+        fresh = [{"id": "test-node", "online": True, "last_seen": "new"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            api = unittest.mock.Mock(side_effect=[offline, offline, fresh])
+            with patch.object(enrollment, "SYSTEMD_UNITS", pathlib.Path(tmp)), \
+                 patch.object(enrollment.setup, "load", return_value={"plan": tmp}), \
+                 patch.object(enrollment.setup, "fleet_lock"), \
+                 patch.object(enrollment.setup, "api_client", return_value=(cfg, api)), \
+                 patch.object(enrollment.setup, "ssh_target", return_value="saved-target"), \
+                 patch.object(enrollment.setup, "ssh_flags", return_value=["-F", "saved-config"]), \
+                 patch.object(enrollment, "ssh_command", return_value=SimpleNamespace(returncode=0)) as command, \
+                 patch.object(enrollment.time, "sleep"):
+                enrollment.reconnect_server("test-node")
+                arguments, stage, _ = command.call_args.args
+                self.assertEqual(arguments[:4], ["ssh", "-F", "saved-config", "saved-target"])
+                self.assertIn("systemctl start wildcontrol-agent.service", arguments[-1])
+                self.assertEqual(stage, "agent_start")
+                self.assertEqual(api.call_count, 3)
+                api.side_effect = [fresh]
+                command.reset_mock()
+                enrollment.reconnect_server("test-node")
+                command.assert_not_called()
+                api.side_effect = [offline] + [offline] * 12
+                with self.assertRaises(enrollment.SSHFailure) as failure:
+                    enrollment.reconnect_server("test-node")
+                self.assertEqual(failure.exception.category, "heartbeat")
+
+    def test_reconnect_reports_busy_forward_without_killing_ssh_sessions(self):
+        cfg = {"hosts": [{"id": "test-node", "roles": ["agent"], "ssh": "saved-target"}]}
+        offline = [{"id": "test-node", "online": False, "last_seen": "old"}]
+        unit = unittest.mock.Mock(name="systemd unit")
+        unit.name = "wildcontrol-management-link-test-node.service"
+        unit.exists.return_value = unit.is_file.return_value = True
+        unit.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0)
+        unit.read_text.return_value = "Description=WildControl management link to test-node\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(enrollment, "SYSTEMD_UNITS") as units, \
+                 patch.object(enrollment.setup, "load", return_value={"plan": tmp}), \
+                 patch.object(enrollment.setup, "fleet_lock"), \
+                 patch.object(enrollment.setup, "api_client", return_value=(cfg, lambda _: offline)), \
+                 patch.object(enrollment.setup, "run") as systemctl, \
+                 patch.object(enrollment, "ssh_command") as ssh, \
+                 patch.object(enrollment.time, "sleep"), \
+                 patch.object(enrollment.subprocess, "run", return_value=SimpleNamespace(
+                     stdout="Error: remote port forwarding failed for listen port 49152\n")) as journal:
+                units.__truediv__.return_value = unit
+                with self.assertRaises(enrollment.SSHFailure) as failure:
+                    enrollment.reconnect_server("test-node")
+                self.assertEqual(failure.exception.category, "ssh_forwarding")
+                systemctl.assert_called_once_with("systemctl", "restart", unit.name, timeout=20)
+                ssh.assert_not_called()
+                self.assertEqual(journal.call_args.args[0][:3], ["journalctl", "-u", unit.name])
+
     def test_validation(self):
         enrollment.installation_fields(request())
         for fields in ({"host": "-oProxyCommand=bad"}, {"port": True}, {"port": 0},
