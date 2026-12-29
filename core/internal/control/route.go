@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"runtime"
@@ -49,6 +50,9 @@ type routeRuntime struct {
 	trials         map[string][]Trial
 	failures       map[string]int
 	healthFailures map[string]int
+	verified       map[string]Measurement
+	checkHealth    chan struct{}
+	checkQuality   chan struct{}
 	lastSwitch     time.Time
 	revision       uint64
 	listener       net.Listener
@@ -130,7 +134,12 @@ func startRoute(ctx context.Context, spec RouteSpec, probes map[string]ProbeConf
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	r := &routeRuntime{spec: spec, probes: probes, status: RouteStatus{ID: spec.ID, Reason: "awaiting verified measurements"}, trials: make(map[string][]Trial), failures: make(map[string]int), healthFailures: make(map[string]int), listener: listener, udp: datagrams, udp4: udp4, udpFlows: make(map[udpFlowKey]*udpFlow), cancel: cancel}
+	r := &routeRuntime{
+		spec: spec, probes: probes, status: RouteStatus{ID: spec.ID, Reason: "awaiting verified measurements"},
+		trials: make(map[string][]Trial), failures: make(map[string]int), healthFailures: make(map[string]int),
+		verified: make(map[string]Measurement), checkHealth: make(chan struct{}, 1), checkQuality: make(chan struct{}, 1),
+		listener: listener, udp: datagrams, udp4: udp4, udpFlows: make(map[udpFlowKey]*udpFlow), cancel: cancel,
+	}
 	if listener != nil {
 		r.tcpReady.Store(true)
 		go r.accept(ctx)
@@ -209,6 +218,11 @@ func (r *routeRuntime) replace(spec RouteSpec, probes map[string]ProbeConfig) {
 	clear(r.trials)
 	clear(r.failures)
 	clear(r.healthFailures)
+	for id := range r.verified {
+		if !unchanged[id] {
+			delete(r.verified, id)
+		}
+	}
 	r.status.Health, r.status.Measurements = health, measurements
 	if !unchanged[r.status.Active] {
 		r.status.HealthCheckedAt = time.Time{}
@@ -216,6 +230,7 @@ func (r *routeRuntime) replace(spec RouteSpec, probes map[string]ProbeConfig) {
 		r.status.Active = ""
 	}
 	r.status.Reason = "route configuration updated; verifying candidates"
+	r.requestCheck()
 }
 
 // A native configuration edit preserves the listener and candidate identity,
@@ -230,28 +245,53 @@ func (r *routeRuntime) editedCandidate(id string, fresh *Measurement) {
 	clear(r.trials)
 	delete(r.failures, id)
 	delete(r.healthFailures, id)
-	delete(r.status.Health, id)
-	measurements := r.status.Measurements[:0]
+	delete(r.verified, id)
+	health := maps.Clone(r.status.Health)
+	delete(health, id)
+	r.status.Health = health
+	measurements := make([]Measurement, 0, len(r.status.Measurements)+1)
 	for _, m := range r.status.Measurements {
 		if m.CandidateID != id {
 			measurements = append(measurements, m)
 		}
 	}
 	r.status.Measurements = measurements
-	if fresh == nil || !fresh.Verified || fresh.Received != fresh.Sent || fresh.Sent == 0 {
+	now := time.Now()
+	if fresh == nil || fresh.Received != fresh.Sent {
+		r.status.Reason = "native configuration changed; awaiting fresh measurement"
+		return
+	}
+	ranked, err := Rank([]Measurement{*fresh}, r.spec.Policy, routeTargets(r.spec.IntervalSeconds), now)
+	if err != nil || !ranked[0].Eligible {
 		r.status.Reason = "native configuration changed; awaiting fresh measurement"
 		return
 	}
 	r.status.Measurements = append(r.status.Measurements, *fresh)
+	if r.verified == nil {
+		r.verified = make(map[string]Measurement)
+	}
+	r.verified[id] = *fresh
 	if r.status.Health == nil {
 		r.status.Health = make(map[string]bool)
 	}
 	r.status.Health[id] = true
-	r.status.HealthCheckedAt = time.Now()
+	r.status.HealthCheckedAt = now
 	if r.status.Active == "" {
 		r.status.Active = id
 	}
 	r.status.Reason = "edited path verified"
+}
+
+func wakeRouteCheck(signal chan struct{}) {
+	select {
+	case signal <- struct{}{}:
+	default:
+	}
+}
+
+func (r *routeRuntime) requestCheck() {
+	wakeRouteCheck(r.checkHealth)
+	wakeRouteCheck(r.checkQuality)
 }
 
 func (r *routeRuntime) accept(ctx context.Context) {
@@ -351,6 +391,8 @@ func (r *routeRuntime) monitor(ctx context.Context, client *http.Client) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-r.checkQuality:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -390,6 +432,8 @@ func (r *routeRuntime) healthMonitor(ctx context.Context, client *http.Client) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-r.checkHealth:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -401,42 +445,76 @@ func (r *routeRuntime) applyHealth(health map[string]bool, revision uint64, now 
 	if r.revision != revision {
 		return
 	}
-	r.status.Health = health
-	r.status.HealthCheckedAt = now
+	previous := r.status.Health
+	effective := make(map[string]bool, len(health))
+	recovered := false
 	for id, ok := range health {
 		if ok {
 			r.healthFailures[id] = 0
+			wasHealthy, observed := previous[id]
+			recovered = recovered || (observed && !wasHealthy)
 		} else {
 			r.healthFailures[id]++
 		}
+		effective[id] = ok || (previous[id] && r.healthFailures[id] < 2)
 	}
+	r.status.Health, r.status.HealthCheckedAt = effective, now
 	active := r.status.Active
-	if active == "" || r.healthFailures[active] < 2 {
+	if active != "" && r.healthFailures[active] < 2 {
 		return
 	}
+	next := r.bestHealthyVerified(now)
+	if active == "" && next == "" {
+		if recovered {
+			r.status.Reason = "path responding; awaiting verified measurement"
+			wakeRouteCheck(r.checkQuality)
+		}
+		return
+	}
+	if active != "" {
+		r.status.Previous = active
+	}
+	r.status.Active = next
+	switch {
+	case next == "":
+		r.status.Reason = "active health check failed; no verified backup"
+	case active == "":
+		r.status.Reason = "verified path recovered"
+	default:
+		r.status.Reason = "health-check failover"
+	}
+	r.lastSwitch = now
+	clear(r.trials)
+}
+
+func (r *routeRuntime) hasFreshVerified(id string, now time.Time) bool {
+	last, ok := r.verified[id]
+	return ok && !last.MeasuredAt.After(now) && now.Sub(last.MeasuredAt) <= routeTargets(r.spec.IntervalSeconds).MaxAge
+}
+
+// Called with r.mu held. A fast authenticated check can restore a previously
+// verified path within its measurement lifetime, even if a bulk test failed.
+func (r *routeRuntime) bestHealthyVerified(now time.Time) string {
+	if r.status.HealthCheckedAt.IsZero() || now.Sub(r.status.HealthCheckedAt) > routeHealthMaxAge {
+		return ""
+	}
 	var measurements []Measurement
-	for _, m := range r.status.Measurements {
-		if health[m.CandidateID] && m.CandidateID != active {
+	for id, m := range r.verified {
+		if r.status.Health[id] {
 			m.Destination = "route-" + r.spec.ID
 			measurements = append(measurements, m)
 		}
 	}
 	ranked, err := Rank(measurements, r.spec.Policy, routeTargets(r.spec.IntervalSeconds), now)
 	if err != nil {
-		return
+		return ""
 	}
-	r.status.Previous = active
-	r.status.Active = ""
-	r.status.Reason = "active health check failed; no verified backup"
 	for _, candidate := range ranked {
 		if candidate.Eligible {
-			r.status.Active = candidate.CandidateID
-			r.status.Reason = "health-check failover"
-			break
+			return candidate.CandidateID
 		}
 	}
-	r.lastSwitch = now
-	clear(r.trials)
+	return ""
 }
 
 func routeTargets(interval int) Targets {
@@ -466,7 +544,13 @@ func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measur
 	}
 	eligible := make(map[string]bool)
 	best := ""
+	if r.verified == nil {
+		r.verified = make(map[string]Measurement)
+	}
 	for _, rec := range ranked {
+		if rec.Eligible {
+			r.verified[rec.CandidateID] = byID[rec.CandidateID]
+		}
 		up, observed := r.status.Health[rec.CandidateID]
 		eligible[rec.CandidateID] = rec.Eligible && (!observed || up)
 		if eligible[rec.CandidateID] && best == "" {
@@ -482,12 +566,19 @@ func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measur
 			r.failures[c.Instance]++
 		}
 	}
-	if active == "" || r.failures[active] >= 2 {
+	healthyVerified := r.status.Health[active] && !r.status.HealthCheckedAt.IsZero() &&
+		now.Sub(r.status.HealthCheckedAt) <= routeHealthMaxAge && r.hasFreshVerified(active, now)
+	if active == "" || (r.failures[active] >= 2 && !healthyVerified) {
+		if best == "" {
+			best = r.bestHealthyVerified(now)
+		}
 		if best == "" {
 			r.status.Active = ""
 			r.status.Reason = "no verified route candidate"
 		} else {
-			r.status.Previous = active
+			if active != "" {
+				r.status.Previous = active
+			}
 			r.status.Active = best
 			r.status.Reason = "verified failover"
 			r.lastSwitch = now

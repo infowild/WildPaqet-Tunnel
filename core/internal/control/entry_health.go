@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const routeHealthMaxAge = 20 * time.Second
+
 // Local entry readiness is independent of controller connectivity. It is
 // consumed by keepalived or an authorized local health-check proxy.
 func validHealthAddress(address string) bool {
@@ -36,7 +38,7 @@ func localEntryIPs() map[string]bool {
 }
 
 func (r *routeRuntime) readyLocked(now time.Time) bool {
-	if r.status.Active == "" || !r.status.Health[r.status.Active] || r.status.HealthCheckedAt.IsZero() || now.Sub(r.status.HealthCheckedAt) > 20*time.Second {
+	if r.status.Active == "" || !r.status.Health[r.status.Active] || r.status.HealthCheckedAt.IsZero() || now.Sub(r.status.HealthCheckedAt) > routeHealthMaxAge {
 		return false
 	}
 	if r.spec.Protocol != "udp" && !r.tcpReady.Load() {
@@ -45,12 +47,7 @@ func (r *routeRuntime) readyLocked(now time.Time) bool {
 	if (r.spec.Protocol == "udp" || r.spec.Protocol == "both") && !r.udpReady.Load() {
 		return false
 	}
-	for _, m := range r.status.Measurements {
-		if m.CandidateID == r.status.Active && m.Verified && !m.MeasuredAt.After(now) && now.Sub(m.MeasuredAt) <= routeTargets(r.spec.IntervalSeconds).MaxAge {
-			return true
-		}
-	}
-	return false
+	return r.hasFreshVerified(r.status.Active, now)
 }
 
 func (a *Agent) healthHandler() http.Handler {

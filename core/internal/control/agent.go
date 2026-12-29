@@ -186,6 +186,7 @@ func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []
 		if coreVersion != "" {
 			req.Header.Set("X-WildPaqet-Core-Version", coreVersion)
 		}
+		req.Header.Set(routeCheckHeader, "1")
 		response, err := client.Do(req)
 		if err != nil {
 			cancel()
@@ -331,6 +332,16 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 			} else {
 				job.Error = err.Error()
 			}
+		} else {
+			a.routesMu.RLock()
+			route := a.routes[job.Instance]
+			if route != nil {
+				route.requestCheck()
+				job.State, job.Error = "succeeded", ""
+			} else {
+				job.Error = "published route is unavailable"
+			}
+			a.routesMu.RUnlock()
 		}
 		job.Route = nil
 		a.result = job

@@ -14,6 +14,68 @@ import (
 	"time"
 )
 
+func TestPublishedRouteRecheckThroughControllerAndAgent(t *testing.T) {
+	admin, token := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	controller, err := NewPersistentController(admin, map[string]string{"entry": token}, filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(controller.Handler())
+	defer server.Close()
+	route := &routeRuntime{
+		spec: RouteSpec{ID: "service-p7443", Node: "entry", Listen: "0.0.0.0:7443", Protocol: "both",
+			Policy: Balanced, IntervalSeconds: 60, Candidates: []RouteCandidate{{Instance: "path", Address: "127.0.0.1:20000"}}},
+		status:      RouteStatus{ID: "service-p7443", Reason: "no verified route candidate"},
+		checkHealth: make(chan struct{}, 1), checkQuality: make(chan struct{}, 1),
+	}
+	agent := Agent{ID: "entry", Token: token, Controller: server.URL, managed: &managedRuntime{},
+		routes: map[string]*routeRuntime{route.spec.ID: route}}
+	rerun := func(credential string, expected int) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/routes/service-p7443/recheck", strings.NewReader(`{"node":"entry"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+credential)
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != expected {
+			t.Fatalf("route recheck returned %d, want %d", res.StatusCode, expected)
+		}
+	}
+	sync := func() {
+		t.Helper()
+		if err := agent.Sync(context.Background(), server.Client()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync()
+	rerun(token, http.StatusUnauthorized)
+	rerun(admin, http.StatusOK)
+	rerun(admin, http.StatusConflict)
+	sync()
+	if agent.result == nil || agent.result.State != "succeeded" || agent.result.Route != nil ||
+		len(route.checkHealth) != 1 || len(route.checkQuality) != 1 {
+		t.Fatalf("recheck did not wake the existing route: %+v", agent.result)
+	}
+	if route.revision != 0 || route.spec.Listen != "0.0.0.0:7443" || route.spec.Candidates[0].Instance != "path" {
+		t.Fatal("recheck modified the public route")
+	}
+	sync()
+	for _, job := range controller.jobs {
+		if job.State != "succeeded" || job.Route != nil || job.Deployment != nil {
+			t.Fatalf("route check persisted unexpected deployment state: %+v", job)
+		}
+	}
+	legacy := controller.nodes["entry"]
+	legacy.RouteCheck = false
+	controller.nodes["entry"] = legacy
+	rerun(admin, http.StatusConflict)
+}
+
 func TestControllerAgent(t *testing.T) {
 	admin, token, other := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
 	controller, err := NewController(admin, map[string]string{"one": token, "two": other})

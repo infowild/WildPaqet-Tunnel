@@ -420,6 +420,85 @@ func TestRouteFailoverAndOptimizerRollback(t *testing.T) {
 	}
 }
 
+func TestPublishedPortRecoversWithoutWaitingForNextBenchmark(t *testing.T) {
+	now := time.Now()
+	r := &routeRuntime{
+		spec: RouteSpec{ID: "service-p7443", Node: "entry", Listen: "0.0.0.0:7443", Protocol: "both",
+			Policy: Balanced, IntervalSeconds: 60, Candidates: []RouteCandidate{{Instance: "path", Address: "127.0.0.1:20000"}}},
+		failures: make(map[string]int), healthFailures: make(map[string]int),
+		checkHealth: make(chan struct{}, 1), checkQuality: make(chan struct{}, 1),
+	}
+	r.tcpReady.Store(true)
+	r.udpReady.Store(true)
+	verified := Measurement{CandidateID: "path", Source: "entry", Destination: "exit", Workload: ProbeWorkload,
+		MeasuredAt: now, Verified: true, Sent: 24, Received: 24, P95RTTMS: 20, JitterMS: 2, UploadMbps: 50, DownloadMbps: 60}
+	failed := verified
+	failed.Verified, failed.Received = false, 0
+	checkHealth := func(ok bool, at time.Time) {
+		r.applyHealth(map[string]bool{"path": ok}, r.revision, at)
+	}
+	checkReady := func(want bool, at time.Time) {
+		t.Helper()
+		if got := r.readyLocked(at); got != want {
+			t.Fatalf("readiness %v, want %v: %+v", got, want, r.status)
+		}
+	}
+	checkHealth(true, now)
+	checkReady(false, now) // A new path still needs an end-to-end measurement.
+	r.evaluate(context.Background(), nil, []Measurement{verified}, now, 0)
+	checkReady(true, now)
+	for _, elapsed := range []time.Duration{time.Minute, 2 * time.Minute} {
+		at := now.Add(elapsed)
+		checkHealth(true, at)
+		r.evaluate(context.Background(), nil, []Measurement{failed}, at, 0)
+		checkReady(true, at)
+		if r.status.Measurements[0].Verified {
+			t.Fatal("the failed benchmark was hidden from diagnostics")
+		}
+	}
+	at := now.Add(2*time.Minute + 5*time.Second)
+	checkHealth(false, at)
+	checkReady(true, at)
+	at = at.Add(5 * time.Second)
+	checkHealth(false, at)
+	checkReady(false, at)
+	if r.status.Active != "" {
+		t.Fatal("continued failure left a candidate active")
+	}
+	at = at.Add(5 * time.Second)
+	checkHealth(true, at)
+	checkReady(true, at)
+	if r.status.Active != "path" || r.status.Reason != "verified path recovered" {
+		t.Fatalf("fast health recovery did not restore the path: %+v", r.status)
+	}
+
+	at = now.Add(routeTargets(r.spec.IntervalSeconds).MaxAge + time.Second)
+	checkHealth(false, at)
+	checkHealth(false, at.Add(5*time.Second))
+	at = at.Add(10 * time.Second)
+	checkHealth(true, at)
+	checkReady(false, at)
+	select {
+	case <-r.checkQuality:
+	default:
+		t.Fatal("a recovered path with expired verification did not schedule a fresh measurement")
+	}
+	verified.MeasuredAt = at
+	r.evaluate(context.Background(), nil, []Measurement{verified}, at, 0)
+	checkReady(true, at)
+	spec := r.spec
+	spec.Candidates = []RouteCandidate{{Instance: "path", Address: "127.0.0.1:20001"}}
+	r.replace(spec, nil)
+	checkHealth(true, at)
+	checkReady(false, at)
+	if r.hasFreshVerified("path", at) {
+		t.Fatal("verification from a different forward was reused")
+	}
+	// A result from the previous route revision cannot restore a new candidate.
+	r.evaluate(context.Background(), nil, []Measurement{verified}, at, 0)
+	checkReady(false, at)
+}
+
 func TestTunnelTransitionRecovery(t *testing.T) {
 	admin, token := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	path := filepath.Join(t.TempDir(), "state.json")

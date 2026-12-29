@@ -8,6 +8,49 @@ import (
 	"time"
 )
 
+// A route job without a spec wakes that route's existing probes and never
+// edits its configuration. An older Agent cannot apply it as a route change.
+func (c *Controller) recheckRoute(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Node string `json:"node"`
+	}
+	if !decode(w, r, &request) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := r.PathValue("id")
+	node := c.nodes[request.Node]
+	if node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute || c.revoked[request.Node] {
+		http.Error(w, "entry Agent is offline", http.StatusConflict)
+		return
+	}
+	if !node.RouteCheck {
+		http.Error(w, "update the entry Agent to enable route rechecks", http.StatusConflict)
+		return
+	}
+	if route := c.reportedRoute(request.Node, id); route.Spec == nil {
+		http.Error(w, "published route unavailable", http.StatusNotFound)
+		return
+	}
+	if !c.stableRoute(request.Node, id) {
+		http.Error(w, "a route operation is already in progress", http.StatusConflict)
+		return
+	}
+	job, err := c.newJob(request.Node, id, "route", "", nil)
+	if err != nil {
+		http.Error(w, "cannot allocate route check", http.StatusInternalServerError)
+		return
+	}
+	c.jobs[job.ID] = job
+	if err := c.saveJobs(); err != nil {
+		delete(c.jobs, job.ID)
+		http.Error(w, "could not save route check", http.StatusInternalServerError)
+		return
+	}
+	respond(w, job)
+}
+
 // The normal planner checks that no old instance is reported and rebuilds
 // private configuration from the enrolled profiles.
 func (c *Controller) planTunnelRetry(old Tunnel) (Tunnel, Job, int, error) {

@@ -118,7 +118,9 @@ func TestEntryGroupJobsAtomicAndPersistent(t *testing.T) {
 
 func TestEntryReadinessRequiresFreshHealthAndAllListeners(t *testing.T) {
 	now := time.Now()
-	route := &routeRuntime{spec: RouteSpec{ID: "edge", Protocol: "both", IntervalSeconds: 15}, status: RouteStatus{Active: "a", Health: map[string]bool{"a": true}, HealthCheckedAt: now, Measurements: []Measurement{{CandidateID: "a", Verified: true, MeasuredAt: now}}}}
+	route := &routeRuntime{spec: RouteSpec{ID: "edge", Protocol: "both", IntervalSeconds: 15},
+		status:   RouteStatus{Active: "a", Health: map[string]bool{"a": true}, HealthCheckedAt: now},
+		verified: map[string]Measurement{"a": {CandidateID: "a", Verified: true, MeasuredAt: now}}}
 	route.tcpReady.Store(true)
 	a := &Agent{routes: map[string]*routeRuntime{"edge": route}}
 	server := httptest.NewServer(a.healthHandler())
@@ -336,8 +338,8 @@ func TestEntryReadinessSetFailsWhenOnePortLosesItsPath(t *testing.T) {
 	now := time.Now()
 	route := func(id, protocol string) *routeRuntime {
 		r := &routeRuntime{spec: RouteSpec{ID: id, Protocol: protocol, IntervalSeconds: 60},
-			status: RouteStatus{Active: "path", Health: map[string]bool{"path": true}, HealthCheckedAt: now,
-				Measurements: []Measurement{{CandidateID: "path", Verified: true, MeasuredAt: now}}}}
+			status:   RouteStatus{Active: "path", Health: map[string]bool{"path": true}, HealthCheckedAt: now},
+			verified: map[string]Measurement{"path": {CandidateID: "path", Verified: true, MeasuredAt: now}}}
 		r.tcpReady.Store(true)
 		r.udpReady.Store(true)
 		return r

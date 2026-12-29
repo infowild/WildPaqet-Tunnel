@@ -152,7 +152,7 @@
       <table><thead><tr><th>ID</th><th>Entry</th><th>Exit</th><th>Engine</th><th>Carrier</th><th>Direction</th><th>Native port</th><th>Forward</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="tunnels"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-services" data-page="services" aria-label="Services" hidden>
-<section class="panel"><h2>Multi-location and multi-port services</h2><details class="form-panel" open><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
+<section class="panel"><div class="panel-heading"><h2>Multi-location and multi-port services</h2><button type="button" class="primary" data-open-standby>Set up automatic failover</button></div><details class="form-panel" open><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
       <label>Service ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+" placeholder="my-service"></label><label>Entry server<select name="entry" id="service-entry" required></select></label><fieldset class="wide choice-field"><legend>Exit locations</legend><select name="exits" id="service-exits" multiple size="5" required></select></fieldset>
       <label>Engine<select name="engine" id="service-engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="service-carrier"></select></label><label>Pool per candidate<input name="pool" id="service-pool" type="number" min="1" max="256" value="2" required></label>
       <p class="notice wide" id="service-security" hidden></p>
@@ -161,23 +161,24 @@
       <label>First native connection port<input name="tunnel_port" type="number" min="1" max="65535" value="7100" required></label><label>Public bind address<input name="listen_host" value="0.0.0.0" required></label><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input type="checkbox" name="optimize" checked>Auto-optimization with rollback</label>
       <fieldset class="wide"><legend>Public service ports and exit targets</legend><div id="service-mappings"></div><button type="button" id="add-service-port">Add port</button></fieldset><button class="primary" type="submit">Deploy and verify service</button>
     </form><p class="notice">Each public port gets one candidate per selected exit. Only verified candidates are published automatically.</p></details>
-    <table><thead><tr><th>Service</th><th>Entry</th><th>Public listener</th><th>Destination</th><th>Location status</th><th>Publication</th><th>Actions</th></tr></thead><tbody id="services"></tbody></table></section>
-<section class="panel"><h2>Service routes</h2><details class="form-panel"><summary>Publish a service or create a failover route</summary><form class="editor" id="route-form">
+    <table><thead><tr><th>Service</th><th>Entry</th><th>Public listener</th><th>Destination</th><th>Location status</th><th>Route status</th><th>Actions</th></tr></thead><tbody id="services"></tbody></table></section>
+<section class="panel"><div class="panel-heading"><h2>Service routes</h2><button type="button" data-open-standby>Set up automatic failover</button></div><details class="form-panel"><summary>Publish a service or create a failover route</summary><form class="editor" id="route-form">
       <label>Route ID<input name="id" required pattern="[A-Za-z0-9_\-]+"></label><label>Entry node<select id="route-node" name="node" required></select></label><label>Stable listener<input name="listen" required placeholder="0.0.0.0:443"></label><label>Protocol<select name="protocol"><option>tcp</option><option>udp</option><option>both</option></select></label>
       <fieldset class="wide choice-field"><legend>Verified tunnels (one or more)</legend><select id="route-candidates" name="candidates" multiple required size="5"></select></fieldset><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input name="optimize" type="checkbox">Auto-optimization with rollback</label><button class="primary" type="submit">Create route</button></form></details>
-      <table><thead><tr><th>Node</th><th>Route</th><th>Listener</th><th>Active</th><th>Previous</th><th>Decision</th><th>Actions</th></tr></thead><tbody id="routes"></tbody></table>
+      <table><thead><tr><th>Node</th><th>Route</th><th>Listener</th><th>Active</th><th>Previous</th><th>Route status</th><th>Actions</th></tr></thead><tbody id="routes"></tbody></table>
       </section>
 </section>
 <section class="workspace-page" id="view-failover" data-page="failover" aria-label="Failover" hidden>
 <section class="panel">
-  <h2>Entry failover</h2>
+  <h2>Automatic entry failover</h2>
   <p class="section-description">Prepare a second entry with the same public ports, protocols and exit destinations. Approve a preview before deploying its independent tunnel pairs.</p>
-  <details class="form-panel"><summary>Prepare a standby entry</summary>
+  <details class="form-panel" id="standby-setup" open><summary>Prepare a standby entry</summary>
     <form class="editor" id="standby-form">
       <label>Failover ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+"></label>
       <label>Primary entry<select id="standby-primary" name="primary" required></select></label>
       <label>Standby entry<select id="standby-entry" name="standby" required></select></label>
-      <fieldset class="wide choice-field"><legend>Ready routes on the primary</legend><select id="standby-routes" name="routes" multiple required size="6"></select></fieldset>
+      <fieldset class="wide choice-field"><legend>Public routes on the primary</legend><select id="standby-routes" name="routes" multiple required size="6"></select></fieldset>
+      <p class="notice wide" id="standby-availability" aria-live="polite"></p>
       <label>First spare native port<input name="first_native_port" type="number" min="1024" max="65535" required></label>
       <label>Last spare native port<input name="last_native_port" type="number" min="1024" max="65535" required></label>
       <p class="notice wide">Choose a range permitted on the native listeners. The preview shows which host needs each port.</p>

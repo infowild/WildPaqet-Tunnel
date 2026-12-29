@@ -305,13 +305,13 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           case "$ARCH" in
-            amd64) checksum=50cf471c7ca1711977bea97d796ef01c0fa80eeefdd95a26afd959c93fe081aa ;;
-            arm64) checksum=b092470ca83865c6bf915de8e4c8468f35cdb8ff5a944850dace654339411d5d ;;
+            amd64) checksum=dfc3a55e4103ee18b93b51151003273206f26d99d84dfe777eb42f999b0f0e25 ;;
+            arm64) checksum=ba3ab7ea0c219fa68df45b5245f6a286d984b7f4a7a8c398a82d4d047dbf4310 ;;
             *) exit 2 ;;
           esac
-          previous="$RUNNER_TEMP/wildpaqet-rc17-$ARCH.tar.gz"
+          previous="$RUNNER_TEMP/wildpaqet-rc18-$ARCH.tar.gz"
           curl --fail --silent --show-error --location --retry 3 --max-time 180 \
-            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.17/wildpaqet-v4-linux-$ARCH.tar.gz"
+            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.18/wildpaqet-v4-linux-$ARCH.tar.gz"
           printf '%s  %s\n' "$checksum" "$previous" | sha256sum --check
           sudo unshare --mount --propagation private bash .github/tests/v4-fresh-agent-install.sh \
             "dist-v4/wildpaqet-v4-linux-$ARCH.tar.gz" "$previous"

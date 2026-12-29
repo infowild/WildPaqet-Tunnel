@@ -21,6 +21,8 @@ import (
 //go:embed web/index.html web/panel.js web/panel.css
 var panelFiles embed.FS
 
+const routeCheckHeader = "X-WildControl-Route-Check"
+
 type Job struct {
 	ID          string       `json:"id"`
 	Node        string       `json:"node"`
@@ -57,6 +59,7 @@ type NodeStatus struct {
 	Resources       *NodeResources   `json:"resources,omitempty"`
 	PanelEnrolled   bool             `json:"panel_enrolled"`
 	EntryHealth     bool             `json:"entry_health,omitempty"`
+	RouteCheck      bool             `json:"route_check,omitempty"`
 	TunnelHost      string           `json:"tunnel_host,omitempty"`
 	CertificateHost string           `json:"certificate_host,omitempty"`
 	DisplayName     string           `json:"display_name,omitempty"`
@@ -384,6 +387,7 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tunnels/{id}/action", c.adminOnly(c.tunnelAction))
 	mux.HandleFunc("POST /v1/tunnels/{id}/edit", c.adminOnly(c.editManagedTunnel))
 	mux.HandleFunc("POST /v1/routes", c.adminOnly(c.createRoute))
+	mux.HandleFunc("POST /v1/routes/{id}/recheck", c.adminOnly(c.recheckRoute))
 	mux.HandleFunc("POST /v1/routes/{id}/remove", c.adminOnly(c.removeRoute))
 	mux.HandleFunc("GET /v1/services", c.adminOnly(c.listServices))
 	mux.HandleFunc("POST /v1/services/{id}/retry", c.adminOnly(c.retryService))
@@ -522,7 +526,8 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	c.recordMetrics(id, report.Instances, now)
-	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources, EntryHealth: report.EntryHealth, CoreVersion: coreVersion}
+	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources,
+		EntryHealth: report.EntryHealth, RouteCheck: r.Header.Get(routeCheckHeader) == "1", CoreVersion: coreVersion}
 	if err := c.reconcileRemovals(); err != nil {
 		http.Error(w, "could not persist removal", 500)
 		return

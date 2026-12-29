@@ -669,7 +669,7 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   const resources=$("resources");resources.replaceChildren();
   for (const node of nodes) {
     const resourceRow=resources.insertRow(),resource=node.online?node.resources:null;cell(resourceRow,node.display_name?`${node.display_name} (${node.id})`:node.id);cell(resourceRow,node.tunnel_host||"—");cell(resourceRow,node.online?"online":"offline",node.online?"online":"muted");cell(resourceRow,node.core_version||"—");cell(resourceRow,resource?.cpu_percent!=null?`${resource.cpu_percent.toFixed(1)}%`:"—");cell(resourceRow,resource?.memory_total?`${(100*(1-resource.memory_available/resource.memory_total)).toFixed(1)}%`:"—");cell(resourceRow,resource?resource.load_1.toFixed(2):"—");cell(resourceRow,node.last_seen&&new Date(node.last_seen).getFullYear()>2000?new Date(node.last_seen).toLocaleTimeString():"—");const controls=resourceRow.insertCell();controls.className="actions";if(node.tunnel_host&&node.online)actionButton(controls,"Edit",()=>editServer(node));actionButton(controls,"Delete server",()=>removeManagedServer(node.id),true);if(node.panel_enrolled)actionButton(controls,"Emergency revoke",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`,{},`Revoke ${node.id} management credentials? Existing engines may continue running.`),true);
-    if (!node.online) actionButton(controls, "Check & reconnect", () => reconnectServer(node.id));
+    actionButton(controls, "Retry connection", () => reconnectServer(node.id));
     if (!node.instances?.length) {
       const row = inventory.insertRow(); cell(row, node.id, node.online ? "online" : "muted"); cell(row, node.online ? "No instances" : "Offline").colSpan = 8;
     }
@@ -704,6 +704,13 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
     if(t.deleting){actionButton(actions,"View deletion",()=>navigate("operations"));continue;}
     if (canRetryTunnel(t)) actionButton(actions, "Retry tunnel", () =>
       perform(`/v1/tunnels/${encodeURIComponent(t.id)}/retry`, {}, `Retry the failed operation on ${t.id}?`));
+    else if (t.state === "active" && !t.current_job) {
+      const entry = nodes.find(node => node.id === t.entry);
+      const check = actionButton(actions, "Retry tunnel check", () =>
+        perform("/v1/jobs", {node: t.entry, instance: t.id, action: "probe"}, `Run a new probe for ${t.id}?`));
+      check.disabled = !entry?.online || !entry.instances?.some(instance => instance.id === t.id && instance.probe_available);
+      if (check.disabled) check.title = "The entry Agent must be online and report an available probe.";
+    }
     if(t.settings&&t.state==="active"&&t.settings.auto_setup&&!t.advanced)actionButton(actions,"Edit",()=>editQuickTunnel(t,"",true));
     if(t.settings&&!t.current_job)actionButton(actions,"Clone",()=>t.settings.auto_setup?editQuickTunnel(t):editTunnel(t));
     if(["edit_rollback_failed","edit_cleanup_failed"].includes(t.state))actionButton(actions,"Retry edit recovery",()=>perform(`/v1/tunnels/${encodeURIComponent(t.id)}/action`,{action:"retry-edit"}, "Retry configuration recovery?"));
@@ -717,13 +724,7 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
     }
   }
   if(!tunnels.length)emptyRow(rows,11,"No managed deployments.");
-  const routeRows=$("routes"),healthRows=$("route-health");routeRows.replaceChildren();healthRows.replaceChildren();for(const node of nodes)for(const route of node.routes||[]){const row=routeRows.insertRow();for(const value of [node.id,route.id,route.spec?.listen||"—",route.active||"—",route.previous||"—",route.reason])cell(row,value);const actions=row.insertCell();actions.className="actions";const pendingRemoval=removals.some(p=>p.routes.some(r=>r.node===node.id&&r.id===route.id));const group=groups.find(g=>g.id===route.id&&g.members.includes(node.id));
-    const standby=services.some(service=>service.primary&&service.entry===node.id&&service.ports.some(port=>port.route.id===route.id));
-    if(pendingRemoval){actionButton(actions,"View deletion",()=>navigate("operations"));}
-    else if(standby){actionButton(actions,"View failover",()=>navigate("failover"));}
-    else{if(route.spec)actionButton(actions,"Edit",()=>editRoute(route.spec));const baseline=tunnels.find(t=>t.id===route.active&&!t.deleting&&!t.advanced&&t.settings);if(route.spec?.optimize&&baseline)actionButton(actions,"Pool trial",()=>{if(baseline.settings.auto_setup){editQuickTunnel(baseline,route.id);return;}editTunnel(baseline);$("tunnel-form").elements.trial_route.value=route.id;$("tunnel-form").elements.trial_baseline.value=baseline.id;notice("Choose spare ports and probe credentials. The controller will select a candidate pool size from recent measurements.");});if(group)actionButton(actions,"Manage HA",()=>navigate("failover"));else actionButton(actions,"Delete port",()=>perform(`/v1/routes/${encodeURIComponent(route.id)}/remove`,{node:node.id},`Delete public listener ${route.id}? If it belongs to a multi-location service, the service-owned tunnel pairs will also be removed.`),true);}
-    for(const m of route.measurements||[]){const r=healthRows.insertRow();for(const value of [route.id,m.candidate_id,m.destination,route.health?.[m.candidate_id]?"healthy":"unhealthy",`${m.p95_rtt_ms.toFixed(1)} ms`,`${m.jitter_ms.toFixed(1)} ms`,m.sent?`${(100*(1-m.received/m.sent)).toFixed(1)}%`:"—",formatProbeSpeed(m.upload_mbps),formatProbeSpeed(m.download_mbps)])cell(r,value);}}
-  if(!routeRows.rows.length)emptyRow(routeRows,7,"No service routes.");if(!healthRows.rows.length)emptyRow(healthRows,9,"No route measurements yet.");
+  renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals);
   for (const id of ["entry", "exit", "route-node"]) {
     replaceOptions($(id), [["", "Select node"], ...nodes.filter(n => n.online && n.engines?.length).map(n => [n.id, n.id])]);
   }
@@ -741,7 +742,8 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   renderStandbyPlans(services, nodes, tunnels, jobs);
   renderRemovals(removals);
   for (const job of jobs) {
-    const row = operations.insertRow(); cell(row, job.node); cell(row, job.instance); cell(row, job.action);
+    const row = operations.insertRow(); cell(row, job.node); cell(row, job.instance);
+    cell(row, job.action === "route" && !job.route ? "route check" : job.action);
     cell(row, job.state, job.state === "failed" ? "failed" : "");
     const m = job.measurement;
     const resultCell=cell(row, job.error || (m ? `${m.received}/${m.sent} · RTT p95 ${m.p95_rtt_ms.toFixed(1)} ms · ↑ ${formatProbeSpeed(m.upload_mbps)} ↓ ${formatProbeSpeed(m.download_mbps)}` : "—"));
@@ -1074,6 +1076,79 @@ function canRetryTunnel(tunnel) {
     (failedStart || (tunnel.settings?.auto_setup && !tunnel.advanced && !tunnel.trial_spec &&
       !/(cleanup|removal|stop) failed/.test(error)));
 }
+function pendingRouteOperation(jobs, node, id) {
+  return jobs.find(job => job.node === node && job.instance === id &&
+    job.state === "pending" && (job.action === "route" || job.action === "route-remove"));
+}
+function publishedRouteStatus(row, node, route, pending) {
+  if (!node.online) {
+    cell(row, "Entry Agent offline", "muted");
+  } else if (route.ready) {
+    cell(row, `Ready · ${route.active}`, "online").title = route.reason || "";
+  } else if (pending) {
+    cell(row, "Checking route…", "muted");
+  } else {
+    cell(row, route.reason ? `Not ready · ${route.reason}` : "Route not ready", "failed");
+  }
+}
+function routeCheckAction(controls, node, route, pending) {
+  const button = actionButton(controls, "Retry route check", () =>
+    perform(`/v1/routes/${encodeURIComponent(route.id)}/recheck`, {node: node.id},
+      `Run fresh health checks for ${route.id} on ${node.id}?`));
+  button.disabled = !node.online || !node.route_check || !!pending;
+  button.title = !node.online ? "Entry Agent offline" : !node.route_check ? "Update the entry Agent to enable this check" :
+    pending ? "A route operation is pending" : "Check this listener and its tunnel candidates";
+}
+function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals) {
+  const routes = $("routes"), health = $("route-health");
+  routes.replaceChildren();
+  health.replaceChildren();
+  for (const node of nodes) for (const route of node.routes || []) {
+    const row = routes.insertRow();
+    for (const value of [node.id, route.id, route.spec?.listen, route.active, route.previous]) cell(row, value);
+    const pending = pendingRouteOperation(jobs, node.id, route.id);
+    publishedRouteStatus(row, node, route, pending);
+    const controls = row.insertCell();
+    controls.className = "actions";
+    const removing = removals.some(plan => plan.routes.some(item => item.node === node.id && item.id === route.id));
+    const standby = services.some(service => service.primary && service.entry === node.id && service.ports.some(port => port.route.id === route.id));
+    const group = groups.find(item => item.id === route.id && item.members.includes(node.id));
+    if (removing) {
+      actionButton(controls, "View deletion", () => navigate("operations"));
+    } else {
+      if (route.spec) routeCheckAction(controls, node, route, pending);
+      if (standby) {
+        actionButton(controls, "View failover", () => navigate("failover"));
+      } else {
+        if (route.spec) actionButton(controls, "Edit", () => editRoute(route.spec));
+        const baseline = tunnels.find(tunnel => tunnel.id === route.active && !tunnel.deleting && !tunnel.advanced && tunnel.settings);
+        if (route.spec?.optimize && baseline) actionButton(controls, "Pool trial", () => {
+          if (baseline.settings.auto_setup) { editQuickTunnel(baseline, route.id); return; }
+          editTunnel(baseline);
+          $("tunnel-form").elements.trial_route.value = route.id;
+          $("tunnel-form").elements.trial_baseline.value = baseline.id;
+          notice("Choose spare ports and probe credentials. The Controller will select a pool size from recent measurements.");
+        });
+        if (group) actionButton(controls, "Manage HA", () => navigate("failover"));
+        else actionButton(controls, "Delete port", () =>
+          perform(`/v1/routes/${encodeURIComponent(route.id)}/remove`, {node: node.id},
+            `Delete public listener ${route.id}? The service's dedicated tunnel pairs will also be removed if this listener belongs to a service.`), true);
+      }
+    }
+    for (const measurement of route.measurements || []) {
+      const sample = health.insertRow();
+      const loss = measurement.sent ? `${(100 * (1 - measurement.received / measurement.sent)).toFixed(1)}%` : "—";
+      const pathState = !route.health?.[measurement.candidate_id] ? "unhealthy" :
+        measurement.verified ? "healthy" : "reachable · quality check unverified";
+      for (const value of [route.id, measurement.candidate_id, measurement.destination,
+        pathState, `${measurement.p95_rtt_ms.toFixed(1)} ms`,
+        `${measurement.jitter_ms.toFixed(1)} ms`, loss, formatProbeSpeed(measurement.upload_mbps),
+        formatProbeSpeed(measurement.download_mbps)]) cell(sample, value);
+    }
+  }
+  if (!routes.rows.length) emptyRow(routes, 7, "No service routes.");
+  if (!health.rows.length) emptyRow(health, 9, "No route measurements yet.");
+}
 function renderServices(services, nodes, jobs, tunnels) {
   const table = $("services"); table.replaceChildren();
   const byID = new Map(tunnels.map(tunnel => [tunnel.id, tunnel]));
@@ -1087,10 +1162,16 @@ function renderServices(services, nodes, jobs, tunnels) {
       if (tunnel.state === "failed") line.className = "failed";
       locations.append(line);
     }
-    const route = nodes.find(n => n.id === service.entry)?.routes?.find(r => r.id === mapping.route.id);
+    const entry = nodes.find(n => n.id === service.entry);
+    const route = entry?.routes?.find(r => r.id === mapping.route.id);
+    const pending = pendingRouteOperation(jobs, service.entry, mapping.route.id);
     const job = byJob.get(mapping.route_job);
-    const status = route?.ready ? `Ready · ${route.active}` : mapping.error || job?.error || job?.state || mapping.state;
-    cell(row,status,route?.ready?"online":mapping.error||job?.state==="failed"?"failed":"muted");
+    if (route) publishedRouteStatus(row, entry, route, pending);
+    else {
+      const status = !entry?.online ? "Entry Agent offline" : mapping.error || job?.error ||
+        (job?.state === "succeeded" ? "Waiting for route report" : job?.state || mapping.state);
+      cell(row, status, mapping.error || job?.state === "failed" ? "failed" : "muted");
+    }
     const controls = row.insertCell(); controls.className = "actions";
     const deleting=removalPlans.some(plan=>plan.mappings.some(m=>m.service===service.id&&m.route===mapping.route.id));
     if(deleting){actionButton(controls,"View deletion",()=>navigate("operations"));continue;}
@@ -1102,11 +1183,11 @@ function renderServices(services, nodes, jobs, tunnels) {
     const port=Number(mapping.route.listen.split(":").at(-1));
     const recovered = route?.spec && candidates.some(t => t.state === "active" &&
       !route.spec.candidates.some(candidate => candidate.instance === t.id));
-    if (mapping.state !== "provisioning" && job?.state !== "pending" &&
+    if (mapping.state !== "provisioning" && !pending && job?.state !== "pending" &&
         (mapping.state === "failed" || job?.state === "failed" || recovered || candidates.some(canRetryTunnel))) {
       actionButton(controls, "Retry failed port", () =>
         perform(`/v1/services/${encodeURIComponent(service.id)}/retry`, {port}, `Retry failed deployment or publication for port ${port}?`));
-    }
+    } else if (route?.spec) routeCheckAction(controls, entry, route, pending);
     const cutoverWarning = service.primary ? " Update or withdraw the corresponding failover health checks before removing standby ports." : "";
     actionButton(controls,"Delete port",()=>perform(`/v1/services/${encodeURIComponent(service.id)}/remove`,{port},`Delete public port ${port} and all of its dedicated tunnel pairs?${cutoverWarning}`),true);
     actionButton(controls,"Delete service",()=>perform(`/v1/services/${encodeURIComponent(service.id)}/remove`,{},`Delete service ${service.id}, all its public ports and its dedicated native tunnel pairs?${cutoverWarning}`),true);
@@ -1151,17 +1232,37 @@ function clearStandbyPreview() {
   $("standby-preview").hidden = true;
   $("standby-preview-ports").replaceChildren();
 }
+for (const button of document.querySelectorAll("[data-open-standby]")) {
+  button.addEventListener("click", () => {
+    navigate("failover");
+    const setup = $("standby-setup");
+    setup.open = true;
+    setup.scrollIntoView({block: "nearest"});
+    $("standby-primary").focus({preventScroll: true});
+  });
+}
 function updateStandbyChoices() {
-  const nodeOptions = availableNodes.filter(node => node.online && node.entry_health && node.tunnel_host);
+  const nodeOptions = availableNodes.filter(node => node.tunnel_host);
   const primary = $("standby-primary"), entry = $("standby-entry");
-  const label = node => [node.id, `${node.id} · ${node.tunnel_host}`];
+  const wildcard = route => route.spec?.listen?.startsWith("0.0.0.0:");
+  const label = node => {
+    const state = !node.online ? "offline" : !node.entry_health ? "entry health disabled" : "online";
+    return [node.id, `${node.id} · ${node.tunnel_host} · ${state}`];
+  };
   replaceOptions(primary, [["", "Select primary entry"], ...nodeOptions.filter(node =>
-    node.routes?.some(route => route.ready && route.spec?.listen?.startsWith("0.0.0.0:"))
+    node.routes?.some(wildcard)
   ).map(label)]);
   replaceOptions(entry, [["", "Select standby entry"], ...nodeOptions.filter(node => node.id !== primary.value).map(label)]);
-  const routes = primary.value ? nodeOptions.find(node => node.id === primary.value)?.routes || [] : [];
-  replaceOptions($("standby-routes"), routes.filter(route => route.ready && route.spec?.listen?.startsWith("0.0.0.0:"))
-    .map(route => [route.id, `${route.spec.listen} · ${route.spec.protocol || "tcp"} · ${route.id}`]));
+  const source = nodeOptions.find(node => node.id === primary.value);
+  const routes = (source?.routes || []).filter(wildcard);
+  replaceOptions($("standby-routes"), routes.map(route => [route.id,
+    `${route.spec.listen} · ${route.spec.protocol || "tcp"} · ${route.id} · ${source.online && route.ready ? "ready" : "not ready"}`]));
+  const readyEntries = nodeOptions.filter(node => node.online && node.entry_health);
+  const advice = nodeOptions.length === 0 ? "No installed entries are reporting to this Controller." :
+    readyEntries.length < 2 ? "Two online Agents with local entry health are required. The server selectors show the current status." :
+    (source && !routes.some(route => route.ready)) ? "The selected primary does not have a ready public route yet." :
+    "Select the primary's public routes. Only healthy routes can be prepared for failover.";
+  if ($("standby-availability").textContent !== advice) $("standby-availability").textContent = advice;
   if (standbyDraft && standbyDraft.source !== JSON.stringify(standbyPayload())) clearStandbyPreview();
 }
 $("standby-primary").addEventListener("change", updateStandbyChoices);
@@ -1174,6 +1275,17 @@ $("standby-form").addEventListener("submit", async event => {
   if (!connected || !token || form.dataset.submitting) return;
   if (payload.routes.length === 0 || payload.routes.length > 16) {
     formFeedback(form, "Select between one and sixteen public routes.", "error");
+    return;
+  }
+  const primary = availableNodes.find(node => node.id === payload.primary);
+  const standby = availableNodes.find(node => node.id === payload.standby);
+  if (![primary, standby].every(node => node?.online && node.entry_health)) {
+    formFeedback(form, "The primary and standby must both be online with local entry health enabled.", "error");
+    return;
+  }
+  const unavailable = payload.routes.filter(id => !primary.routes?.some(route => route.id === id && route.ready));
+  if (unavailable.length) {
+    formFeedback(form, `These routes need a ready path before failover can be prepared: ${unavailable.join(", ")}.`, "error");
     return;
   }
   clearStandbyPreview();

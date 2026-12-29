@@ -280,8 +280,9 @@ receive the removal job. Revoked members require local inspection and cleanup.
 
 ### Prepare a standby for existing public ports
 
-In **Failover & HA → Entry failover**, open **Prepare a standby entry**. Select
-the primary, the standby and the published routes to mirror. Both entries must
+Open **Services → Set up automatic failover** or **Failover & HA → Automatic
+entry failover**. Select the primary, the standby and the published routes to
+mirror. The selectors show node reachability and route readiness. Both entries must
 report local route health. Update the Controller replicas and the selected
 Agents before preparing a standby. Use managed generated tunnels and IPv4
 wildcard listeners. A multi-location service must have all its configured exits
@@ -321,17 +322,23 @@ the frontend or VRRP configuration before removing any route in its health set.
 
 ### Retry failed operations
 
-- **Servers → Check & reconnect** checks for a fresh Agent report. On the
+- **Servers → Retry connection** checks for a fresh Agent report. On the
   original management host, it starts the installed Agent over saved SSH or
   restarts that Agent's dedicated SSH management link. The Servers page reports
   stale heartbeat, SSH or forwarding errors. For a failed enrollment, use
   **Retry enrollment** and supply the current SSH credentials.
-- **Services → Retry failed port** retries failed candidates or publication
-  for that public port. A previously published listener carries traffic while
-  the Controller verifies the new paths.
-- **Tunnels → Retry tunnel** retries a failed generated deployment or a failed
-  start with existing managed instances. Finish outstanding cleanup first if
-  the operation reports an incomplete rollback.
+- **Services → Retry route check** runs fresh checks on the published route
+  while keeping its listener and tunnel configuration. The **Route status**
+  column reflects current readiness. **Retry failed port** retries deployment
+  or publication failures for that port.
+- **Tunnels → Retry tunnel check** probes the existing tunnel. **Retry tunnel**
+  retries a failed generated deployment or a failed start with existing
+  managed instances. Finish outstanding cleanup first if the operation
+  reports an incomplete rollback.
+
+An authenticated health check can restore a previously verified path while its
+measurement is still fresh. The Agent checks a newly reachable path with an
+expired measurement again before routing traffic to it.
 
 ## 6. Site acceptance and rollback
 
