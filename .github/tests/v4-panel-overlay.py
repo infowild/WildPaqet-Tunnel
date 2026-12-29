@@ -58,7 +58,7 @@ def check_upgrade(bundle, previous, directory):
     upgrade = runpy.run_path(str(bundle / "scripts/setup-v4.py"))["upgrade_local"]
     prepare = runpy.run_path(str(bundle / "scripts/panel_overlay.py"))["prepare"]
     settings = upgrade.__globals__
-    helper = prepare.__globals__
+    helper = prepare.__wrapped__.__globals__
     installed, etc, base = (directory / name for name in ("bin", "etc", "wildpanel-ui"))
     ui = base / "ui"
     for path in (installed, etc, base, ui):
