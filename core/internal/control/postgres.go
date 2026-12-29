@@ -132,7 +132,12 @@ func NewSharedController(ctx context.Context, cfg DatabaseConfig, admin string, 
 		pool.Close()
 		return nil, fmt.Errorf("could not serialize initial state")
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO wildcontrol.state (cluster, credentials, document) VALUES ($1,$2,$3) ON CONFLICT (cluster) DO NOTHING`, cfg.Cluster, fingerprint[:], state)
+	traffic, err := json.Marshal(initial.traffic)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("could not serialize initial traffic totals")
+	}
+	_, err = pool.Exec(ctx, `INSERT INTO wildcontrol.state (cluster, credentials, document) VALUES ($1,$2,$3), ($4,$2,$5) ON CONFLICT (cluster) DO NOTHING`, cfg.Cluster, fingerprint[:], state, s.trafficKey(), traffic)
 	if err != nil || s.ready(ctx) != nil {
 		pool.Close()
 		return nil, fmt.Errorf("shared controller state unavailable or credentials differ")
@@ -141,6 +146,10 @@ func NewSharedController(ctx context.Context, cfg DatabaseConfig, admin string, 
 }
 
 func (s *SharedController) Close() { s.pool.Close() }
+
+// Older replicas rewrite the main state document during a rolling upgrade.
+// Store counters in a separate row that those versions will leave intact.
+func (s *SharedController) trafficKey() string { return s.cluster + "/traffic" }
 
 func (s *SharedController) ready(ctx context.Context) error {
 	var fingerprint []byte
@@ -250,12 +259,15 @@ func (s *SharedController) serveTransaction(ctx context.Context, w http.Response
 		_ = tx.Rollback(cleanup)
 	}()
 	write := r.Method != http.MethodGet && r.Method != http.MethodHead
-	query := `SELECT credentials, document FROM wildcontrol.state WHERE cluster=$1 AND version=1`
+	query := `SELECT primary_state.credentials, primary_state.document, traffic_state.credentials, traffic_state.document
+		FROM wildcontrol.state AS primary_state JOIN wildcontrol.state AS traffic_state ON traffic_state.cluster=$2 AND traffic_state.version=1
+		WHERE primary_state.cluster=$1 AND primary_state.version=1`
 	if write {
 		query += ` FOR UPDATE`
 	}
-	var fingerprint, document []byte
-	if err := tx.QueryRow(ctx, query, s.cluster).Scan(&fingerprint, &document); err != nil || subtle.ConstantTimeCompare(fingerprint, s.fingerprint[:]) != 1 {
+	var fingerprint, document, trafficFingerprint, trafficDocument []byte
+	if err := tx.QueryRow(ctx, query, s.cluster, s.trafficKey()).Scan(&fingerprint, &document, &trafficFingerprint, &trafficDocument); err != nil ||
+		subtle.ConstantTimeCompare(fingerprint, s.fingerprint[:]) != 1 || subtle.ConstantTimeCompare(trafficFingerprint, s.fingerprint[:]) != 1 {
 		return fmt.Errorf("invalid shared state")
 	}
 	c, err := NewController(s.admin, s.nodes, s.profiles)
@@ -265,6 +277,11 @@ func (s *SharedController) serveTransaction(ctx context.Context, w http.Response
 	if err := c.restoreState(document); err != nil {
 		return err
 	}
+	var ledgers map[string]nodeTraffic
+	if err := json.Unmarshal(trafficDocument, &ledgers); err != nil {
+		return err
+	}
+	c.restoreTraffic(ledgers)
 	response := &bufferedResponse{header: make(http.Header)}
 	c.Handler().ServeHTTP(response, r.WithContext(ctx))
 	if response.status == 0 {
@@ -277,6 +294,15 @@ func (s *SharedController) serveTransaction(ctx context.Context, w http.Response
 		}
 		if _, err := tx.Exec(ctx, `UPDATE wildcontrol.state SET document=$1 WHERE cluster=$2`, updated, s.cluster); err != nil {
 			return err
+		}
+		traffic, err := json.Marshal(c.traffic)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(traffic, trafficDocument) {
+			if _, err := tx.Exec(ctx, `UPDATE wildcontrol.state SET document=$1 WHERE cluster=$2`, traffic, s.trafficKey()); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {

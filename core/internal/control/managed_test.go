@@ -405,7 +405,7 @@ func TestRouteFailoverAndOptimizerRollback(t *testing.T) {
 		b.JitterMS = 10
 		b.UploadMbps = 100
 		b.DownloadMbps = 100
-		r.evaluate(context.Background(), bad.Client(), []Measurement{a, b}, now, 0)
+		r.evaluate(context.Background(), bad.Client(), []Measurement{a, b}, now, 0, nil)
 	}
 	if status := r.snapshot(); status.Active != "a" || !strings.Contains(status.Reason, "rolled back") {
 		t.Fatalf("expected verified rollback, got %+v", status)
@@ -413,7 +413,7 @@ func TestRouteFailoverAndOptimizerRollback(t *testing.T) {
 	a := Measurement{CandidateID: "a", Source: "entry", Destination: "exit-a", Workload: ProbeWorkload, MeasuredAt: now, Sent: 24}
 	b := Measurement{CandidateID: "b", Source: "entry", Destination: "exit-b", Workload: ProbeWorkload, MeasuredAt: now, Verified: true, Sent: 24, Received: 24, P95RTTMS: 80, JitterMS: 10, UploadMbps: 100, DownloadMbps: 100}
 	for range 2 {
-		r.evaluate(context.Background(), bad.Client(), []Measurement{a, b}, now, 0)
+		r.evaluate(context.Background(), bad.Client(), []Measurement{a, b}, now, 0, nil)
 	}
 	if s := r.snapshot(); s.Active != "b" || s.Previous != "a" {
 		t.Fatalf("expected failover, got %+v", s)
@@ -435,7 +435,7 @@ func TestPublishedPortRecoversWithoutWaitingForNextBenchmark(t *testing.T) {
 	failed := verified
 	failed.Verified, failed.Received = false, 0
 	checkHealth := func(ok bool, at time.Time) {
-		r.applyHealth(map[string]bool{"path": ok}, r.revision, at)
+		r.applyHealth(map[string]bool{"path": ok}, r.revision, at, nil)
 	}
 	checkReady := func(want bool, at time.Time) {
 		t.Helper()
@@ -445,12 +445,12 @@ func TestPublishedPortRecoversWithoutWaitingForNextBenchmark(t *testing.T) {
 	}
 	checkHealth(true, now)
 	checkReady(false, now) // A new path still needs an end-to-end measurement.
-	r.evaluate(context.Background(), nil, []Measurement{verified}, now, 0)
+	r.evaluate(context.Background(), nil, []Measurement{verified}, now, 0, nil)
 	checkReady(true, now)
 	for _, elapsed := range []time.Duration{time.Minute, 2 * time.Minute} {
 		at := now.Add(elapsed)
 		checkHealth(true, at)
-		r.evaluate(context.Background(), nil, []Measurement{failed}, at, 0)
+		r.evaluate(context.Background(), nil, []Measurement{failed}, at, 0, nil)
 		checkReady(true, at)
 		if r.status.Measurements[0].Verified {
 			t.Fatal("the failed benchmark was hidden from diagnostics")
@@ -484,7 +484,7 @@ func TestPublishedPortRecoversWithoutWaitingForNextBenchmark(t *testing.T) {
 		t.Fatal("a recovered path with expired verification did not schedule a fresh measurement")
 	}
 	verified.MeasuredAt = at
-	r.evaluate(context.Background(), nil, []Measurement{verified}, at, 0)
+	r.evaluate(context.Background(), nil, []Measurement{verified}, at, 0, nil)
 	checkReady(true, at)
 	spec := r.spec
 	spec.Candidates = []RouteCandidate{{Instance: "path", Address: "127.0.0.1:20001"}}
@@ -495,7 +495,7 @@ func TestPublishedPortRecoversWithoutWaitingForNextBenchmark(t *testing.T) {
 		t.Fatal("verification from a different forward was reused")
 	}
 	// A result from the previous route revision cannot restore a new candidate.
-	r.evaluate(context.Background(), nil, []Measurement{verified}, at, 0)
+	r.evaluate(context.Background(), nil, []Measurement{verified}, at, 0, nil)
 	checkReady(false, at)
 }
 
@@ -794,10 +794,28 @@ func TestOptimizerVerifiedSwitch(t *testing.T) {
 		b.JitterMS = 10
 		b.UploadMbps = 100
 		b.DownloadMbps = 100
-		r.evaluate(context.Background(), server.Client(), []Measurement{a, b}, now, 0)
+		r.evaluate(context.Background(), server.Client(), []Measurement{a, b}, now, 0, nil)
 	}
-	if s := r.snapshot(); s.Active != "b" || s.Reason != "optimization verified" {
+	if s := r.snapshot(); s.Active != "b" || !strings.HasPrefix(s.Reason, "optimization verified") {
 		t.Fatalf("expected verified optimization: %+v", s)
+	}
+}
+
+func TestBoundPortReportIncludesListenersWithoutConnectionsOrAddresses(t *testing.T) {
+	header := "sl local_address rem_address st\n"
+	tcp := header + "0: 00000000:1BBC 00000000:0000 0A\n1: 0100007F:9C40 0100007F:1BBC 01\n"
+	udp := header + "0: 00000000000000000000000000000000:1BBD 00000000000000000000000000000000:0000 07\n"
+	ports := make(map[uint16]bool)
+	readBoundPorts(strings.NewReader(tcp), true, ports)
+	readBoundPorts(strings.NewReader(udp), false, ports)
+	if !ports[7100] || !ports[7101] || ports[40000] || len(ports) != 2 {
+		t.Fatalf("incorrect listener snapshot: %v", ports)
+	}
+	formatted := formatBoundPorts([]uint16{7100, 7101})
+	parsed := parseBoundPorts(formatted)
+	if formatted != "7100,7101" || len(parsed) != 2 || parsed[0] != 7100 || parsed[1] != 7101 ||
+		parseBoundPorts("7100,invalid") != nil || parseBoundPorts("65536") != nil {
+		t.Fatal("bound-port reports must only transmit valid port numbers")
 	}
 }
 

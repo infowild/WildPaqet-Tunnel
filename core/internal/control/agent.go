@@ -163,6 +163,7 @@ func (a *Agent) controllerURLs() []string {
 // before releasing jobs and the agent sends the same result until accepted.
 func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []byte, coreVersion string) (*Job, error) {
 	endpoints := a.controllerURLs()
+	boundPorts := formatBoundPorts(sampleBoundPorts())
 	if a.preferredController >= len(endpoints) {
 		a.preferredController = 0
 	}
@@ -187,6 +188,9 @@ func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []
 			req.Header.Set("X-WildPaqet-Core-Version", coreVersion)
 		}
 		req.Header.Set(routeCheckHeader, "1")
+		if boundPorts != "" {
+			req.Header.Set(boundPortsHeader, boundPorts)
+		}
 		response, err := client.Do(req)
 		if err != nil {
 			cancel()
@@ -457,7 +461,7 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 					job.State = "succeeded"
 					job.Error = ""
 				} else {
-					job.Error = "application probe failed"
+					job.Error = err.Error()
 				}
 				break
 			}
@@ -465,7 +469,7 @@ func (a *Agent) Sync(ctx context.Context, client *http.Client) error {
 				job.State = "succeeded"
 				job.Error = ""
 			} else {
-				job.Error = "service operation failed"
+				job.Error = err.Error()
 			}
 			break
 		}

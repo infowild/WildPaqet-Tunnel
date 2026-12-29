@@ -281,18 +281,21 @@ receive the removal job. Revoked members require local inspection and cleanup.
 ### Prepare a standby for existing public ports
 
 Open **Services → Set up automatic failover** or **Failover & HA → Automatic
-entry failover**. Select the primary, the standby and the published routes to
-mirror. The selectors show node reachability and route readiness. Both entries must
+entry failover**. Select the primary and standby, then check the published tunnels
+and service ports to mirror. A selected multi-location port keeps all its
+published exit locations. The selectors show node reachability and route readiness. Both entries must
 report local route health. Update the Controller replicas and the selected
 Agents before preparing a standby. Use managed generated tunnels and IPv4
 wildcard listeners. A multi-location service must have all its configured exits
 published on the primary. Advanced native configs, custom TLS, and reverse dial
 address overrides need a separate migration plan.
 
-Choose a spare native port range that the relevant firewalls will permit. The
-preview lists each public port and protocol, exit destination, and the host and
-port for the new native listener. Direct listeners are on the exit and reverse
-listeners are on the standby entry. **Prepare standby** queues independent
+The Controller assigns a failover ID and selects native ports using the original
+tunnel settings, its reservations, and the listeners recently reported by the
+Agents. The preview lists each public port, source tunnel, exit destination and
+new native listener. Direct listeners are on the exit and reverse listeners are
+on the standby entry. The Agents still verify local binds when deploying. Network
+firewalls must permit the ports shown in the preview. **Prepare standby** queues independent
 native pairs. The Controller publishes each standby port only after all of
 that port's expected exits verify. The source routes, native pairs and public
 listeners continue serving independently.
@@ -339,6 +342,23 @@ the frontend or VRRP configuration before removing any route in its health set.
 An authenticated health check can restore a previously verified path while its
 measurement is still fresh. The Agent checks a newly reachable path with an
 expired measurement again before routing traffic to it.
+
+In **Operations**, **Current issues** shows the latest fault reported for a port,
+tunnel, engine, Agent, or deployment. **Public port history** records the
+observed cause and the interval during which the entry reported the fault.
+**Delete all logs** clears ended port incidents and deletable operation records.
+Current faults and records required by deployment or cleanup stay available.
+
+**Monitoring → Traffic per server** and the **Entry traffic** column in
+**Tunnels** use totals saved by the Controller. The first Agent report with
+counters includes the bytes the native instance still reports. Later reports
+add changes to that total, including traffic from a detected counter restart.
+The same totals appear in different browsers and survive Controller restarts.
+Replicas backed by the same cluster database share the totals during upgrades.
+The fleet summary can include traffic from both ends of a tunnel. **Reset
+totals** applies to the Controller and every browser. Older browser-only
+history remains available separately on the browser that recorded it, since it
+can overlap with the Controller totals.
 
 ## 6. Site acceptance and rollback
 

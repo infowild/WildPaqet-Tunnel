@@ -1,11 +1,13 @@
 package control
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -14,6 +16,74 @@ import (
 )
 
 type localPort struct{ network, address string }
+
+const boundPortsHeader = "X-WildControl-Bound-Ports"
+const boundPortsHeaderLimit = 4096
+
+func formatBoundPorts(ports []uint16) string {
+	var header strings.Builder
+	for _, port := range ports {
+		value := strconv.Itoa(int(port))
+		if header.Len()+len(value)+1 > boundPortsHeaderLimit {
+			break // Low-numbered ports are considered first for automatic allocation.
+		}
+		if header.Len() > 0 {
+			header.WriteByte(',')
+		}
+		header.WriteString(value)
+	}
+	return header.String()
+}
+
+func parseBoundPorts(header string) []uint16 {
+	if header == "" || len(header) > boundPortsHeaderLimit {
+		return nil
+	}
+	var ports []uint16
+	for value := range strings.SplitSeq(header, ",") {
+		port, err := strconv.ParseUint(value, 10, 16)
+		if err != nil || port == 0 {
+			return nil
+		}
+		ports = append(ports, uint16(port))
+	}
+	return ports
+}
+
+// Include local listeners outside WildControl's managed inventory. Keep this
+// advisory snapshot separate from the Agent's bind check at deployment time.
+func sampleBoundPorts() []uint16 {
+	occupied := make(map[uint16]bool)
+	for _, table := range []string{"tcp", "tcp6", "udp", "udp6"} {
+		file, err := os.Open("/proc/net/" + table)
+		if err != nil {
+			continue
+		}
+		readBoundPorts(file, strings.HasPrefix(table, "tcp"), occupied)
+		file.Close()
+	}
+	ports := make([]uint16, 0, len(occupied))
+	for port := range occupied {
+		ports = append(ports, port)
+	}
+	slices.Sort(ports)
+	return ports
+}
+
+func readBoundPorts(table io.Reader, tcp bool, occupied map[uint16]bool) {
+	lines := bufio.NewScanner(table)
+	for lines.Scan() {
+		fields := strings.Fields(lines.Text())
+		if len(fields) < 4 || (tcp && fields[3] != "0A") {
+			continue
+		}
+		_, hexPort, found := strings.Cut(fields[1], ":")
+		port, err := strconv.ParseUint(hexPort, 16, 16)
+		if found && err == nil && port != 0 {
+			occupied[uint16(port)] = true
+		}
+	}
+}
 
 func (i Instance) preflightPorts(ctx context.Context) error {
 	var ports []localPort

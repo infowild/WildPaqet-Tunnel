@@ -22,6 +22,8 @@ type NodeProfile struct {
 
 var profileHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
 
+const managedLoopbackFirst, managedLoopbackLast = 20000, 29999
+
 func validProfile(p NodeProfile) bool {
 	if !profileHost.MatchString(p.TunnelHost) || (p.CertificateHost != "" && !profileHost.MatchString(p.CertificateHost)) || len(p.DisplayName) > 80 || strings.ContainsAny(p.DisplayName, "\r\n\x00") {
 		return false
@@ -43,6 +45,10 @@ func validProfile(p NodeProfile) bool {
 // caller holds the controller lock, so pending deployments and reservations
 // are visible to simultaneous requests, including shared-controller replicas.
 func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRequest) (TunnelRequest, error) {
+	return c.managedTunnelRequestWithPorts(r, c.reservedPorts(), previous...)
+}
+
+func (c *Controller) managedTunnelRequestWithPorts(r TunnelRequest, used map[string]map[int]bool, previous ...*TunnelRequest) (TunnelRequest, error) {
 	if r.EntryConfig != "" || r.ExitConfig != "" {
 		return r, fmt.Errorf("automatic setup requires generated configurations")
 	}
@@ -71,7 +77,6 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 	if r.Protocol == "" {
 		r.Protocol = "tcp"
 	}
-	used := c.reservedPorts()
 	listener := r.Exit
 	if r.reverse() {
 		listener = r.Entry
@@ -91,7 +96,7 @@ func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRe
 	}
 	used[listener][r.TunnelPort] = true
 	allocate := func(node string) (string, error) {
-		for port := 20000; port <= 29999; port++ {
+		for port := managedLoopbackFirst; port <= managedLoopbackLast; port++ {
 			if used[node][port] {
 				continue
 			}

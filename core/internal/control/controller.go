@@ -65,46 +65,52 @@ type NodeStatus struct {
 	DisplayName     string           `json:"display_name,omitempty"`
 	ProbeConfigured bool             `json:"probe_configured,omitempty"`
 	CoreVersion     string           `json:"core_version,omitempty"`
+	BoundPorts      []uint16         `json:"bound_ports,omitempty"`
+	Traffic         *trafficView     `json:"traffic"`
 }
 
 type Controller struct {
-	mu            sync.Mutex
-	admin         string
-	tokens        map[string]string
-	profiles      map[string]NodeProfile
-	profileEdits  map[string]NodeProfileEdit
-	onboarding    map[string]EnrollmentTicket
-	enrolled      map[string]string
-	revoked       map[string]bool
-	detached      map[string]bool
-	cleanups      map[string]bool
-	cleanedStatic map[string]bool
-	nodes         map[string]NodeStatus
-	jobs          map[string]Job
-	tunnels       map[string]Tunnel
-	metrics       map[string]map[string][]MetricSample
-	entryGroups   map[string]EntryGroup
-	services      map[string]ServicePlan
-	removals      map[string]Removal
-	statePath     string
+	mu             sync.Mutex
+	admin          string
+	tokens         map[string]string
+	profiles       map[string]NodeProfile
+	profileEdits   map[string]NodeProfileEdit
+	onboarding     map[string]EnrollmentTicket
+	enrolled       map[string]string
+	revoked        map[string]bool
+	detached       map[string]bool
+	cleanups       map[string]bool
+	cleanedStatic  map[string]bool
+	nodes          map[string]NodeStatus
+	jobs           map[string]Job
+	tunnels        map[string]Tunnel
+	metrics        map[string]map[string][]MetricSample
+	traffic        map[string]nodeTraffic
+	entryGroups    map[string]EntryGroup
+	services       map[string]ServicePlan
+	removals       map[string]Removal
+	routeIncidents []routeIncident
+	statePath      string
 }
 
 type controllerState struct {
-	Jobs          map[string]Job                       `json:"jobs"`
-	Tunnels       map[string]Tunnel                    `json:"tunnels"`
-	Enrolled      map[string]string                    `json:"enrolled,omitempty"`
-	Profiles      map[string]NodeProfile               `json:"enrolled_profiles,omitempty"`
-	ProfileEdits  map[string]NodeProfileEdit           `json:"profile_edits,omitempty"`
-	Onboarding    map[string]EnrollmentTicket          `json:"onboarding,omitempty"`
-	Revoked       map[string]bool                      `json:"revoked,omitempty"`
-	Detached      map[string]bool                      `json:"detached,omitempty"`
-	Cleanups      map[string]bool                      `json:"node_cleanups,omitempty"`
-	CleanedStatic map[string]bool                      `json:"cleaned_static_nodes,omitempty"`
-	Nodes         map[string]NodeStatus                `json:"nodes,omitempty"`
-	Metrics       map[string]map[string][]MetricSample `json:"metrics,omitempty"`
-	EntryGroups   map[string]EntryGroup                `json:"entry_groups,omitempty"`
-	Services      map[string]ServicePlan               `json:"services,omitempty"`
-	Removals      map[string]Removal                   `json:"removals,omitempty"`
+	Jobs           map[string]Job                       `json:"jobs"`
+	Tunnels        map[string]Tunnel                    `json:"tunnels"`
+	Enrolled       map[string]string                    `json:"enrolled,omitempty"`
+	Profiles       map[string]NodeProfile               `json:"enrolled_profiles,omitempty"`
+	ProfileEdits   map[string]NodeProfileEdit           `json:"profile_edits,omitempty"`
+	Onboarding     map[string]EnrollmentTicket          `json:"onboarding,omitempty"`
+	Revoked        map[string]bool                      `json:"revoked,omitempty"`
+	Detached       map[string]bool                      `json:"detached,omitempty"`
+	Cleanups       map[string]bool                      `json:"node_cleanups,omitempty"`
+	CleanedStatic  map[string]bool                      `json:"cleaned_static_nodes,omitempty"`
+	Nodes          map[string]NodeStatus                `json:"nodes,omitempty"`
+	Metrics        map[string]map[string][]MetricSample `json:"metrics,omitempty"`
+	Traffic        map[string]nodeTraffic               `json:"traffic,omitempty"`
+	EntryGroups    map[string]EntryGroup                `json:"entry_groups,omitempty"`
+	Services       map[string]ServicePlan               `json:"services,omitempty"`
+	Removals       map[string]Removal                   `json:"removals,omitempty"`
+	RouteIncidents []routeIncident                      `json:"route_incidents,omitempty"`
 }
 
 func NewController(admin string, nodes map[string]string, profiles ...map[string]NodeProfile) (*Controller, error) {
@@ -113,6 +119,7 @@ func NewController(admin string, nodes map[string]string, profiles ...map[string
 	}
 	c := &Controller{admin: admin, tokens: make(map[string]string), enrolled: make(map[string]string), revoked: make(map[string]bool), detached: make(map[string]bool), nodes: make(map[string]NodeStatus), jobs: make(map[string]Job), tunnels: make(map[string]Tunnel), metrics: make(map[string]map[string][]MetricSample), entryGroups: make(map[string]EntryGroup), services: make(map[string]ServicePlan), removals: make(map[string]Removal)}
 	c.profiles = make(map[string]NodeProfile)
+	c.traffic = make(map[string]nodeTraffic)
 	c.profileEdits = make(map[string]NodeProfileEdit)
 	c.onboarding = make(map[string]EnrollmentTicket)
 	c.cleanups = make(map[string]bool)
@@ -192,6 +199,7 @@ func (c *Controller) restoreState(data []byte) error {
 	}
 	if saved.Jobs != nil {
 		c.jobs = saved.Jobs
+		c.routeIncidents = saved.RouteIncidents
 		if saved.Tunnels != nil {
 			c.tunnels = saved.Tunnels
 		}
@@ -268,6 +276,7 @@ func (c *Controller) restoreState(data []byte) error {
 				c.metrics[id] = history
 			}
 		}
+		c.restoreTraffic(saved.Traffic)
 	} else if err := json.Unmarshal(data, &c.jobs); err != nil || c.jobs == nil {
 		return fmt.Errorf("invalid controller state")
 	}
@@ -293,7 +302,7 @@ func (c *Controller) restoreState(data []byte) error {
 }
 
 func (c *Controller) marshalState(shared bool) ([]byte, error) {
-	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, Detached: c.detached, EntryGroups: c.entryGroups, Services: c.services, Removals: c.removals}
+	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, Detached: c.detached, EntryGroups: c.entryGroups, Services: c.services, Removals: c.removals, RouteIncidents: c.routeIncidents}
 	state.Onboarding = c.onboarding
 	state.Cleanups = c.cleanups
 	state.CleanedStatic = c.cleanedStatic
@@ -306,6 +315,8 @@ func (c *Controller) marshalState(shared bool) ([]byte, error) {
 	}
 	if shared {
 		state.Nodes, state.Metrics = c.nodes, c.metrics
+	} else {
+		state.Traffic = c.traffic
 	}
 	return json.Marshal(state)
 }
@@ -359,6 +370,7 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/nodes/{id}/report", c.report)
 	mux.HandleFunc("GET /v1/nodes", c.adminOnly(c.inventory))
 	mux.HandleFunc("GET /v1/metrics", c.adminOnly(c.metricHistory))
+	mux.HandleFunc("POST /v1/traffic/reset", c.adminOnly(c.resetTraffic))
 	mux.HandleFunc("POST /v1/nodes/enroll", c.adminOnly(c.enrollNode))
 	mux.HandleFunc("POST /v1/onboarding", c.adminOnly(c.issueEnrollment))
 	mux.HandleFunc("POST /v1/onboarding/inspect", c.adminOnly(c.inspectEnrollment))
@@ -396,6 +408,8 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/removals", c.adminOnly(c.listRemovals))
 	mux.HandleFunc("POST /v1/removals/{id}/retry", c.adminOnly(c.retryRemoval))
 	mux.HandleFunc("POST /v1/jobs/{id}/remove", c.adminOnly(c.removeJobHistory))
+	mux.HandleFunc("GET /v1/operations/route-incidents", c.adminOnly(c.listRouteIncidents))
+	mux.HandleFunc("POST /v1/operations/clear-history", c.adminOnly(c.clearOperationHistory))
 	mux.HandleFunc("GET /v1/entry-groups", c.adminOnly(c.listEntryGroups))
 	mux.HandleFunc("POST /v1/entry-groups", c.adminOnly(c.createEntryGroup))
 	mux.HandleFunc("POST /v1/entry-groups/{id}/remove", c.adminOnly(c.removeEntryGroup))
@@ -527,7 +541,8 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	c.recordMetrics(id, report.Instances, now)
 	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources,
-		EntryHealth: report.EntryHealth, RouteCheck: r.Header.Get(routeCheckHeader) == "1", CoreVersion: coreVersion}
+		EntryHealth: report.EntryHealth, RouteCheck: r.Header.Get(routeCheckHeader) == "1", CoreVersion: coreVersion,
+		BoundPorts: parseBoundPorts(r.Header.Get(boundPortsHeader))}
 	if err := c.reconcileRemovals(); err != nil {
 		http.Error(w, "could not persist removal", 500)
 		return
@@ -539,6 +554,21 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	if err := c.reconcileServices(); err != nil {
 		http.Error(w, "could not persist service route", 500)
 		return
+	}
+	previousIncidents, previousTraffic := c.routeIncidents, c.traffic[id]
+	incidentsChanged := c.updateRouteIncidents(id, report.Routes, now)
+	trafficChanged := c.recordTraffic(id, report.Instances)
+	if incidentsChanged || trafficChanged {
+		if err := c.saveJobs(); err != nil {
+			c.routeIncidents = previousIncidents
+			if previousTraffic.Instances == nil {
+				delete(c.traffic, id)
+			} else {
+				c.traffic[id] = previousTraffic
+			}
+			http.Error(w, "could not persist traffic and route diagnostics", 500)
+			return
+		}
 	}
 	respond(w, c.nextPendingJob(id))
 }
@@ -581,6 +611,8 @@ func (c *Controller) inventory(w http.ResponseWriter, r *http.Request) {
 		}
 		node.DisplayName = c.profiles[node.ID].DisplayName
 		node.ProbeConfigured = c.profiles[node.ID].ProbeToken != ""
+		node.BoundPorts = nil
+		node.Traffic = c.traffic[node.ID].view()
 		nodes = append(nodes, node)
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })

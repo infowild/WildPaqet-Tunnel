@@ -54,7 +54,7 @@ def overlay_endpoint(directory, certificate, key):
             thread.join()
 
 
-def check_upgrade(bundle, previous, directory):
+def check_upgrade(bundle, previous, directory, *, legacy=False):
     upgrade = runpy.run_path(str(bundle / "scripts/setup-v4.py"))["upgrade_local"]
     prepare = runpy.run_path(str(bundle / "scripts/panel_overlay.py"))["prepare"]
     settings = upgrade.__globals__
@@ -147,10 +147,14 @@ def check_upgrade(bundle, previous, directory):
         packaged = helper["hashes"](helper["read_ui"](bundle / "deploy/panel-ui", installed=False))
         for url, name in ASSETS.items():
             (ui / name).write_bytes(read_controller(url))
-        # Use a known legacy digest for a fixture overlay that differs from the built-in UI.
-        (ui / "panel.js").write_bytes(b"// test legacy overlay\n")
+        legacy_digests = helper["LEGACY"]
+        if legacy:
+            # Simulate a recognized standalone overlay that differs from the built-in UI.
+            (ui / "panel.js").write_bytes(b"// test legacy overlay\n")
         original_script = (ui / "panel.js").read_bytes()
         old_ui = helper["hashes"](helper["read_ui"](ui))
+        if legacy:
+            legacy_digests = (*legacy_digests, old_ui)
         assert old_ui != packaged
         with overlay_endpoint(ui, certificate, key) as front:
             front_port = front.server_address[1]
@@ -158,7 +162,7 @@ def check_upgrade(bundle, previous, directory):
                 f"{{\n  default_sni {HOST}\n}}\n:{front_port} {{\n  root * {ui}\n}}\n"
             )
             with patch.dict(settings, ROOT=bundle, ETC=etc, BIN=installed, run=fixture_run), \
-                 patch.dict(helper, BASE=base, LEGACY=(*helper["LEGACY"], old_ui)), \
+                 patch.dict(helper, BASE=base, LEGACY=legacy_digests), \
                  patch.object(runpy, "run_path", return_value={"prepare": prepare}), \
                  patch.object(subprocess, "run", side_effect=fixture_subprocess):
                 # Stale front-end content during verification must roll back both parts.
@@ -194,6 +198,7 @@ def check_upgrade(bundle, previous, directory):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="wild-panel-upgrade-") as temporary:
-        check_upgrade(Path(sys.argv[1]).resolve(), Path(sys.argv[2]), Path(temporary))
-    print("Verified packaged Controller and overlay activation, rollback, and retry.")
+    for legacy in (False, True):
+        with tempfile.TemporaryDirectory(prefix="wild-panel-upgrade-") as temporary:
+            check_upgrade(Path(sys.argv[1]).resolve(), Path(sys.argv[2]), Path(temporary), legacy=legacy)
+    print("Verified Controller and overlay activation, rollback, and retry from the previous built-in and legacy UIs.")

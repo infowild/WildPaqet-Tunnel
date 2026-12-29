@@ -4,7 +4,7 @@
 
 **V4 multi-engine tunnel management, monitoring and measured failover**
 
-[![Release](https://img.shields.io/badge/release-4.0.0--rc.22-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/releases/tag/core-v4.0.0-rc.22)
+[![Release](https://img.shields.io/badge/release-4.0.0--rc.23-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/releases/tag/core-v4.0.0-rc.23)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 [![Platform](https://img.shields.io/badge/platform-Linux-2D6A4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
@@ -18,7 +18,7 @@
 **Easy installation and panel-first configuration** — run on a Linux management workstation or server with SSH access to the fleet:
 
 ```bash
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.22/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.23/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The installer provisions the first Controller, Agent and probe, installs all four engines, and obtains the optional public panel certificate. Use **Servers → Install a server via SSH** on the original management Controller and verify the SSH host fingerprint. For manual enrollment, use **Servers → Manual enrollment code** and run the same release installer with `--add-server` from the management host. Configure tunnels, exit locations and public ports in **Tunnels** and **Services**. Existing V4 installations can use `--upgrade` with their private fleet plan. See the [easy installation guide](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration).

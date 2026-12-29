@@ -4,14 +4,18 @@ let tunnelInventory = [];
 let availableNodes = [];
 let removalPlans = [];
 let standbyDraft = null, standbyCutoverID = "", standbyCutoverRoutes = "";
-let metricRevision = 0, metricSamples = [], rankingRevision = 0;
+let metricRevision = 0, metricSamples = [], metricChartFrame = "", rankingRevision = 0;
 let activePage = "", pollTimer = null;
-let installerAvailable = false, installerRunning = false, installerPoll = null, installerJobsSignature = "";
+let installerAvailable = false, installerRunning = false, installerPoll = null;
+const installerJobDetails = new WeakMap();
 let updateAvailable = false, updateRunning = false, updateBusy = false, updatePoll = null, updateCandidate = "";
-const pendingRequests = new Set();
+let operationIssues = [], installerIssues = [], updaterIssue = null, incidentPoll = null;
+let connectionIssue = null;
+const foregroundRequests = new Set();
+let progressDelay = null;
 let trafficSamples = new Map();
-const trafficStorageKey = "wildcontrol-observed-traffic-v1";
-let trafficLedger = new Map(), trafficStorageAvailable = true;
+const archivedTrafficKey = "wildcontrol-observed-traffic-v1";
+let trafficLedger = new Map(), controllerTrafficAvailable = false, trafficResetBusy = false;
 const pages = {
   overview: ["Overview", "Monitor the health and activity of your network."],
   servers: ["Servers", "Enroll servers and review their resource usage and connectivity."],
@@ -29,6 +33,10 @@ function notice(message, kind = "info", source = "") {
   $("feedback").hidden = !message;
   $("login-feedback").textContent = connected ? "" : message;
   $("login-feedback").hidden = connected || !message;
+}
+function updatePanelText(element, value) {
+  const text = String(value);
+  if (element.textContent !== text) element.textContent = text;
 }
 $("dismiss-notice").addEventListener("click", () => notice(""));
 function closeMenu() {
@@ -66,6 +74,7 @@ function showPage(page, focus = false) {
   }
   if (page === "servers" && connected) refreshInstaller();
   if (page === "settings" && connected) refreshUpdates();
+  if (changed && page === "operations" && connected) refreshOperationDetails();
 }
 function navigate(page, focus = true) {
   if (!Object.hasOwn(pages, page)) page = "overview";
@@ -94,28 +103,35 @@ function syncLocation() {
 window.addEventListener("popstate", syncLocation);
 window.addEventListener("hashchange", syncLocation);
 function setConnection(state, label, detail) {
-  $("connection-indicator").dataset.state = state;
-  $("connection-state").textContent = label;
-  if (detail !== undefined) $("last-sync").textContent = detail;
-  $("refresh").disabled = !connected || !!refreshTask;
-  $("logout").disabled = !token;
-  $("login-screen").hidden = connected;
-  $("app-shell").hidden = !connected;
-  if (connected) { $("login-feedback").hidden = true; document.title = `${pages[activePage || "overview"][0]} · WildPaqet Control`; }
-  else document.title = "Admin sign in · WildPaqet Control";
-  $("login").querySelector("button").textContent = state === "connecting" ? "Connecting…" : "Connect";
+  const indicator = $("connection-indicator");
+  if (indicator.dataset.state !== state) indicator.dataset.state = state;
+  updatePanelText($("connection-state"), label);
+  if (detail !== undefined) updatePanelText($("last-sync"), detail);
+  const refreshButton = $("refresh"), refreshDisabled = !connected || !!refreshTask?.foreground;
+  if (refreshButton.disabled !== refreshDisabled) refreshButton.disabled = refreshDisabled;
+  if ($("logout").disabled === !!token) $("logout").disabled = !token;
+  const sessionChanged = $("app-shell").hidden === connected;
+  const title = connected ? `${pages[activePage || "overview"][0]} · WildPaqet Control` : "Admin sign in · WildPaqet Control";
+  if (document.title !== title) document.title = title;
+  if (sessionChanged) {
+    $("login-screen").hidden = connected;
+    $("app-shell").hidden = !connected;
+    if (connected) $("login-feedback").hidden = true;
+    for (const form of document.querySelectorAll(".workspace-page form")) {
+      form.inert = !connected;
+      form.toggleAttribute("data-locked", !connected);
+    }
+  }
+  const loginButton = $("login").querySelector("button");
+  updatePanelText(loginButton, state === "connecting" ? "Connecting…" : "Connect");
+  loginButton.disabled = state === "connecting";
   if (state === "stale") {
     trafficSamples.clear();
-    $("flow-state").textContent = "Last received data";
+    updatePanelText($("flow-state"), "Last received data");
     $("network-flow").dataset.flow = "idle";
-    $("throughput").textContent = "—";
-    $("throughput-detail").textContent = "Connection interrupted";
-    for (const rate of $("path-map").querySelectorAll(".path-rate")) rate.textContent = "—";
-  }
-  $("login").querySelector("button").disabled = state === "connecting";
-  for (const form of document.querySelectorAll(".workspace-page form")) {
-    form.inert = !connected;
-    form.toggleAttribute("data-locked", !connected);
+    updatePanelText($("throughput"), "—");
+    updatePanelText($("throughput-detail"), "Connection interrupted");
+    for (const rate of $("path-map").querySelectorAll(".path-rate")) updatePanelText(rate, "—");
   }
 }
 function readPreference(key, fallback) {
@@ -176,7 +192,7 @@ function setPolling() {
   }
   if (connected) {
     const last = $("last-sync").textContent.replace(/ · paused$/, "");
-    $("last-sync").textContent = last + (delay === 0 ? " · paused" : "");
+    updatePanelText($("last-sync"), last + (delay === 0 ? " · paused" : ""));
   }
 }
 $("theme").addEventListener("change", () => { savePreference("wildcontrol-theme", $("theme").value); applyTheme(); });
@@ -185,6 +201,52 @@ mediaTheme.addEventListener("change", applyTheme);
 document.addEventListener("visibilitychange", () => { if (Number($("polling").value) && canPollPanel()) refresh(); });
 
 const tableSearch = new Map();
+const tablePresentations = new Map();
+const renderedCellContent = new WeakMap();
+
+function tableRow(body, ...key) {
+  const row = body.insertRow();
+  row.dataset.key = JSON.stringify(key);
+  return row;
+}
+function tableRows() {
+  return document.createElement("tbody");
+}
+function applyTableRows(id, stage) {
+  const body = $(id);
+  const remaining = new Map([...stage.rows].map(row => [row.dataset.key, row]));
+  for (const current of [...body.rows]) {
+    const next = remaining.get(current.dataset.key);
+    if (!next) {
+      current.remove();
+      continue;
+    }
+    remaining.delete(current.dataset.key);
+    if (current.cells.length !== next.cells.length) {
+      current.replaceWith(next);
+      continue;
+    }
+    for (const [index, fresh] of [...next.cells].entries()) {
+      const cell = current.cells[index];
+      const markup = fresh.outerHTML;
+      if (renderedCellContent.get(cell) === markup) {
+        const buttons = fresh.querySelectorAll("button");
+        cell.querySelectorAll("button").forEach((button, index) => { button.onclick = buttons[index]?.onclick; });
+        continue;
+      }
+      renderedCellContent.set(fresh, markup);
+      cell.replaceWith(fresh);
+    }
+  }
+  for (const row of remaining.values()) {
+    for (const cell of row.cells) renderedCellContent.set(cell, cell.outerHTML);
+    body.append(row);
+  }
+}
+function observeTablePresentation(body, draw) {
+  if (!tablePresentations.has(body.id)) tablePresentations.set(body.id, []);
+  tablePresentations.get(body.id).push(draw);
+}
 function initTables() {
   for (const table of document.querySelectorAll("table")) {
     const body = table.tBodies[0];
@@ -211,6 +273,7 @@ function initTables() {
   }
 }
 function decorateTable(body) {
+  for (const draw of tablePresentations.get(body.id) || []) draw();
   const headers = [...body.closest("table").tHead.rows[0].cells].map(cell => cell.textContent);
   const filter = tableSearch.get(body.id);
   const query = filter?.search.value.trim().toLocaleLowerCase() || "";
@@ -228,7 +291,6 @@ function decorateTable(body) {
       }
     }
     const empty = row.cells.length === 1 && row.cells[0].colSpan > 1;
-    row.dataset.key = [...row.cells].slice(0, 2).map(cell => cell.textContent.trim()).join("\n");
     const match = empty || !query || row.textContent.toLocaleLowerCase().includes(query);
     row.hidden = !match;
     if (!empty) { total++; if (match) visible++; }
@@ -256,7 +318,7 @@ function initChoices() {
     select.hidden = true;
     const required = select.required;
     select.required = false;
-    choiceLists.set(select.id, {list, count, signature: null});
+    choiceLists.set(select.id, {list, count, rows: new Map()});
     if (required) select.form.addEventListener("submit", event => {
       if (select.selectedOptions.length) return;
       event.preventDefault(); event.stopImmediatePropagation();
@@ -270,12 +332,22 @@ function initChoices() {
 function syncChoiceList(select) {
   const state = choiceLists.get(select.id);
   if (!state) return;
-  const options = [...select.options], signature = JSON.stringify(options.map(option => [option.value, option.textContent]));
-  if (signature !== state.signature) {
-    state.list.replaceChildren(); state.signature = signature;
-    for (const option of options) {
-      const label = document.createElement("label"), checkbox = document.createElement("input"), text = document.createElement("span");
-      checkbox.type = "checkbox"; checkbox.value = option.value; text.textContent = option.textContent;
+  const options = [...select.options];
+  const available = new Set(options.map(option => option.value));
+  for (const [value, row] of state.rows) {
+    if (!available.has(value)) {
+      row.label.remove();
+      state.rows.delete(value);
+    }
+  }
+  if (options.length) state.list.querySelector(".choice-empty")?.remove();
+  for (const option of options) {
+    let row = state.rows.get(option.value);
+    if (!row) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      const text = document.createElement("span");
+      checkbox.type = "checkbox"; checkbox.value = option.value;
       checkbox.addEventListener("change", () => {
         const selected = [...select.options].find(item => item.value === checkbox.value);
         if (checkbox.checked && ["service-exits", "route-candidates"].includes(select.id) && select.selectedOptions.length >= 8) {
@@ -284,35 +356,63 @@ function syncChoiceList(select) {
         if (selected) selected.selected = checkbox.checked;
         formFeedback(select.form, "");
         syncChoiceList(select);
+        select.dispatchEvent(new Event("change", {bubbles: true}));
       });
       label.append(checkbox, text); state.list.append(label);
+      row = {label, checkbox, text};
+      state.rows.set(option.value, row);
     }
-    if (!options.length) { const empty = document.createElement("p"); empty.className = "muted"; empty.textContent = "No available candidates"; state.list.append(empty); }
+    if (row.text.textContent !== option.textContent) row.text.textContent = option.textContent;
+    row.checkbox.checked = option.selected;
   }
-  for (const checkbox of state.list.querySelectorAll("input")) checkbox.checked = options.some(option => option.value === checkbox.value && option.selected);
-  state.count.textContent = `${select.selectedOptions.length} selected`;
+  if (!options.length && !state.list.children.length) {
+    state.list.append(panelElement("p", "No available candidates", "muted choice-empty"));
+  }
+  updatePanelText(state.count, `${select.selectedOptions.length} selected`);
 }
 function replaceOptions(select, choices) {
-  const previous = [...select.options];
-  const selection = new Set([...select.selectedOptions].map(option => option.value));
-  const same = previous.length === choices.length && previous.every((option, index) => option.value === choices[index][0] && option.textContent === choices[index][1]);
-  if (!same) {
-    select.replaceChildren(...choices.map(([value, label]) => new Option(label, value, false, selection.has(value))));
-    if (!select.multiple && !choices.some(([value]) => selection.has(value))) select.selectedIndex = 0;
+  const wanted = new Map(choices);
+  const selected = select.value;
+  for (const option of [...select.options]) {
+    if (!wanted.has(option.value)) {
+      option.remove();
+      continue;
+    }
+    const label = wanted.get(option.value);
+    if (option.textContent !== label) option.textContent = label;
+    wanted.delete(option.value);
+  }
+  for (const [value, label] of wanted) select.add(new Option(label, value));
+  if (!select.multiple) {
+    if (choices.some(([value]) => value === selected)) select.value = selected;
+    else select.selectedIndex = 0;
   }
   syncChoiceList(select);
 }
-async function api(path, credential, payload) {
+function finishProgress() {
+  if (foregroundRequests.size) return;
+  clearTimeout(progressDelay);
+  progressDelay = null;
+  $("top-progress").removeAttribute("data-busy");
+}
+async function api(path, credential, payload, foreground = Boolean(payload)) {
   const current = generation;
   const request = {};
-  pendingRequests.add(request);
-  $("top-progress").toggleAttribute("data-busy", true);
+  if (foreground) {
+    foregroundRequests.add(request);
+    if (foregroundRequests.size === 1) {
+      progressDelay = setTimeout(() => {
+        $("top-progress").setAttribute("data-busy", "");
+      }, 180);
+    }
+  }
   try {
     const response = await fetch(path, {
       method: payload ? "POST" : "GET",
       headers: { "Authorization": "Bearer " + credential, "Content-Type": "application/json" },
       body: payload ? JSON.stringify(payload) : undefined,
-      cache: "no-store", redirect: "error"
+      cache: "no-store", redirect: "error",
+      signal: payload ? undefined : AbortSignal.timeout(20000)
     });
     if (!response.ok) {
       const error = new Error((await response.text()).trim() || "HTTP " + response.status);
@@ -321,22 +421,32 @@ async function api(path, credential, payload) {
     }
     if (path === "/v1/nodes" && generation === current && credential === token) {
       const version = response.headers.get("X-WildControl-Version") || "Unavailable";
-      $("panel-version").textContent = "WildControl " + version;
-      $("settings-version").textContent = version;
+      updatePanelText($("panel-version"), "WildControl " + version);
+      updatePanelText($("settings-version"), version);
     }
     return await response.json();
+  } catch (error) {
+    if (error.name === "TimeoutError") throw new Error("Controller request timed out.");
+    throw error;
   } finally {
-    pendingRequests.delete(request);
-    $("top-progress").toggleAttribute("data-busy", pendingRequests.size > 0);
+    if (foregroundRequests.delete(request)) finishProgress();
   }
 }
 function cell(row, value, style = "") {
   const td = row.insertCell(); td.textContent = value ?? "—"; td.className = style; return td;
 }
 function emptyRow(table, columns, message) {
-  const td = cell(table.insertRow(), message, "muted"); td.colSpan = columns;
+  const td = cell(tableRow(table), message, "muted"); td.colSpan = columns;
 }
-function actionButton(container,label,action,danger=false){const button=document.createElement("button");button.type="button";button.textContent=label;if(danger)button.className="danger";button.addEventListener("click",action);container.append(button);return button;}
+function actionButton(container, label, action, danger = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  if (danger) button.className = "danger";
+  button.onclick = action;
+  container.append(button);
+  return button;
+}
 async function perform(path, payload, message) {
   if (!token || !connected) return;
   const button = document.activeElement?.closest("button");
@@ -428,94 +538,37 @@ function updateLiveTraffic(reports) {
   }
   trafficSamples = samples;
 }
-function parseTrafficLedger(raw) {
-  let entries;
-  try { entries = JSON.parse(raw); } catch { return new Map(); }
-  if (!Array.isArray(entries)) return new Map();
-  return new Map(entries.filter(entry => {
-    if (!Array.isArray(entry) || typeof entry[0] !== "string") return false;
-    const record = entry[1];
-    return Number.isFinite(record?.at) && Number.isFinite(record.tx) && record.tx >= 0 &&
-      Number.isFinite(record.rx) && record.rx >= 0 && record.counters && typeof record.counters === "object";
-  }));
-}
-function loadLegacyTrafficLedger() {
-  let legacy;
+function renderArchivedTraffic(nodes) {
+  let saved = [];
   try {
-    legacy = JSON.parse(localStorage.getItem("wildcontrol-traffic:" + location.origin));
-  } catch {
-    return new Map();
+    const recent = JSON.parse(localStorage.getItem(archivedTrafficKey));
+    if (Array.isArray(recent)) saved = recent.filter(entry => Array.isArray(entry));
+    else {
+      const legacy = JSON.parse(localStorage.getItem("wildcontrol-traffic:" + location.origin));
+      if (legacy?.v === 1 && legacy.totals && typeof legacy.totals === "object") saved = Object.entries(legacy.totals);
+    }
+  } catch { /* storage is optional for archived totals */ }
+  const archive = new Map(saved);
+  const items = [];
+  for (const node of nodes) {
+    const entry = archive.get(node.id);
+    if (!validByteCount(entry?.tx) || !validByteCount(entry?.rx)) continue;
+    items.push(panelElement("li", `${node.display_name || node.id} · TX ${formatBytes(entry.tx)} · RX ${formatBytes(entry.rx)}`));
   }
-  if (legacy?.v !== 1 || !legacy.totals || typeof legacy.totals !== "object" || Array.isArray(legacy.totals)) {
-    return new Map();
-  }
-  const migrated = new Map();
-  for (const [id, totals] of Object.entries(legacy.totals)) {
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || !validByteCount(totals?.tx) || !validByteCount(totals?.rx)) continue;
-    // The old overlay stored totals without report times or engine IDs.
-    migrated.set(id, {at: 0, tx: totals.tx, rx: totals.rx, counters: {}});
-  }
-  return migrated;
+  $("archived-traffic-list").replaceChildren(...items);
+  $("archived-traffic").hidden = !items.length;
 }
-function recordTrafficTotals(ledger, reports) {
-  for (const {id, at, counters} of reports) {
-    const previous = ledger.get(id);
-    if (previous && at <= previous.at) continue;
-    if (!previous && !Object.values(counters).some(Boolean)) continue;
-    const record = {at, tx: previous?.tx ?? 0, rx: previous?.rx ?? 0, counters: {}};
-    for (const [key, counter] of Object.entries(counters)) {
-      const baseline = previous?.counters[key];
-      const validBaseline = validByteCount(baseline?.tx) && validByteCount(baseline?.rx);
-      if (!counter) {
-        if (validBaseline) record.counters[key] = baseline;
-        continue;
-      }
-      const {tx, rx} = counter;
-      record.counters[key] = counter;
-      if (!validBaseline || tx < baseline.tx || rx < baseline.rx) continue;
-      record.tx += tx - baseline.tx;
-      record.rx += rx - baseline.rx;
-    }
-    ledger.set(id, record);
+function updateControllerTraffic(nodes) {
+  controllerTrafficAvailable = nodes.every(node => Object.hasOwn(node, "traffic"));
+  if (controllerTrafficAvailable) {
+    trafficLedger = new Map(nodes.filter(node => node.traffic).map(node => [node.id, {
+      tx: node.traffic.tx, rx: node.traffic.rx, instances: new Map(Object.entries(node.traffic.instances))
+    }]));
   }
-}
-async function saveTrafficTotals(nodes, reports, reset = false) {
-  const current = generation;
-  const update = () => {
-    if (generation !== current || !connected) return;
-    let stored = null;
-    if (trafficStorageAvailable) {
-      try {
-        stored = localStorage.getItem(trafficStorageKey);
-        trafficLedger = stored === null ? loadLegacyTrafficLedger() : parseTrafficLedger(stored);
-      } catch { trafficStorageAvailable = false; }
-    }
-    recordTrafficTotals(trafficLedger, reports);
-    if (reset) {
-      const enrolled = new Set(nodes.map(node => node.id));
-      for (const [id, record] of trafficLedger) {
-        if (enrolled.has(id)) record.tx = record.rx = 0;
-        else trafficLedger.delete(id);
-      }
-    }
-    if (trafficStorageAvailable) {
-      try {
-        const encoded = JSON.stringify([...trafficLedger]);
-        if (encoded !== stored) localStorage.setItem(trafficStorageKey, encoded);
-      } catch { trafficStorageAvailable = false; }
-    }
-    $("traffic-storage-unavailable").hidden = trafficStorageAvailable;
-    renderTrafficTotals(availableNodes);
-  };
-  if (navigator.locks) {
-    await navigator.locks.request(trafficStorageKey, update);
-  } else {
-    update();
-  }
+  $("traffic-storage-unavailable").hidden = controllerTrafficAvailable;
 }
 function renderTrafficTotals(nodes) {
-  const table = $("observed-traffic");
-  table.replaceChildren();
+  const table = tableRows();
   let tx = 0, rx = 0;
   for (const node of nodes) {
     const totals = trafficLedger.get(node.id);
@@ -527,7 +580,7 @@ function renderTrafficTotals(nodes) {
   for (const node of nodes) {
     const totals = trafficLedger.get(node.id);
     if (!totals) continue;
-    const row = table.insertRow();
+    const row = tableRow(table, node.id);
     cell(row, node.display_name || node.id);
     cell(row, formatBytes(totals.tx));
     cell(row, formatBytes(totals.rx));
@@ -544,28 +597,32 @@ function renderTrafficTotals(nodes) {
     shareCell.append(display);
   }
   const hasTotals = table.rows.length > 0;
-  $("fleet-traffic-tx").textContent = hasTotals ? formatBytes(tx) : "—";
-  $("fleet-traffic-rx").textContent = hasTotals ? formatBytes(rx) : "—";
-  $("fleet-traffic-sum").textContent = hasTotals ? formatBytes(combined) : "—";
-  $("reset-traffic").disabled = !hasTotals;
+  updatePanelText($("fleet-traffic-tx"), hasTotals ? formatBytes(tx) : "—");
+  updatePanelText($("fleet-traffic-rx"), hasTotals ? formatBytes(rx) : "—");
+  updatePanelText($("fleet-traffic-sum"), hasTotals ? formatBytes(combined) : "—");
+  $("reset-traffic").disabled = !hasTotals || !controllerTrafficAvailable || trafficResetBusy;
   if (!hasTotals) emptyRow(table, 5, "Waiting for server reports with traffic counters.");
-  decorateTable(table);
+  applyTableRows("observed-traffic", table);
+  decorateTable($("observed-traffic"));
   overviewWidgets.updateTraffic();
 }
-window.addEventListener("storage", event => {
-  if (!connected || !trafficStorageAvailable ||
-      (event.key !== trafficStorageKey && event.key !== null)) return;
-  try {
-    if (event.storageArea !== localStorage) return;
-    trafficLedger = parseTrafficLedger(localStorage.getItem(trafficStorageKey));
-    renderTrafficTotals(availableNodes);
-  } catch { trafficStorageAvailable = false; }
-});
 $("reset-traffic").addEventListener("click", async () => {
-  const current = generation;
-  if (!connected || !await confirmAction("Reset the recorded traffic totals in this browser?")) return;
+  const current = generation, button = $("reset-traffic");
+  if (!connected || button.disabled || !await confirmAction("Reset the Controller traffic totals for all browsers?")) return;
   if (generation !== current || !connected) return;
-  await saveTrafficTotals(availableNodes, trafficReports(availableNodes), true);
+  trafficResetBusy = true;
+  button.disabled = true;
+  try {
+    await api("/v1/traffic/reset", token, {});
+    if (generation === current) await refresh(true);
+  } catch (err) {
+    if (generation === current) notice(err.message, "error");
+  } finally {
+    if (generation === current) {
+      trafficResetBusy = false;
+      button.disabled = !controllerTrafficAvailable || !trafficLedger.size;
+    }
+  }
 });
 function panelElement(tag, text, className = "") {
   const element = document.createElement(tag);
@@ -583,97 +640,258 @@ function renderLivePaths(nodes, tunnels) {
     if (rate != null) rates.set(tunnel.id, rate);
   }
   const total = [...rates.values()].reduce((sum, rate) => sum + rate, 0);
-  $("throughput").textContent = rates.size ? formatBytes(total) + "/s" : "—";
-  $("throughput-detail").textContent = rates.size
+  updatePanelText($("throughput"), rates.size ? formatBytes(total) + "/s" : "—");
+  updatePanelText($("throughput-detail"), rates.size
     ? rates.size + " of " + active.length + " active tunnels measured"
-    : active.length ? "Waiting for consecutive server reports" : "No active tunnels";
+    : active.length ? "Waiting for consecutive server reports" : "No active tunnels");
   drawLivePaths(nodes, tunnels, rates);
-  $("network-flow").dataset.flow = total > 0 ? "active" : "idle";
+  const flow = total > 0 ? "active" : "idle";
+  if ($("network-flow").dataset.flow !== flow) $("network-flow").dataset.flow = flow;
   return rates.size ? total / 1e6 : null;
 }
+const engineRows = new Map();
 function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasData = false) {
-  const engines = $("engine-health"); engines.replaceChildren();
+  const engines = $("engine-health");
   for (const [engine, name] of Object.entries(engineNames)) {
     const instances = nodes.flatMap(node => (node.instances || []).filter(item => item.engine === engine).map(item => ({item, online: node.online})));
     const reporting = instances.filter(({item, online}) => online && hasPoolTelemetry(item.engine, item.telemetry));
     const active = instances.filter(({item, online}) => online && item.state === "active").length;
     const lanes = reporting.reduce((total, {item}) => total + item.telemetry.total_pool, 0);
     const healthy = reporting.reduce((total, {item}) => total + item.telemetry.healthy_pool, 0);
-    const row = document.createElement("div"), title = document.createElement("span"), state = document.createElement("span"), detail = document.createElement("small");
-    row.className = "engine-row"; title.className = "engine-name"; state.className = "engine-state";
-    title.textContent = name;
-    state.textContent = !hasData ? "Awaiting connection" : !instances.length ? "No instances" : `${active}/${instances.length} active`;
-    state.classList.add(active > 0 ? "online" : "muted");
-    detail.textContent = reporting.length ? `${healthy}/${lanes} ${poolLabel(engine)} · ${reporting.length} reporting` : "No native pool telemetry reported";
-    row.append(title, state, detail);
-    if (lanes > 0) {
+    if (!engineRows.has(engine)) {
+      const row = panelElement("div", "", "engine-row");
+      const state = panelElement("span", "", "engine-state");
+      const detail = document.createElement("small");
       const meter = panelElement("div", "", "meter");
       meter.setAttribute("aria-hidden", "true");
-      meter.dataset.level = healthy === lanes ? "ok" : healthy ? "warn" : "crit";
-      meter.style.setProperty("--v", Math.min(100, 100 * healthy / lanes) + "%");
       meter.append(document.createElement("i"));
-      row.append(meter);
+      row.append(panelElement("span", name, "engine-name"), state, detail, meter);
+      engines.append(row);
+      engineRows.set(engine, {state, detail, meter});
     }
-    engines.append(row);
+    const {state, detail, meter} = engineRows.get(engine);
+    updatePanelText(state, !hasData ? "Awaiting connection" : !instances.length ? "No instances" : `${active}/${instances.length} active`);
+    state.classList.toggle("online", active > 0);
+    state.classList.toggle("muted", active === 0);
+    updatePanelText(detail, reporting.length ? `${healthy}/${lanes} ${poolLabel(engine)} · ${reporting.length} reporting` : "No native pool telemetry reported");
+    const count = lanes || instances.length, available = lanes ? healthy : active;
+    const level = !count ? "idle" : available === count ? "ok" : available ? "warn" : "crit";
+    const width = (count ? Math.min(100, 100 * available / count) : 0) + "%";
+    if (meter.dataset.level !== level) meter.dataset.level = level;
+    if (meter.style.getPropertyValue("--v") !== width) meter.style.setProperty("--v", width);
   }
   const routes = nodes.flatMap(node => node.routes || []);
-  $("active-tunnels").textContent = hasData ? `${tunnels.filter(t => t.state === "active").length}/${tunnels.length}` : "—";
-  $("ready-routes").textContent = hasData ? `${routes.filter(r => r.ready).length}/${routes.length}` : "—";
-  $("ready-groups").textContent = hasData ? `${groups.filter(g => g.ready >= 2 && !g.vip_conflict).length}/${groups.length}` : "—";
-  $("failed-jobs").textContent = hasData ? jobs.filter(j => j.state === "failed").length : "—";
+  updatePanelText($("active-tunnels"), hasData ? `${tunnels.filter(t => t.state === "active").length}/${tunnels.length}` : "—");
+  updatePanelText($("ready-routes"), hasData ? `${routes.filter(r => r.ready).length}/${routes.length}` : "—");
+  updatePanelText($("ready-groups"), hasData ? `${groups.filter(g => g.ready >= 2 && !g.vip_conflict).length}/${groups.length}` : "—");
+  updatePanelText($("failed-jobs"), hasData ? jobs.filter(j => j.state === "failed").length : "—");
   const pending = jobs.filter(j => j.state === "pending").length;
-  $("nav-pending").textContent = pending;
+  updatePanelText($("nav-pending"), pending);
   $("nav-pending").hidden = !pending;
   const online=nodes.filter(n=>n.online).length, lanes=nodes.flatMap(n=>n.online?(n.instances||[]):[]).filter(i=>i.engine!=="wildback").reduce((sum,i)=>sum+(i.telemetry?.healthy_pool||0),0);
-  $("flow-nodes").textContent=hasData?`${online}/${nodes.length}`:"—";$("flow-lanes").textContent=hasData?lanes:"—";$("flow-state").textContent=hasData?"Reporting":"Awaiting data";
+  updatePanelText($("flow-nodes"), hasData ? `${online}/${nodes.length}` : "—");
+  updatePanelText($("flow-lanes"), hasData ? lanes : "—");
+  updatePanelText($("flow-state"), hasData ? "Reporting" : "Awaiting data");
 }
+
+function operationTime(value) {
+  const time = new Date(value);
+  return Number.isFinite(time.getTime()) && time.getFullYear() > 2000 ? time.toLocaleString() : "—";
+}
+
+function renderOperationIssues() {
+  const rows = tableRows();
+  const sources = [...operationIssues, ...installerIssues];
+  if (connectionIssue) sources.push(connectionIssue);
+  if (updaterIssue) sources.push(updaterIssue);
+  for (const {key, source, node, resource, reason} of sources) {
+    const row = tableRow(rows, ...key);
+    cell(row, source);
+    cell(row, node);
+    cell(row, resource);
+    cell(row, reason, "failed");
+  }
+  if (!rows.rows.length) emptyRow(rows, 4, "No current issues reported.");
+  applyTableRows("operation-issues", rows);
+  decorateTable($("operation-issues"));
+}
+
+function collectOperationIssues(nodes, jobs, tunnels, groups, services, removals) {
+  const issues = [];
+  const add = (source, key, node, resource, reason) => issues.push({source, key: [source, ...key], node, resource, reason});
+  const reportedRoutes = new Set();
+  const byNode = new Map(nodes.map(node => [node.id, node]));
+  const byJob = new Map(jobs.map(job => [job.id, job]));
+  for (const node of nodes) {
+    if (!node.online) {
+      const last = operationTime(node.last_seen);
+      add("Agent", [node.id], node.id, "Heartbeat", last === "—" ?
+        "No heartbeat has been received from this Agent." : `No recent heartbeat. Last report: ${last}.`);
+    } else {
+      for (const instance of node.instances || []) {
+        if (instance.error || instance.state === "failed") {
+          add("Engine", [node.id, instance.id], node.id, instance.id,
+            instance.error || `${engineNames[instance.engine] || instance.engine} service reports failed. See its operation or inspect its logs.`);
+        }
+      }
+    }
+    for (const route of node.routes || []) {
+      reportedRoutes.add(JSON.stringify([node.id, route.id]));
+      if (node.online && route.ready && !route.reason?.startsWith("TCP forwarding failed: ")) continue;
+      const listener = route.spec?.listen ? ` · ${route.spec.listen} · ${route.spec.protocol || "tcp"}` : "";
+      const reason = node.online ? route.reason || "Agent reports the port is not ready without a detailed cause." :
+        `Entry Agent has stopped reporting; port readiness is unknown. Last report: ${operationTime(node.last_seen)}.`;
+      add("Public port", [node.id, route.id], node.id, route.id + listener, reason);
+    }
+  }
+  for (const tunnel of tunnels) {
+    if (tunnel.error || tunnel.state === "failed" || tunnel.state?.endsWith("_failed")) {
+      add("Tunnel", [tunnel.id], `${tunnel.entry} → ${tunnel.exit}`, tunnel.id,
+        tunnel.error || `Tunnel status: ${tunnel.state.replaceAll("_", " ")}.`);
+    } else if (tunnel.state === "active") {
+      for (const id of [tunnel.entry, tunnel.exit]) {
+        const node = byNode.get(id);
+        if (!node?.online) continue;
+        const instance = node.instances?.find(item => item.id === tunnel.id);
+        if (!instance || ["inactive", "failed"].includes(instance.state)) {
+          add("Tunnel", [tunnel.id, id], id, tunnel.id, instance?.error ||
+            (instance ? `An active tunnel's engine reports ${instance.state}.` : "The Agent no longer reports this active tunnel instance."));
+        }
+      }
+    }
+  }
+  for (const service of services) for (const port of service.ports || []) {
+    const missing = !reportedRoutes.has(JSON.stringify([service.entry, port.route.id]));
+    const publication = byJob.get(port.route_job);
+    const failed = port.state === "failed" || publication?.state === "failed";
+    if (!port.error && !failed && !(port.state === "published" && missing)) continue;
+    add("Service", [service.id, port.route.id], service.entry, `${service.id} · ${port.route.listen}`,
+      publication?.error || port.error || (failed ? "Publication failed. The Agent did not provide further detail." :
+        "The Controller marked the port published, but the entry Agent has not reported its listener."));
+  }
+  for (const group of groups) {
+    if (group.vip_conflict) add("Failover", [group.id], group.id, group.listen, "Multiple entries report ownership of the virtual IP.");
+    for (const member of group.status || []) {
+      if (member.error) add("Failover", [group.id, member.node], member.node, group.id, member.error);
+    }
+  }
+  for (const plan of removals) {
+    if (plan.error) add("Cleanup", [plan.id], "—", plan.target, plan.error);
+  }
+  operationIssues = issues;
+  renderOperationIssues();
+}
+
+function renderRouteIncidents(events) {
+  const rows = tableRows();
+  for (const event of events) {
+    const row = tableRow(rows, event.node, event.route, event.started_at);
+    cell(row, event.node);
+    cell(row, event.route);
+    cell(row, event.listener);
+    cell(row, operationTime(event.started_at));
+    cell(row, event.ended_at ? operationTime(event.ended_at) : "Ongoing", event.ended_at ? "muted" : "failed");
+    cell(row, event.reason);
+  }
+  if (!rows.rows.length) emptyRow(rows, 6, "No public port incidents recorded.");
+  applyTableRows("route-incidents", rows);
+  decorateTable($("route-incidents"));
+}
+
+async function refreshOperationDetails() {
+  if (!connected || activePage !== "operations" || incidentPoll) return;
+  const current = generation, request = {};
+  incidentPoll = request;
+  refreshInstaller();
+  refreshUpdates();
+  try {
+    const events = await api("/v1/operations/route-incidents", token);
+    if (generation === current && incidentPoll === request) {
+      renderRouteIncidents(events);
+      $("incident-status").textContent = "";
+    }
+  } catch (error) {
+    if (generation === current && incidentPoll === request) {
+      $("incident-status").textContent = `Could not refresh public port history: ${error.message}`;
+    }
+  } finally {
+    if (incidentPoll === request) incidentPoll = null;
+  }
+}
+
+$("clear-operation-history").addEventListener("click", async event => {
+  const button = event.currentTarget, current = generation;
+  if (!connected || !token || button.disabled ||
+      !await confirmAction("Permanently delete completed operation logs and ended port incidents? Active issues and deployment or cleanup records are kept.") ||
+      generation !== current) return;
+  button.disabled = true;
+  // Ignore any in-flight history read from before the clear.
+  incidentPoll = null;
+  try {
+    const result = await api("/v1/operations/clear-history", token, {});
+    if (generation !== current) return;
+    notice(`Deleted ${result.deleted_jobs} operation records and ${result.deleted_incidents} ended port incidents. Cleared ${result.cleared_inspections} saved inspections.`);
+    incidentPoll = null;
+    await refresh(true);
+  } catch (error) {
+    if (generation === current) notice(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function render(nodes, jobs, tunnels, groups, services, removals) {
   const focus = currentRowFocus();
   availableNodes = nodes;
   removalPlans = removals;
-  const inventory = $("inventory"), operations = $("jobs");
-  const openInspections = new Map([...operations.querySelectorAll("details[open]")].map(details => {
+  const inventory = tableRows(), operations = tableRows();
+  const openInspections = new Map([...$("jobs").querySelectorAll("details[open]")].map(details => {
     const log = details.querySelector("pre");
     return [details.dataset.job, {top: log.scrollTop, left: log.scrollLeft}];
   }));
-  inventory.replaceChildren(); operations.replaceChildren();
   let instances = 0, healthy = 0, total = 0, telemetry = 0;
   const pendingNodes = new Set(jobs.filter(j => j.state === "pending").map(j => j.node));
-  const resources=$("resources");resources.replaceChildren();
+  const resources = tableRows();
   for (const node of nodes) {
-    const resourceRow=resources.insertRow(),resource=node.online?node.resources:null;cell(resourceRow,node.display_name?`${node.display_name} (${node.id})`:node.id);cell(resourceRow,node.tunnel_host||"—");cell(resourceRow,node.online?"online":"offline",node.online?"online":"muted");cell(resourceRow,node.core_version||"—");cell(resourceRow,resource?.cpu_percent!=null?`${resource.cpu_percent.toFixed(1)}%`:"—");cell(resourceRow,resource?.memory_total?`${(100*(1-resource.memory_available/resource.memory_total)).toFixed(1)}%`:"—");cell(resourceRow,resource?resource.load_1.toFixed(2):"—");cell(resourceRow,node.last_seen&&new Date(node.last_seen).getFullYear()>2000?new Date(node.last_seen).toLocaleTimeString():"—");const controls=resourceRow.insertCell();controls.className="actions";if(node.tunnel_host&&node.online)actionButton(controls,"Edit",()=>editServer(node));actionButton(controls,"Delete server",()=>removeManagedServer(node.id),true);if(node.panel_enrolled)actionButton(controls,"Emergency revoke",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`,{},`Revoke ${node.id} management credentials? Existing engines may continue running.`),true);
+    const resourceRow=tableRow(resources, node.id),resource=node.online?node.resources:null;cell(resourceRow,node.display_name?`${node.display_name} (${node.id})`:node.id);cell(resourceRow,node.tunnel_host||"—");cell(resourceRow,node.online?"online":"offline",node.online?"online":"muted");cell(resourceRow,node.core_version||"—");cell(resourceRow,resource?.cpu_percent!=null?`${resource.cpu_percent.toFixed(1)}%`:"—");cell(resourceRow,resource?.memory_total?`${(100*(1-resource.memory_available/resource.memory_total)).toFixed(1)}%`:"—");cell(resourceRow,resource?resource.load_1.toFixed(2):"—");cell(resourceRow,node.last_seen&&new Date(node.last_seen).getFullYear()>2000?new Date(node.last_seen).toLocaleTimeString():"—");const controls=resourceRow.insertCell();controls.className="actions";if(node.tunnel_host&&node.online)actionButton(controls,"Edit",()=>editServer(node));actionButton(controls,"Delete server",()=>removeManagedServer(node.id),true);if(node.panel_enrolled)actionButton(controls,"Emergency revoke",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`,{},`Revoke ${node.id} management credentials? Existing engines may continue running.`),true);
     actionButton(controls, "Retry connection", () => reconnectServer(node.id));
     if (!node.instances?.length) {
-      const row = inventory.insertRow(); cell(row, node.id, node.online ? "online" : "muted"); cell(row, node.online ? "No instances" : "Offline").colSpan = 8;
+      const row = tableRow(inventory, node.id, null); cell(row, node.id, node.online ? "online" : "muted"); cell(row, node.online ? "No instances" : "Offline").colSpan = 8;
     }
     for (const instance of node.instances || []) {
       instances++; const live = node.online ? instance.telemetry : null;
       const poolReported = hasPoolTelemetry(instance.engine, live);
       if (poolReported && instance.engine !== "wildback") { telemetry++; healthy += live.healthy_pool; total += live.total_pool; }
-      const row = inventory.insertRow(); cell(row, node.id, node.online ? "online" : "muted"); cell(row, instance.id); cell(row, instance.engine);
+      const row = tableRow(inventory, node.id, instance.id); cell(row, node.id, node.online ? "online" : "muted"); cell(row, instance.id); cell(row, instance.engine);
       cell(row, node.online ? (instance.error || instance.state) : "offline", instance.error ? "failed" : "");
       cell(row, instance.pool || "engine default"); const poolCell=cell(row, poolReported ? `${live.healthy_pool}/${live.total_pool} ${instance.engine === "wildback" ? "native" : "healthy"}` : "—");if(live&&!poolReported)poolCell.title="Native engine does not report a pool for this role";cell(row, live?.carrier || "—");
-      cell(row,live?`${live.active_streams} / ${live.tx_bytes.toLocaleString()} / ${live.rx_bytes.toLocaleString()}`:"—");
+      const usage = trafficLedger.get(node.id)?.instances.get(instance.id);
+      cell(row, live || usage ? `${live?.active_streams ?? "—"} / ${usage ? formatBytes(usage.tx) : "—"} / ${usage ? formatBytes(usage.rx) : "—"}` : "—");
       const actions = row.insertCell(); actions.className = "actions";
       for (const action of ["start", "stop", "probe","inspect"]) {
         const button = document.createElement("button"); button.type = "button"; button.textContent = action === "inspect" ? "Inspect" : action === "probe" ? "Test" : action === "start" ? "Start" : "Stop";
         button.disabled = !node.online || !instance.installed || pendingNodes.has(node.id) || (action === "probe" ? !instance.probe_available : action!=="inspect"&&!instance.managed);
         button.className = action === "stop" ? "danger" : "";
-        button.addEventListener("click", async () => {
+        button.onclick = async event => {
+          const clicked = event.currentTarget;
           const current = generation;
           if (!token || !connected || !await confirmAction(`${action} ${instance.id} on ${node.id}?`)) return;
           if (generation !== current || !token || !connected) return;
-          button.disabled = true;
+          clicked.disabled = true;
           try { await api("/v1/jobs", token, { node: node.id, instance: instance.id, action }); if (generation === current) { await refresh(); notice("Operation queued. View its result in Operations."); } }
-          catch (err) { if (generation === current) notice(err.message, "error"); button.disabled = false; }
-        }); actions.append(button);
+          catch (err) { if (generation === current) notice(err.message, "error"); clicked.disabled = false; }
+        };
+        actions.append(button);
       }
     }
   }
   if (!nodes.length) emptyRow(inventory, 9, "No nodes enrolled.");
   if (!nodes.length) emptyRow(resources, 9, "No servers enrolled.");
   tunnelInventory=tunnels;
-  const rows=$("tunnels");rows.replaceChildren();for(const t of tunnels){const row=rows.insertRow();for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.settings?.direction||(t.engine==="wildback"?"reverse":"direct"),t.settings?.tunnel_port||"—",t.forward,t.deleting?"Deleting":t.state,t.error||"—"])cell(row,value);const actions=row.insertCell();actions.className="actions";
+  const rows=tableRows();for(const t of tunnels){const row=tableRow(rows, t.id);for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.settings?.direction||(t.engine==="wildback"?"reverse":"direct"),t.settings?.tunnel_port||"—",t.forward,t.deleting?"Deleting":t.state,t.error||"—"])cell(row,value);
+    const total = trafficLedger.get(t.entry)?.instances.get(t.id);
+    cell(row, total ? `TX ${formatBytes(total.tx)} · RX ${formatBytes(total.rx)}` : "—");
+    const actions=row.insertCell();actions.className="actions";
     if(t.deleting){actionButton(actions,"View deletion",()=>navigate("operations"));continue;}
     if (canRetryTunnel(t)) actionButton(actions, "Retry tunnel", () =>
       perform(`/v1/tunnels/${encodeURIComponent(t.id)}/retry`, {}, `Retry the failed operation on ${t.id}?`));
@@ -696,7 +914,7 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
       actionButton(actions,"Server cleanup",()=>{navigate("servers");notice(`Retry cleanup for the revoked server associated with ${t.id}. The surviving peer must report that the tunnel and its listeners are gone.`);});
     }
   }
-  if(!tunnels.length)emptyRow(rows,11,"No managed deployments.");
+  if(!tunnels.length)emptyRow(rows,12,"No managed deployments.");
   renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals);
   for (const id of ["entry", "exit", "route-node"]) {
     replaceOptions($(id), [["", "Select node"], ...nodes.filter(n => n.online && n.engines?.length).map(n => [n.id, n.id])]);
@@ -715,65 +933,92 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   renderStandbyPlans(services, nodes, tunnels, jobs);
   renderRemovals(removals);
   for (const job of jobs) {
-    const row = operations.insertRow(); cell(row, job.node); cell(row, job.instance);
+    const row = tableRow(operations, job.id); cell(row, job.node);
+    cell(row, job.route?.listen ? `${job.instance} · ${job.route.listen} · ${job.route.protocol || "tcp"}` : job.instance);
     cell(row, job.action === "route" && !job.route ? "route check" : job.action);
     cell(row, job.state, job.state === "failed" ? "failed" : "");
     const m = job.measurement;
-    const resultCell=cell(row, job.error || (m ? `${m.received}/${m.sent} · RTT p95 ${m.p95_rtt_ms.toFixed(1)} ms · ↑ ${formatProbeSpeed(m.upload_mbps)} ↓ ${formatProbeSpeed(m.download_mbps)}` : "—"));
+    const measurement = m ? `${m.received}/${m.sent} · RTT p95 ${m.p95_rtt_ms.toFixed(1)} ms · ↑ ${formatProbeSpeed(m.upload_mbps)} ↓ ${formatProbeSpeed(m.download_mbps)}` : "";
+    const fallback = job.state === "failed" ? "The Agent did not provide a failure reason." :
+      job.state === "succeeded" && job.action === "route" && !job.route ? "Checks requested. Review Current issues or Public port history." : "—";
+    const resultCell = cell(row, job.error || measurement || fallback);
     if(job.inspection){resultCell.replaceChildren();if(job.error){const message=document.createElement("p");message.textContent=job.error;resultCell.append(message);}const details=document.createElement("details"),summary=document.createElement("summary"),pre=document.createElement("pre");details.dataset.job=job.id;details.open=openInspections.has(job.id);summary.textContent="Redacted settings & logs";pre.textContent=job.inspection.config+(job.inspection.logs?"\n\n"+job.inspection.logs:"");details.append(summary,pre);resultCell.append(details);const position=openInspections.get(job.id);if(position){pre.scrollTop=position.top;pre.scrollLeft=position.left;}}
+    cell(row, operationTime(job.completed_at || job.created_at));
     const actions=row.insertCell();actions.className="actions";if(job.state!=="pending"&&!job.protected)actionButton(actions,"Delete record",()=>perform(`/v1/jobs/${encodeURIComponent(job.id)}/remove`,{},`Permanently delete this ${job.action} operation record?`),true);
   }
-  if (!jobs.length) emptyRow(operations, 6, "No operations yet.");
+  if (!jobs.length) emptyRow(operations, 7, "No operations yet.");
+  applyTableRows("resources", resources);
+  applyTableRows("inventory", inventory);
+  applyTableRows("tunnels", rows);
+  applyTableRows("jobs", operations);
+  for (const details of $("jobs").querySelectorAll("details[open]")) {
+    const position = openInspections.get(details.dataset.job);
+    if (position) details.querySelector("pre").scrollTo(position);
+  }
   const paths = new Set(jobs.filter(j => j.measurement).map(j => JSON.stringify([j.measurement.source, j.measurement.destination])));
   const previousPath = $("path").value;
   replaceOptions($("path"), [["", "Select a measured path"], ...[...paths].map(path => { const [source,destination] = JSON.parse(path); return [path, `${source} → ${destination}`]; })]);
   if (previousPath !== $("path").value || $("ranking").textContent === "Connect to view records.") resetRanking();
-  $("nodes").textContent = `${nodes.filter(n => n.online).length}/${nodes.length}`;
-  $("instances").textContent = instances; $("pools").textContent = telemetry ? `${healthy}/${total}` : "—";
-  $("pending").textContent = jobs.filter(j => j.state === "pending").length;
+  updatePanelText($("nodes"), `${nodes.filter(n => n.online).length}/${nodes.length}`);
+  updatePanelText($("instances"), instances);
+  updatePanelText($("pools"), telemetry ? `${healthy}/${total}` : "—");
+  updatePanelText($("pending"), jobs.filter(j => j.state === "pending").length);
   updateMetricTargets(nodes);
   const throughput = renderLivePaths(nodes, tunnels);
   updateAttention(nodes, jobs, tunnels, groups, services, removals);
+  collectOperationIssues(nodes, jobs, tunnels, groups, services, removals);
   overviewWidgets.update(nodes, jobs, tunnels, throughput);
   renderOverview(nodes, jobs, tunnels, groups, true);
   decorateTables();
   restoreRowFocus(focus);
 }
-async function refresh(force = false) {
+async function refresh(force = false, foreground = false) {
   if (!token) return;
   const current = generation, credential = token;
   if (refreshTask?.generation === current) {
     if (force !== true) return refreshTask.promise;
     await refreshTask.promise;
     if (generation !== current) return;
-    return refresh();
+    return refresh(false, foreground);
   }
-  const task = {generation: current};
+  const task = {generation: current, foreground};
   task.promise = (async () => {
-    $("refresh").disabled = true;
+    if (foreground) $("refresh").disabled = true;
     try {
-      const [nodes, jobs,tunnels,groups,services,removals] = await Promise.all([api("/v1/nodes", credential), api("/v1/jobs", credential),api("/v1/tunnels",credential),api("/v1/entry-groups",credential),api("/v1/services",credential),api("/v1/removals",credential)]);
+      const paths = ["nodes", "jobs", "tunnels", "entry-groups", "services", "removals"];
+      const [nodes, jobs, tunnels, groups, services, removals] = await Promise.all(
+        paths.map(path => api("/v1/" + path, credential, undefined, foreground))
+      );
       if (generation !== current) return;
       if ($("feedback").dataset.source === "refresh") notice("");
+      connectionIssue = null;
       const wasConnected=connected;connected = true;
       setConnection("connected", "Connected", `Updated ${new Date().toLocaleTimeString()}${$("polling").value === "0" ? " · paused" : ""}`);
       const reports = trafficReports(nodes);
       updateLiveTraffic(reports);
+      updateControllerTraffic(nodes);
       render(nodes, jobs,tunnels,groups,services,removals);
-      await saveTrafficTotals(nodes, reports);
+      renderTrafficTotals(nodes);
+      if (!wasConnected) renderArchivedTraffic(nodes);
       if (generation !== current) return;
       if (activePage === "servers") refreshInstaller();
       if (activePage === "settings") refreshUpdates();
+      if (activePage === "operations") refreshOperationDetails();
       if(!wasConnected)$("page-title").focus({preventScroll:true});
       if (activePage === "monitoring") await refreshMetrics();
     } catch (err) {
       if (generation !== current) return;
       if (err.status === 401 || err.status === 403) { disconnect(false); notice("Authentication failed. Check your controller admin token.", "error"); }
-      else if (connected) { setConnection("stale", "Connection interrupted", "Showing last received data"); notice(err.message, "error", "refresh"); }
+      else if (connected) {
+        setConnection("stale", "Connection interrupted", "Showing last received data");
+        connectionIssue = {key: ["connection"], source: "Controller", node: "—", resource: "Panel synchronization", reason: err.message};
+        if (activePage === "operations") renderOperationIssues();
+        if (foreground) notice(err.message, "error", "refresh");
+      }
       else { token = ""; setConnection("error", "Connection failed", "Try connecting again"); notice(err.message, "error"); }
     } finally {
       if (refreshTask === task) refreshTask = null;
-      if (generation === current) $("refresh").disabled = !connected;
+      if (generation === current && foreground) $("refresh").disabled = !connected;
     }
   })();
   refreshTask = task;
@@ -781,12 +1026,17 @@ async function refresh(force = false) {
 }
 $("login").addEventListener("submit", async event => {
   event.preventDefault(); generation++; connected = false; token = $("token").value; $("token").value = "";
-  notice(""); setConnection("connecting", "Connecting…", "Authenticating"); await refresh();
+  notice(""); setConnection("connecting", "Connecting…", "Authenticating"); await refresh(false, true);
 });
 function disconnect(message = true) {
   generation++; rankingRevision++; token = ""; connected = false; refreshTask = null; tunnelInventory = []; availableNodes = []; removalPlans=[];
-  pendingRequests.clear(); $("top-progress").removeAttribute("data-busy");
-  trafficSamples.clear(); trafficLedger.clear();
+  operationIssues = []; installerIssues = []; updaterIssue = null; connectionIssue = null; incidentPoll = null;
+  $("incident-status").textContent = "";
+  $("operation-issues").replaceChildren();
+  $("route-incidents").replaceChildren();
+  foregroundRequests.clear(); finishProgress();
+  trafficSamples.clear(); trafficLedger.clear(); controllerTrafficAvailable = false; trafficResetBusy = false;
+  renderArchivedTraffic([]);
   renderTrafficTotals([]);
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close("cancel");
   $("server-edit").hidden = true;
@@ -795,9 +1045,8 @@ function disconnect(message = true) {
   renderLivePaths([], []);
   updateAttention([], [], [], [], [], [], false);
   overviewWidgets.clear();
-  renderTrafficTotals([]);
   setConnection("disconnected", "Disconnected", "Connect to start");
-  installerAvailable = false; installerRunning = false; installerPoll = null; installerJobsSignature = "";
+  installerAvailable = false; installerRunning = false; installerPoll = null;
   $("installer-jobs").replaceChildren();
   $("installer-availability").textContent = "Connect to check installer availability.";
   $("installer-fingerprints").textContent = "Compare the displayed fingerprint with your server provider or a previously trusted SSH host key.";
@@ -850,12 +1099,53 @@ $("rank").addEventListener("submit", async event => {
   } catch (error) { if (current === generation && revision === rankingRevision) notice(error.message, "error"); }
   finally { if (current === generation && revision === rankingRevision) button.disabled = false; }
 });
-$("refresh").addEventListener("click", refresh);
-const carriers={wildpaqet:["stealth","h2","direct","kcp"],wildguard:["tcp-tls","wss","ws-mux","tcp-mux"],wildspeed:["tcp","tls","ws","wss","quic","quicv2","kcp","native"],wildback:["wssmux","wss","tcpmux","tcp","wsmux","ws"]};
+$("refresh").addEventListener("click", () => refresh(true, true));
+// Values are the native API identifiers. Labels distinguish carriers that
+// use the same outer transport with different session or security behavior.
+const carriers = {
+  wildpaqet: {
+    stealth: "Stealth TLS",
+    h2: "HTTP/2 · verified TLS",
+    direct: "Direct · verified TLS",
+    kcp: "KCP · raw native configuration",
+  },
+  wildguard: {
+    "tcp-tls": "TCP · PSK-bound TLS + Yamux",
+    wss: "WSS · PSK-bound TLS + Yamux",
+    "ws-mux": "WS · Yamux",
+    "tcp-mux": "TCP · Yamux",
+  },
+  wildspeed: {
+    tcp: "TCP · Noise",
+    tls: "TLS · Noise",
+    ws: "WS · Noise",
+    wss: "WSS · Noise",
+    quic: "QUIC · Quinn + Noise",
+    quicv2: "QUIC v2 · Rama + Noise",
+    kcp: "KCP · UDP + Noise",
+    native: "Matched native configuration",
+  },
+  wildback: {
+    wssmux: "WSS · verified TLS + SMUX",
+    wss: "WSS · verified TLS",
+    tcpmux: "TCP · SMUX",
+    tcp: "TCP · TCP/UDP forwarding",
+    wsmux: "WS · SMUX",
+    ws: "WS · non-multiplexed",
+  },
+};
+function carrierOptions(engine, includeNative = false) {
+  return Object.entries(carriers[engine])
+    .filter(([value]) => includeNative || (value !== "native" && !(engine === "wildpaqet" && value === "kcp")))
+    .map(([value, label]) => new Option(label, value));
+}
 function carrierSecurity(engine, carrier) {
   if ((engine === "wildguard" && ["tcp-mux","ws-mux"].includes(carrier)) ||
       (engine === "wildback" && ["tcp","tcpmux","ws","wsmux"].includes(carrier)))
     return "This carrier authenticates peers. Payloads travel in plaintext on the native link.";
+  if (engine === "wildguard" && ["tcp-tls", "wss"].includes(carrier)) {
+    return "This carrier encrypts the link with TLS and authenticates it with a channel-bound shared key.";
+  }
   if (engine === "wildspeed" && carrier !== "native") return "The generated tunnel uses full authenticated Noise encryption.";
   return "";
 }
@@ -899,8 +1189,7 @@ $("quick-exit").addEventListener("change", updateQuickTLS);
 function updateQuickCarriers() {
   const engine = $("quick-engine").value;
   $("quick-direction").value = engine === "wildback" ? "reverse" : "direct";
-  const choices = carriers[engine].filter(carrier => !(engine === "wildpaqet" && carrier === "kcp") && carrier !== "native");
-  $("quick-carrier").replaceChildren(...choices.map(carrier => new Option(carrier, carrier)));
+  $("quick-carrier").replaceChildren(...carrierOptions(engine));
   $("quick-pool").max = engine === "wildguard" ? 16 : 256;
   if (Number($("quick-pool").value) > Number($("quick-pool").max)) $("quick-pool").value = 2;
   updateQuickProtocol();
@@ -996,7 +1285,7 @@ function updateServiceProtocols() {
 function updateServiceCarriers() {
   const engine = $("service-engine").value;
   $("service-direction").value = engine === "wildback" ? "reverse" : "direct";
-  $("service-carrier").replaceChildren(...carriers[engine].filter(c => !(engine === "wildpaqet" && c === "kcp") && c !== "native").map(c => new Option(c,c)));
+  $("service-carrier").replaceChildren(...carrierOptions(engine));
   $("service-pool").max = engine === "wildguard" ? 16 : 256;
   if (Number($("service-pool").value) > Number($("service-pool").max)) $("service-pool").value = 2;
   updateServiceProtocols();
@@ -1060,6 +1349,8 @@ function pendingRouteOperation(jobs, node, id) {
 function publishedRouteStatus(row, node, route, pending) {
   if (!node.online) {
     cell(row, "Entry Agent offline", "muted");
+  } else if (route.reason?.startsWith("TCP forwarding failed: ")) {
+    cell(row, route.reason, "failed");
   } else if (route.ready) {
     cell(row, `Ready · ${route.active}`, "online").title = route.reason || "";
   } else if (pending) {
@@ -1077,11 +1368,9 @@ function routeCheckAction(controls, node, route, pending) {
     pending ? "A route operation is pending" : "Check this listener and its tunnel candidates";
 }
 function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals) {
-  const routes = $("routes"), health = $("route-health");
-  routes.replaceChildren();
-  health.replaceChildren();
+  const routes = tableRows(), health = tableRows();
   for (const node of nodes) for (const route of node.routes || []) {
-    const row = routes.insertRow();
+    const row = tableRow(routes, node.id, route.id);
     for (const value of [node.id, route.id, route.spec?.listen, route.active, route.previous]) cell(row, value);
     const pending = pendingRouteOperation(jobs, node.id, route.id);
     publishedRouteStatus(row, node, route, pending);
@@ -1113,7 +1402,7 @@ function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals)
       }
     }
     for (const measurement of route.measurements || []) {
-      const sample = health.insertRow();
+      const sample = tableRow(health, node.id, route.id, measurement.candidate_id);
       const loss = measurement.sent ? `${(100 * (1 - measurement.received / measurement.sent)).toFixed(1)}%` : "—";
       const pathState = !route.health?.[measurement.candidate_id] ? "unhealthy" :
         measurement.verified ? "healthy" : "reachable · quality check unverified";
@@ -1125,13 +1414,15 @@ function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals)
   }
   if (!routes.rows.length) emptyRow(routes, 7, "No service routes.");
   if (!health.rows.length) emptyRow(health, 9, "No route measurements yet.");
+  applyTableRows("routes", routes);
+  applyTableRows("route-health", health);
 }
 function renderServices(services, nodes, jobs, tunnels) {
-  const table = $("services"); table.replaceChildren();
+  const table = tableRows();
   const byID = new Map(tunnels.map(tunnel => [tunnel.id, tunnel]));
   const byJob = new Map(jobs.map(job => [job.id, job]));
   for (const service of services) for (const mapping of service.ports) {
-    const row = table.insertRow(); cell(row,service.id); cell(row,service.entry); cell(row,`${mapping.route.listen} · ${mapping.route.protocol}`); cell(row,mapping.target);
+    const row = tableRow(table, service.id, mapping.route.id); cell(row,service.id); cell(row,service.entry); cell(row,`${mapping.route.listen} · ${mapping.route.protocol}`); cell(row,mapping.target);
     const locations = row.insertCell();
     const candidates = mapping.route.candidates.map(candidate => byID.get(candidate.instance)).filter(Boolean);
     for (const tunnel of candidates) {
@@ -1169,17 +1460,25 @@ function renderServices(services, nodes, jobs, tunnels) {
     actionButton(controls,"Delete port",()=>perform(`/v1/services/${encodeURIComponent(service.id)}/remove`,{port},`Delete public port ${port} and all of its dedicated tunnel pairs?${cutoverWarning}`),true);
     actionButton(controls,"Delete service",()=>perform(`/v1/services/${encodeURIComponent(service.id)}/remove`,{},`Delete service ${service.id}, all its public ports and its dedicated native tunnel pairs?${cutoverWarning}`),true);
   }
-  if (!services.length) emptyRow(table,7,"No multi-location services yet.");
+  if (!table.rows.length) emptyRow(table, 7, "No multi-location services yet.");
+  applyTableRows("services", table);
 }
 function renderRemovals(removals) {
-  const body=$("removals");body.replaceChildren();
+  const body = tableRows();
   for(const plan of removals){
-    const row=body.insertRow();cell(row,`${plan.kind} · ${plan.target}${plan.port?` · port ${plan.port}`:""}`);cell(row,plan.routes.map(r=>`${r.node}: ${r.listen} (${r.replacement?"update":"delete"})`).join("\n")||"—");cell(row,plan.tunnels.map(t=>t.id).join("\n")||"—");cell(row,plan.error||"Waiting for Agent acknowledgement",plan.state==="failed"?"failed":"muted");const actions=row.insertCell();actions.className="actions";if(plan.state==="failed")actionButton(actions,"Retry deletion",()=>perform(`/v1/removals/${encodeURIComponent(plan.id)}/retry`,{},`Retry cleanup for ${plan.target}?`));
+    const row=tableRow(body, plan.id);cell(row,`${plan.kind} · ${plan.target}${plan.port?` · port ${plan.port}`:""}`);cell(row,plan.routes.map(r=>`${r.node}: ${r.listen} (${r.replacement?"update":"delete"})`).join("\n")||"—");cell(row,plan.tunnels.map(t=>t.id).join("\n")||"—");cell(row,plan.error||"Waiting for Agent acknowledgement",plan.state==="failed"?"failed":"muted");const actions=row.insertCell();actions.className="actions";if(plan.state==="failed")actionButton(actions,"Retry deletion",()=>perform(`/v1/removals/${encodeURIComponent(plan.id)}/retry`,{},`Retry cleanup for ${plan.target}?`));
   }
   if(!removals.length)emptyRow(body,5,"No pending or failed deletions.");
+  applyTableRows("removals", body);
 }
 function updateTunnelProtocol(){const form=$("tunnel-form"),protocol=form.elements.protocol, back=$("engine").value==="wildback";for(const option of protocol.options)option.disabled=back&&(option.value==="udp"||(option.value==="both"&&$("carrier").value!=="tcp"));if(protocol.selectedOptions[0]?.disabled)protocol.value="tcp";const privateCarrier=$("engine").value==="wildguard"&&form.elements.direction.value==="reverse";$("advanced-entry-transport").hidden=!privateCarrier;form.elements.entry_transport.disabled=!privateCarrier;}
-function updateCarriers(){const select=$("carrier");const engine=$("engine").value;select.replaceChildren(...carriers[engine].map(c=>new Option(c,c)));$("advanced-direction").value=engine==="wildback"?"reverse":"direct";$("pool").max=engine==="wildguard"?16:256;updateTunnelProtocol();}
+function updateCarriers() {
+  const engine = $("engine").value;
+  $("carrier").replaceChildren(...carrierOptions(engine, true));
+  $("advanced-direction").value = engine === "wildback" ? "reverse" : "direct";
+  $("pool").max = engine === "wildguard" ? 16 : 256;
+  updateTunnelProtocol();
+}
 $("carrier").addEventListener("change",updateTunnelProtocol);
 $("advanced-direction").addEventListener("change",updateTunnelProtocol);
 $("engine").addEventListener("change",updateCarriers);updateCarriers();
@@ -1199,9 +1498,8 @@ function updateEntryGroupCandidates() {
 function standbyPayload() {
   const fields = new FormData($("standby-form"));
   return {
-    id: fields.get("id"), primary: fields.get("primary"), standby: fields.get("standby"),
-    routes: fields.getAll("routes"), first_native_port: Number(fields.get("first_native_port")),
-    last_native_port: Number(fields.get("last_native_port"))
+    primary: fields.get("primary"), standby: fields.get("standby"),
+    routes: fields.getAll("routes").sort()
   };
 }
 function clearStandbyPreview() {
@@ -1232,17 +1530,27 @@ function updateStandbyChoices() {
   replaceOptions(entry, [["", "Select standby entry"], ...nodeOptions.filter(node => node.id !== primary.value).map(label)]);
   const source = nodeOptions.find(node => node.id === primary.value);
   const routes = (source?.routes || []).filter(wildcard);
-  replaceOptions($("standby-routes"), routes.map(route => [route.id,
-    `${route.spec.listen} · ${route.spec.protocol || "tcp"} · ${route.id} · ${source.online && route.ready ? "ready" : "not ready"}`]));
+  const tunnels = new Map(tunnelInventory.map(tunnel => [tunnel.id, tunnel]));
+  replaceOptions($("standby-routes"), routes.map(route => {
+    const paths = (route.spec.candidates || []).map(candidate => {
+      const exit = tunnels.get(candidate.instance)?.exit;
+      return exit ? `${candidate.instance} → ${exit}` : candidate.instance;
+    });
+    const state = source.online && route.ready ? "ready" : "not ready";
+    return [route.id, `${route.spec.listen} · ${route.spec.protocol || "tcp"} · ${route.id} · ${state}${paths.length ? " · " + paths.join(", ") : ""}`];
+  }));
   const readyEntries = nodeOptions.filter(node => node.online && node.entry_health);
   const advice = nodeOptions.length === 0 ? "No installed entries are reporting to this Controller." :
     readyEntries.length < 2 ? "Two online Agents with local entry health are required. The server selectors show the current status." :
     (source && !routes.some(route => route.ready)) ? "The selected primary does not have a ready public route yet." :
-    "Select the primary's public routes. Only healthy routes can be prepared for failover.";
+    "Select the published ports to mirror. Each port keeps all its exit locations; the Controller chooses the native ports.";
   if ($("standby-availability").textContent !== advice) $("standby-availability").textContent = advice;
   if (standbyDraft && standbyDraft.source !== JSON.stringify(standbyPayload())) clearStandbyPreview();
 }
-$("standby-primary").addEventListener("change", updateStandbyChoices);
+$("standby-primary").addEventListener("change", () => {
+  for (const option of $("standby-routes").options) option.selected = false;
+  updateStandbyChoices();
+});
 $("standby-form").addEventListener("change", () => {
   if (standbyDraft && standbyDraft.source !== JSON.stringify(standbyPayload())) clearStandbyPreview();
 });
@@ -1278,15 +1586,16 @@ $("standby-form").addEventListener("submit", async event => {
       return;
     }
     standbyDraft = {payload, source, hash: preview.preview_hash};
-    const rows = $("standby-preview-ports");
+    const rows = tableRows();
     for (const port of preview.ports) for (const path of port.paths) {
-      const row = rows.insertRow();
-      for (const value of [`${port.port} · ${port.protocol}`, path.exit, path.target,
+      const row = tableRow(rows, port.source_route, path.tunnel);
+      for (const value of [`${port.port} · ${port.protocol}`, path.source_tunnel, path.exit, path.target,
         `${path.listener}:${path.native_port} · ${path.direction}`, `${path.engine} · ${path.carrier}`]) cell(row, value);
     }
-    decorateTable(rows);
+    applyTableRows("standby-preview-ports", rows);
+    decorateTable($("standby-preview-ports"));
     $("standby-preview").hidden = false;
-    formFeedback(form, "Verify the listed exits and allow their native ports before preparing the standby.");
+    formFeedback(form, "Review the original locations and the automatically selected native ports.");
   } catch (error) {
     if (generation === current) formFeedback(form, error.message, "error");
   } finally {
@@ -1400,15 +1709,14 @@ function renderStandbyPlans(services, nodes, tunnels, jobs) {
   const plans = services.filter(service => service.primary);
   if (standbyCutoverID && !plans.some(plan => plan.id === standbyCutoverID &&
       standbyRouteSignature(plan) === standbyCutoverRoutes)) closeStandbyCutover();
-  const table = $("standby-plans"), byID = new Map(tunnels.map(tunnel => [tunnel.id, tunnel]));
+  const table = tableRows(), byID = new Map(tunnels.map(tunnel => [tunnel.id, tunnel]));
   const byJob = new Map(jobs.map(job => [job.id, job]));
-  table.replaceChildren();
   const reportedReady = (node, id) => node?.online && node.entry_health && node.routes?.some(route => route.id === id && route.ready);
   for (const plan of plans) {
     const primary = nodes.find(node => node.id === plan.primary), standby = nodes.find(node => node.id === plan.entry);
     const ready = plan.ports.every(mapping => reportedReady(primary, mapping.source_route) && reportedReady(standby, mapping.route.id));
     for (const mapping of plan.ports) {
-      const row = table.insertRow();
+      const row = tableRow(table, plan.id, mapping.route.id);
       cell(row, plan.id);
       cell(row, `${mapping.route.listen} · ${mapping.route.protocol}`);
       const primaryReady = reportedReady(primary, mapping.source_route), standbyReady = reportedReady(standby, mapping.route.id);
@@ -1423,14 +1731,15 @@ function renderStandbyPlans(services, nodes, tunnels, jobs) {
       if (error) actionButton(controls, "View service retry", () => navigate("services"));
     }
   }
-  if (!plans.length) emptyRow(table, 6, "No standby entries prepared.");
+  if (!table.rows.length) emptyRow(table, 6, "No standby entries prepared.");
+  applyTableRows("standby-plans", table);
 }
 $("entry-group-form").elements.protocol.addEventListener("change", updateEntryGroupCandidates);
 function renderEntryGroups(nodes, groups) {
   updateEntryGroupCandidates();
-  const table = $("entry-groups"); table.replaceChildren();
+  const table = tableRows();
   for (const group of groups) {
-    const row = table.insertRow(); cell(row, group.id); cell(row, `${group.listen} · ${group.protocol}`);
+    const row = tableRow(table, group.id); cell(row, group.id); cell(row, `${group.listen} · ${group.protocol}`);
     cell(row, `${group.ready}/${group.members.length}${group.vip_conflict ? " · VIP conflict" : ""}`, group.vip_conflict ? "failed" : group.ready >= 2 ? "online" : "muted");
     const members = row.insertCell();
     for (const member of group.status) {
@@ -1444,6 +1753,7 @@ function renderEntryGroups(nodes, groups) {
     }
   }
   if (!groups.length) emptyRow(table, 5, "No redundant entry groups.");
+  applyTableRows("entry-groups", table);
 }
 $("entry-group-form").addEventListener("submit", async event => {
   event.preventDefault(); if (!token || !connected) return;
@@ -1528,6 +1838,12 @@ async function refreshInstaller() {
     if (generation !== current) return;
     installerAvailable = result.available;
     installerRunning = result.jobs.some(job => ["installing", "removing", "reconnecting"].includes(job.state));
+    installerIssues = result.jobs.filter(job => ["failed", "cleanup_pending"].includes(job.state)).map(job => ({
+      key: ["installation", job.action || "", job.id], source: "Server installation", node: job.id,
+      resource: job.action || "Enrollment", reason: [job.category?.replaceAll("_", " "), job.result].filter(Boolean).join(" · ") ||
+        "Installer reports failure without a detailed cause."
+    }));
+    if (activePage === "operations") renderOperationIssues();
     const availability = installerAvailable
       ? (installerRunning ? "A server operation is in progress. Other installation and cleanup actions will become available when it finishes." : "Installer ready on this Controller.")
       : "Panel installer unavailable. Enable it on the original fleet management host.";
@@ -1537,42 +1853,52 @@ async function refreshInstaller() {
     for (const ticket of pending) {
       if (!jobs.some(job => job.id === ticket.id)) jobs.push({id: ticket.id, state: "unfinished", result: "Unused enrollment code."});
     }
-    const signature = JSON.stringify([installerAvailable, installerRunning, jobs]);
-    if (signature !== installerJobsSignature) {
-      installerJobsSignature = signature;
-      const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.installerAction : null;
-      list.replaceChildren();
-      for (const job of jobs) {
-        const line = document.createElement("div"), title = document.createElement("strong"), detail = document.createElement("p");
-        line.className = "installer-job";
-        line.dataset.state = job.state;
-        title.textContent = `${job.id} · ${job.state.replaceAll("_", " ")}`;
-        detail.textContent = [job.category?.replaceAll("_", " "), job.result].filter(Boolean).join(" · ");
-        detail.hidden = !detail.textContent;
-        line.append(title, detail);
-        if (installerAvailable && ["failed", "unfinished", "cleanup_pending"].includes(job.state) &&
-            job.action !== "reconnect" && (job.action === "remove" || !job.registered)) {
-          const button = actionButton(line, job.action === "remove" ? "Retry cleanup" : "Remove unfinished enrollment", () => removeManagedServer(job.id), true);
-          button.dataset.installerAction = "cleanup:" + job.id;
-          button.disabled = installerRunning;
-          if (installerRunning) button.title = "Wait for the current server operation to finish.";
-        }
-        if (installerAvailable && !job.registered && ["failed", "unfinished"].includes(job.state) &&
-            job.action !== "remove" && job.action !== "reconnect") {
-          const button = actionButton(line, "Retry enrollment", () => retryEnrollment(job));
-          button.dataset.installerAction = "enroll:" + job.id;
-          button.disabled = installerRunning;
-        }
-        list.append(line);
+    const saved = new Map(Array.from(list.children, line => [line.dataset.jobKey, line]));
+    const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.installerAction : null;
+    for (const job of jobs) {
+      const key = JSON.stringify([job.id, job.action || ""]);
+      const previous = saved.get(key);
+      saved.delete(key);
+      const signature = JSON.stringify([installerAvailable, installerRunning, job.state, job.category, job.result, job.registered]);
+      if (previous && installerJobDetails.get(previous)?.signature === signature) {
+        installerJobDetails.get(previous).job = job;
+        continue;
       }
-      if (focusedId) Array.from(list.querySelectorAll("button")).find(button => button.dataset.installerAction === focusedId && !button.disabled)?.focus({preventScroll: true});
+      const line = document.createElement("div"), title = document.createElement("strong"), detail = document.createElement("p");
+      line.className = "installer-job";
+      line.dataset.jobKey = key;
+      line.dataset.state = job.state;
+      installerJobDetails.set(line, {signature, job});
+      title.textContent = `${job.id} · ${job.state.replaceAll("_", " ")}`;
+      detail.textContent = [job.category?.replaceAll("_", " "), job.result].filter(Boolean).join(" · ");
+      detail.hidden = !detail.textContent;
+      line.append(title, detail);
+      if (installerAvailable && ["failed", "unfinished", "cleanup_pending"].includes(job.state) &&
+          job.action !== "reconnect" && (job.action === "remove" || !job.registered)) {
+        const button = actionButton(line, job.action === "remove" ? "Retry cleanup" : "Remove unfinished enrollment", () => removeManagedServer(job.id), true);
+        button.dataset.installerAction = "cleanup:" + job.id;
+        button.disabled = installerRunning;
+        if (installerRunning) button.title = "Wait for the current server operation to finish.";
+      }
+      if (installerAvailable && !job.registered && ["failed", "unfinished"].includes(job.state) &&
+          job.action !== "remove" && job.action !== "reconnect") {
+        const button = actionButton(line, "Retry enrollment", () => retryEnrollment(installerJobDetails.get(line).job));
+        button.dataset.installerAction = "enroll:" + job.id;
+        button.disabled = installerRunning;
+      }
+      if (previous) previous.replaceWith(line);
+      else list.append(line);
+    }
+    for (const line of saved.values()) line.remove();
+    if (focusedId && !list.contains(document.activeElement)) {
+      Array.from(list.querySelectorAll("button")).find(button => button.dataset.installerAction === focusedId && !button.disabled)?.focus({preventScroll: true});
     }
   } catch {
     if (generation !== current) return;
     installerAvailable = false;
-    installerJobsSignature = "";
-    for (const button of $("installer-jobs").querySelectorAll("button")) button.disabled = true;
-    $("installer-availability").textContent = "Could not reach the panel installer.";
+    for (const line of $("installer-jobs").children) installerJobDetails.get(line).signature = null;
+    for (const button of $("installer-jobs").querySelectorAll("button")) if (!button.disabled) button.disabled = true;
+    updatePanelText($("installer-availability"), "Could not reach the panel installer.");
   } finally {
     if (installerPoll === request) installerPoll = null;
     if (generation === current) {
@@ -1595,10 +1921,14 @@ function updateButtons() {
   $("update-start").disabled = !updateAvailable || updateRunning || updateBusy || !updateCandidate;
 }
 function displayUpdateJob(job) {
+  updaterIssue = job?.state === "failed" ? {key: ["update", job.tag], source: "Fleet update", node: "Controller",
+    resource: job.tag, reason: job.result || "Updater reports failure without a detailed cause."} : null;
+  if (activePage === "operations") renderOperationIssues();
   updateRunning = ["queued", "downloading", "upgrading"].includes(job?.state);
   const message = $("update-job");
-  message.hidden = !job || job.state === "idle";
-  message.textContent = message.hidden ? "" : `${job.tag} · ${job.state}${job.result ? " · " + job.result : ""}`;
+  const hidden = !job || job.state === "idle";
+  if (message.hidden !== hidden) message.hidden = hidden;
+  updatePanelText(message, hidden ? "" : `${job.tag} · ${job.state}${job.result ? " · " + job.result : ""}`);
   if (job?.state === "succeeded" && updateCandidate === job.tag) {
     updateCandidate = "";
     $("update-release").textContent = "Fleet update completed. Check for the next release.";
@@ -1613,14 +1943,14 @@ async function refreshUpdates() {
     const result = await api("/v1/updates", token);
     if (generation !== current) return;
     updateAvailable = result.available;
-    $("update-availability").textContent = updateAvailable
+    updatePanelText($("update-availability"), updateAvailable
       ? "Fleet updater ready on this Controller."
-      : "Fleet updater unavailable. Enable it on the original fleet management host.";
+      : "Fleet updater unavailable. Enable it on the original fleet management host.");
     if (updateAvailable) displayUpdateJob(result.job);
   } catch {
     if (generation !== current) return;
     updateAvailable = false;
-    $("update-availability").textContent = "Could not reach the fleet updater.";
+    updatePanelText($("update-availability"), "Could not reach the fleet updater.");
   } finally {
     if (updatePoll === request) updatePoll = null;
     if (generation === current) updateButtons();
@@ -1731,29 +2061,38 @@ async function refreshMetrics() {
     const history = await api(`/v1/metrics?${new URLSearchParams({node, instance})}`, token);
     if (revision === metricRevision && current === generation) drawMetrics(history);
   } catch (err) {
-    if (revision === metricRevision && current === generation) { drawMetrics([]); $("metric-caption").textContent = err.message; }
+    if (revision === metricRevision && current === generation) {
+      updatePanelText($("metric-caption"), metricSamples.length ? `Showing last received traffic data. ${err.message}` : err.message);
+    }
   }
 }
 
 function drawMetrics(samples) {
   metricSamples = samples;
-  overviewWidgets.clearTrafficChart();
   const last = samples.at(-1);
   const speed = value => Number.isFinite(value) ? `${(value / 1e6).toFixed(2)} MB/s` : "—";
-  $("metric-tx").textContent = `TX ${speed(last?.tx_bytes_per_second)}`;
-  $("metric-rx").textContent = `RX ${speed(last?.rx_bytes_per_second)}`;
+  updatePanelText($("metric-tx"), `TX ${speed(last?.tx_bytes_per_second)}`);
+  updatePanelText($("metric-rx"), `RX ${speed(last?.rx_bytes_per_second)}`);
   const selected = $("metric-target").value;
   const [node, id] = selected ? JSON.parse(selected) : [];
   const engine = availableNodes.find(n => n.id === node)?.instances?.find(i => i.id === id)?.engine;
-  $("metric-caption").textContent = samples.length ? `${samples.length} recent samples · last seen ${new Date(last.at).toLocaleTimeString()} · ${hasPoolTelemetry(engine,last.telemetry)?`${last.telemetry.healthy_pool}/${last.telemetry.total_pool} ${poolLabel(engine)}`:"Native pool unavailable"} · ${last.telemetry.active_streams} streams` : selected ? "No recent telemetry for the selected instance." : "Select an instance to view its recent telemetry.";
+  updatePanelText($("metric-caption"), samples.length ? `${samples.length} recent samples · last seen ${new Date(last.at).toLocaleTimeString()} · ${hasPoolTelemetry(engine,last.telemetry)?`${last.telemetry.healthy_pool}/${last.telemetry.total_pool} ${poolLabel(engine)}`:"Native pool unavailable"} · ${last.telemetry.active_streams} streams` : selected ? "No recent telemetry for the selected instance." : "Select an instance to view its recent telemetry.");
   const canvas = $("traffic-chart"), width = canvas.clientWidth, height = canvas.clientHeight;
   if (!width || !height) return;
   const ratio = Math.min(window.devicePixelRatio || 1, 3);
-  canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
+  const points = samples.map(sample => ({time: Date.parse(sample.at), tx: sample.tx_bytes_per_second, rx: sample.rx_bytes_per_second}));
+  const frame = JSON.stringify([width, height, ratio, document.documentElement.dataset.theme, selected, points]);
+  if (frame === metricChartFrame) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  ctx.scale(ratio, ratio);
-  const points = samples.map(sample => ({time: Date.parse(sample.at), tx: sample.tx_bytes_per_second, rx: sample.rx_bytes_per_second}));
+  metricChartFrame = frame;
+  overviewWidgets.clearTrafficChart();
+  const pixelWidth = Math.round(width * ratio), pixelHeight = Math.round(height * ratio);
+  if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+  if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   if (points.length < 2) return;
   const left = width < 400 ? 44 : 64, top = 14, right = width - 12, bottom = height - 30;
   if (right <= left || bottom <= top) return;
@@ -1802,12 +2141,19 @@ window.addEventListener("resize", () => { if (activePage === "monitoring") drawM
     bar.className = "meter"; bar.setAttribute("role", "progressbar");
     bar.setAttribute("aria-valuemin", "0"); bar.setAttribute("aria-valuemax", "100");
     if (indeterminate) bar.dataset.indeterminate = "";
-    else { bar.setAttribute("aria-valuenow", String(Math.round(pct))); bar.style.setProperty("--v", "0%"); requestAnimationFrame(() => bar.style.setProperty("--v", `${Math.max(0, Math.min(100, pct))}%`)); }
+    else { bar.setAttribute("aria-valuenow", String(Math.round(pct))); bar.style.setProperty("--v", `${Math.max(0, Math.min(100, pct))}%`); }
     bar.dataset.level = level || "ok";
     bar.append(fill);
     return bar;
   }
-  const watch = (el, fn, opts = {childList: true}) => { if (!el) return; fn(); new MutationObserver(() => fn()).observe(el, opts); };
+  const watch = (el, fn, opts = {childList: true}) => {
+    if (!el) return;
+    if (el.tagName === "TBODY") observeTablePresentation(el, fn);
+    else {
+      fn();
+      new MutationObserver(fn).observe(el, opts);
+    }
+  };
   const parseFraction = text => { const m = /^\s*(\d+)\s*\/\s*(\d+)/.exec(text || ""); return m ? [Number(m[1]), Number(m[2])] : null; };
   const fractionLevel = (a, b) => b === 0 ? "idle" : a === b ? "ok" : a / b >= .5 ? "warn" : "crit";
 
@@ -1833,15 +2179,6 @@ window.addEventListener("resize", () => { if (activePage === "monitoring") drawM
       wrap.className = "meter-cell"; wrap.dataset.kind = "frac"; value.className = "meter-value"; value.textContent = td.textContent.trim();
       wrap.append(meter(f[0] / f[1] * 100, fractionLevel(f[0], f[1])), value);
       td.replaceChildren(wrap);
-    }
-  });
-
-  // Engine health rows: instances active / total.
-  watch($id("engine-health"), () => {
-    for (const row of $id("engine-health").children) {
-      if (row.querySelector(".meter")) continue;
-      const f = parseFraction(row.querySelector(".engine-state")?.textContent);
-      row.append(meter(f && f[1] ? f[0] / f[1] * 100 : 0, f ? fractionLevel(f[0], f[1]) : "idle"));
     }
   });
 
@@ -1879,14 +2216,17 @@ window.addEventListener("resize", () => { if (activePage === "monitoring") drawM
   const updateJob = $id("update-job");
   if (updateJob) {
     const steps = {queued: 12, downloading: 45, upgrading: 82, succeeded: 100};
+    const bar = meter(0, "ok");
+    bar.classList.add("meter-inline");
+    bar.hidden = true;
+    updateJob.after(bar);
     const sync = () => {
-      updateJob.nextElementSibling?.classList.contains("meter") && updateJob.nextElementSibling.remove();
-      if (updateJob.hidden) return;
       const state = (updateJob.textContent.split("·")[1] || "").trim().toLowerCase();
-      if (!(state in steps)) return;
-      const bar = meter(steps[state], "ok");
-      bar.classList.add("meter-inline");
-      updateJob.after(bar);
+      const hidden = updateJob.hidden || !Object.hasOwn(steps, state);
+      if (bar.hidden !== hidden) bar.hidden = hidden;
+      if (hidden || bar.getAttribute("aria-valuenow") === String(steps[state])) return;
+      bar.style.setProperty("--v", `${steps[state]}%`);
+      bar.setAttribute("aria-valuenow", String(steps[state]));
     };
     watch(updateJob, sync, {childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden"]});
   }
@@ -1982,10 +2322,12 @@ const overviewWidgets = (() => {
     wrap.append(el("span", "gauge-label", label), text, bar);
     wrap.__set = (pct, tipText) => {
       const ok = Number.isFinite(pct);
-      bar.style.setProperty("--v", `${ok ? Math.max(0, Math.min(100, pct)) : 0}%`);
-      wrap.dataset.level = bar.dataset.level = ok ? levelFor(pct) : "idle";
-      text.textContent = ok ? `${Math.round(pct)}%` : "—";
-      wrap.dataset.tip = tipText || `${label}: ${ok ? pct.toFixed(1) + "%" : "no data"}`;
+      const width = `${ok ? Math.max(0, Math.min(100, pct)) : 0}%`, level = ok ? levelFor(pct) : "idle";
+      const tip = tipText || `${label}: ${ok ? pct.toFixed(1) + "%" : "no data"}`;
+      if (bar.style.getPropertyValue("--v") !== width) bar.style.setProperty("--v", width);
+      if (wrap.dataset.level !== level) wrap.dataset.level = bar.dataset.level = level;
+      updatePanelText(text, ok ? `${Math.round(pct)}%` : "—");
+      if (wrap.dataset.tip !== tip) wrap.dataset.tip = tip;
     };
     return wrap;
   }
@@ -2034,7 +2376,7 @@ const overviewWidgets = (() => {
     for (const [name, n] of entries) {
       const seg = bar.querySelector(`[data-k="${CSS.escape(name)}"]`); if (!seg) continue;
       seg.style.setProperty("--w", String(n)); seg.dataset.tip = `${name}: ${n} of ${total}`;
-      const b = legend.querySelector(`[data-k="${CSS.escape(name)}"] b`); if (b) b.textContent = String(n);
+      const b = legend.querySelector(`[data-k="${CSS.escape(name)}"] b`); if (b) updatePanelText(b, n);
     }
     if (!total && !legend.children.length) legend.append(Object.assign(el("li", "muted"), {textContent: "No records yet"}));
     else if (total) legend.querySelector(".muted")?.remove();
@@ -2062,11 +2404,13 @@ const overviewWidgets = (() => {
         root.dataset.node = n.id; t = {root, name, badge, cpu, mem, load, seenAt, traffic, sp}; tiles.set(n.id, t); fleetBody.append(root);
       }
       const r = n.online ? n.resources : null, h = hist.nodes.get(n.id);
-      t.name.textContent = n.display_name ? `${n.display_name} (${n.id})` : n.id;
-      t.badge.textContent = n.online ? "online" : "offline"; t.badge.className = `badge ${n.online ? "ok" : "idle"}`;
+      updatePanelText(t.name, n.display_name ? `${n.display_name} (${n.id})` : n.id);
+      updatePanelText(t.badge, n.online ? "online" : "offline");
+      const badgeClass = `badge ${n.online ? "ok" : "idle"}`;
+      if (t.badge.className !== badgeClass) t.badge.className = badgeClass;
       t.cpu.__set(r?.cpu_percent ?? NaN); t.mem.__set(r?.memory_total ? 100 * (1 - r.memory_available / r.memory_total) : NaN);
-      t.load.textContent = Number.isFinite(r?.load_1) ? `Load ${r.load_1.toFixed(2)}` : "No resource data";
-      t.seenAt.textContent = n.last_seen && new Date(n.last_seen).getFullYear() > 2000 ? `Seen ${fmtTime(n.last_seen)}` : "";
+      updatePanelText(t.load, Number.isFinite(r?.load_1) ? `Load ${r.load_1.toFixed(2)}` : "No resource data");
+      updatePanelText(t.seenAt, n.last_seen && new Date(n.last_seen).getFullYear() > 2000 ? `Seen ${fmtTime(n.last_seen)}` : "");
       t.sp.__update(h?.cpu || [], hist.t);
     }
     for (const [id, t] of tiles) if (!seen.has(id)) { t.root.remove(); tiles.delete(id); }
@@ -2074,11 +2418,11 @@ const overviewWidgets = (() => {
     const cells = timelineStrip.children, offset = MAX - hist.status.length;
     for (let i = 0; i < MAX; i++) {
       const c = cells[i], k = i - offset;
-      if (k < 0) { c.className = ""; c.removeAttribute("data-tip"); continue; }
+      if (k < 0) { if (c.className) c.className = ""; c.removeAttribute("data-tip"); continue; }
       if (c.className !== hist.status[k]) c.className = hist.status[k]; c.dataset.tip = `${fmtTime(hist.t[k])} · ${hist.status[k] === "ok" ? "All healthy" : hist.status[k] === "warn" ? "Degraded" : "Down"} (${hist.online[k]}/${hist.total[k]} servers online)`;
     }
     const last = hist.status.at(-1);
-    timelineLabel.textContent = `${hist.status.length} samples this session · currently ${last === "ok" ? "healthy" : last === "warn" ? "degraded" : last ? "down" : "unknown"}`;
+    updatePanelText(timelineLabel, `${hist.status.length} samples this session · currently ${last === "ok" ? "healthy" : last === "warn" ? "degraded" : last ? "down" : "unknown"}`);
     renderDist(distTunnels, tunnels.map(t => t.state));
     renderDist(distJobs, jobs.map(j => j.state));
   }
@@ -2131,7 +2475,7 @@ const overviewWidgets = (() => {
   function updateTraffic() {
     for (const [id, tile] of tiles) {
       const totals = trafficLedger.get(id);
-      tile.traffic.textContent = totals ? `Total traffic · ↑ ${formatBytes(totals.tx)}   ↓ ${formatBytes(totals.rx)}` : "Waiting for traffic totals";
+      updatePanelText(tile.traffic, totals ? `Total traffic · ↑ ${formatBytes(totals.tx)}   ↓ ${formatBytes(totals.rx)}` : "Waiting for traffic totals");
     }
   }
   return {
@@ -2158,7 +2502,7 @@ const overviewWidgets = (() => {
 (() => {
   const $id = id => document.getElementById(id);
   const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-  const watch = (target, fn) => { if (!target) return; fn(); new MutationObserver(() => fn()).observe(target, {childList: true}); };
+  const watch = observeTablePresentation;
   const kind = s => /^(active|ok|ready|online|succeeded|done|healthy|installed|running)/i.test(s) ? "ok"
     : /(fail|error|offline|unhealthy|rollback_failed|cleanup_failed|revoked|conflict)/i.test(s) ? "crit"
     : /^(pending|queued|installing|removing|downloading|upgrading|deleting|provisioning|unfinished|cleanup_pending|waiting)/i.test(s) ? "warn" : "idle";
@@ -2273,6 +2617,9 @@ const updateAttention = (() => {
       }
       for (const route of n.routes || []) {
         if (route.ready === false) add(`route-notready:${n.id}:${route.id}`, "warn", "Route not ready", `${nodeName(n)} · ${route.id}`, "services");
+        else if (route.reason?.startsWith("TCP forwarding failed: ")) {
+          add(`route-forwarding:${n.id}:${route.id}`, "crit", "TCP forwarding failed", `${nodeName(n)} · ${route.id}`, "operations");
+        }
         for (const m of route.measurements || []) {
           const where = `${route.id} → ${m.candidate_id} (${m.destination})`;
           const loss = m.sent ? 100 * (1 - m.received / m.sent) : 0;
@@ -2365,71 +2712,108 @@ const drawLivePaths = (() => {
 
   let rates = new Map();
   // ---- map ----
-  let signature = null, rows = [], nodeEls = new Map();
-  function server(n, id, side) {
-    const a = mk("a", "path-node"); a.href = "#servers"; a.dataset.state = n?.online ? "ok" : "crit";
-    a.append(mk("strong", "", n?.display_name || id), mk("small", "", n?.display_name ? id : n?.online ? "online" : "offline"));
-    if (n && !n.online && n.display_name) a.lastChild.textContent = `${id}, offline`;
-    nodeEls.set(`${side}:${id}`, a); return a;
+  let signature = null, rows = [], nodeEls = new Map(), framePending = false;
+  const more = mk("a", "path-more"); more.href = "#tunnels";
+  const NS = "http://www.w3.org/2000/svg";
+  const attr = (el, name, value) => { if (el.getAttribute(name) !== value) el.setAttribute(name, value); };
+  function server(id, side) {
+    const a = mk("a", "path-node"); a.href = "#servers";
+    a.append(mk("strong"), mk("small"));
+    nodeEls.set(`${side}:${id}`, {id, a}); return a;
   }
-  function build(nodes, tunnels, shown) {
-    const byId = new Map(nodes.map(n => [n.id, n])); nodeEls = new Map(); rows = [];
+  function build(shown) {
+    nodeEls = new Map(); rows = [];
+    svg.replaceChildren();
     const order = side => [...new Set(shown.map(t => t[side]))];
     const left = order("entry"), right = order("exit");
     // order exits by the average position of their tunnels, which keeps crossings low
     const mean = id => { const at = shown.map((t, i) => t.exit === id ? i : -1).filter(i => i >= 0); return at.reduce((s, i) => s + i, 0) / at.length; };
     right.sort((a, b) => mean(a) - mean(b));
-    entries.replaceChildren(...left.map(id => server(byId.get(id), id, "in")));
-    exits.replaceChildren(...right.map(id => server(byId.get(id), id, "out")));
-    const used = new Set(tunnels.flatMap(t => [t.entry, t.exit])), idle = nodes.filter(n => !used.has(n.id));
+    entries.replaceChildren(...left.map(id => server(id, "in")));
+    exits.replaceChildren(...right.map(id => server(id, "out")));
     middle.replaceChildren(...shown.map(t => {
-      const a = mk("a", "path-tunnel"), text = mk("span", "path-name"), value = mk("span", "path-rate"); a.href = "#tunnels"; a.dataset.state = kind(t);
-      text.append(mk("strong", "", t.id), mk("small", "", `${engineNames[t.engine] || t.engine} · ${t.carrier}`), mk("small", "path-ends", `${t.entry} → ${t.exit}`));
-      a.append(text, value); rows.push({t, a, value}); return a;
-    }));
-    if (tunnels.length > shown.length) middle.append(Object.assign(mk("a", "path-more", `${tunnels.length - shown.length} more tunnels`), {href: "#tunnels"}));
-    empty.hidden = shown.length > 0 && !idle.length;
-    setText(empty, !nodes.length ? "No servers enrolled yet. Install one from Servers to begin." : !shown.length ? "No tunnels yet. Create one to connect an entry server to an exit server." : idle.length ? `Not used by any tunnel: ${idle.map(n => n.display_name || n.id).join(", ")}` : "");
-    map.hidden = !shown.length;
+      const a = mk("a", "path-tunnel"), text = mk("span", "path-name"), value = mk("span", "path-rate"), carrier = mk("small"); a.href = "#tunnels";
+      text.append(mk("strong", "", t.id), carrier, mk("small", "path-ends", `${t.entry} → ${t.exit}`));
+      const lines = Array.from({length: 2}, () => {
+        const line = document.createElementNS(NS, "path"), pulse = document.createElementNS(NS, "path");
+        pulse.setAttribute("class", "path-pulse"); pulse.setAttribute("display", "none");
+        svg.append(line, pulse);
+        return {line, pulse};
+      });
+      a.append(text, value); rows.push({t, a, value, carrier, lines}); return a;
+    }), more);
   }
-  const NS = "http://www.w3.org/2000/svg";
   function draw() {
-    svg.replaceChildren();
     if (!map.clientWidth || getComputedStyle(svg).display === "none") return;
-    const w = map.clientWidth, h = map.clientHeight; svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-    const peak = Math.max(1, ...rates.values());
-    const ports = new Map();
-    const port = (el, key) => { const list = rows.filter(r => `${key.startsWith("in") ? "in:" + r.t.entry : "out:" + r.t.exit}` === key), i = ports.get(key) || 0; ports.set(key, i + 1); return el.offsetTop + el.offsetHeight * (i + 1) / (list.length + 1); };
-    for (const r of rows) {
-      const from = nodeEls.get(`in:${r.t.entry}`), to = nodeEls.get(`out:${r.t.exit}`), y = r.a.offsetTop + r.a.offsetHeight / 2, sum = rates.get(r.t.id) || 0;
+    const w = map.clientWidth, h = map.clientHeight, peak = Math.max(1, ...rates.values());
+    const counts = new Map(), ports = new Map();
+    for (const {t} of rows) for (const key of [`in:${t.entry}`, `out:${t.exit}`]) counts.set(key, (counts.get(key) || 0) + 1);
+    const port = (el, key) => {
+      const index = (ports.get(key) || 0) + 1;
+      ports.set(key, index);
+      return el.offsetTop + el.offsetHeight * index / (counts.get(key) + 1);
+    };
+    const layout = rows.map(r => {
+      const from = nodeEls.get(`in:${r.t.entry}`).a, to = nodeEls.get(`out:${r.t.exit}`).a, y = r.a.offsetTop + r.a.offsetHeight / 2;
       const ends = [[from.offsetLeft + from.offsetWidth, port(from, `in:${r.t.entry}`), r.a.offsetLeft, y], [r.a.offsetLeft + r.a.offsetWidth, y, to.offsetLeft, port(to, `out:${r.t.exit}`)]];
-      for (const [x1, y1, x2, y2] of ends) {
+      return {r, ends};
+    });
+    attr(svg, "viewBox", `0 0 ${w} ${h}`);
+    for (const {r, ends} of layout) {
+      const sum = rates.get(r.t.id) || 0, state = kind(r.t), width = String(1.5 + 3 * Math.sqrt(sum / peak));
+      ends.forEach(([x1, y1, x2, y2], i) => {
         const mid = (x1 + x2) / 2, d = `M${x1} ${y1}C${mid} ${y1} ${mid} ${y2} ${x2} ${y2}`;
-        const line = document.createElementNS(NS, "path"); line.setAttribute("d", d); line.setAttribute("class", `path-line ${kind(r.t)}`);
-        line.style.setProperty("stroke-width", String(1.5 + (sum ? 3 * Math.sqrt(sum / peak) : 0))); svg.append(line);
-        if (kind(r.t) === "ok" && sum > 0) { const f = line.cloneNode(); f.setAttribute("class", "path-pulse"); svg.append(f); }
-      }
+        const {line, pulse} = r.lines[i];
+        attr(line, "d", d); attr(line, "class", `path-line ${state}`); attr(line, "stroke-width", width);
+        attr(pulse, "d", d); attr(pulse, "stroke-width", width);
+        attr(pulse, "display", state === "ok" && sum > 0 ? "inline" : "none");
+      });
     }
+  }
+  function scheduleDraw() {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(() => { framePending = false; draw(); });
   }
   function paint(nodes, tunnels, currentRates) {
     rates = currentRates;
     const rank = {crit: 0, warn: 1, ok: 2, idle: 3};
-    const shown = [...tunnels].sort((a, b) => rank[kind(a)] - rank[kind(b)] || (rates.get(b.id) || 0) - (rates.get(a.id) || 0)).slice(0, tunnels.length > LIMIT ? LIMIT : tunnels.length)
-      .sort((a, b) => a.entry.localeCompare(b.entry) || a.exit.localeCompare(b.exit) || a.id.localeCompare(b.id));
-    // with many tunnels the busiest ones are listed; keep the current selection while it is still valid so rows do not jump
-    const structure = list => JSON.stringify([list.map(t => [t.id, t.entry, t.exit, t.engine, t.carrier, kind(t)]), nodes.map(n => [n.id, n.display_name, n.online]), tunnels.length]);
-    const same = rows.map(r => tunnels.find(t => t.id === r.t.id)).filter(Boolean);
-    const list = same.length === shown.length && structure(same) === signature ? same : shown, next = structure(list);
-    if (next !== signature) { signature = next; build(nodes, tunnels, list); }
+    const byId = new Map(tunnels.map(t => [t.id, t]));
+    const shown = rows.map(r => byId.get(r.t.id)).filter(Boolean);
+    const retained = new Set(shown.map(t => t.id));
+    if (shown.length < Math.min(LIMIT, tunnels.length)) {
+      shown.push(...tunnels.filter(t => !retained.has(t.id))
+        .sort((a, b) => rank[kind(a)] - rank[kind(b)] || (rates.get(b.id) || 0) - (rates.get(a.id) || 0))
+        .slice(0, LIMIT - shown.length)
+        .sort((a, b) => a.entry.localeCompare(b.entry) || a.exit.localeCompare(b.exit) || a.id.localeCompare(b.id)));
+    }
+    const next = JSON.stringify(shown.map(t => [t.id, t.entry, t.exit]));
+    if (next !== signature) { signature = next; build(shown); }
+    const nodesById = new Map(nodes.map(n => [n.id, n]));
+    for (const {id, a} of nodeEls.values()) {
+      const n = nodesById.get(id);
+      setText(a.firstChild, n?.display_name || id);
+      setText(a.lastChild, n?.display_name ? n.online ? id : `${id}, offline` : n?.online ? "online" : "offline");
+      attr(a, "data-state", n?.online ? "ok" : "crit");
+    }
     for (const r of rows) {
+      r.t = byId.get(r.t.id);
       const measured = rates.get(r.t.id);
       const status = r.t.deleting ? "deleting" : r.t.state.replaceAll("_", " ");
+      setText(r.carrier, `${engineNames[r.t.engine] || r.t.engine} · ${r.t.carrier}`);
       setText(r.value, kind(r.t) === "ok" ? measured == null ? "measuring" : rate(measured) : status);
-      r.a.dataset.tip = r.t.error || `${r.t.id} · ${status}`;
+      attr(r.a, "data-tip", r.t.error || `${r.t.id} · ${status}`);
+      attr(r.a, "data-state", kind(r.t));
     }
-    draw();
+    const used = new Set(tunnels.flatMap(t => [t.entry, t.exit])), idle = nodes.filter(n => !used.has(n.id));
+    const remaining = tunnels.length - shown.length;
+    more.hidden = remaining === 0; setText(more, remaining ? `${remaining} more tunnels` : "");
+    empty.hidden = shown.length > 0 && !idle.length;
+    setText(empty, !nodes.length ? "No servers enrolled yet. Install one from Servers to begin." : !shown.length ? "No tunnels yet. Create one to connect an entry server to an exit server." : idle.length ? `Not used by any tunnel: ${idle.map(n => n.display_name || n.id).join(", ")}` : "");
+    map.hidden = !shown.length;
+    scheduleDraw();
   }
-  new ResizeObserver(() => draw()).observe(map);
+  new ResizeObserver(scheduleDraw).observe(map);
 
   return paint;
 })();

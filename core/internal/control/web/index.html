@@ -49,7 +49,7 @@
           <p id="page-description">Monitor the health and activity of your network.</p>
         </div>
         <div class="header-actions">
-          <div class="connection" id="connection-indicator" data-state="disconnected"><span class="status-dot" aria-hidden="true"></span><div><strong id="connection-state">Disconnected</strong><span id="last-sync">Connect to start</span></div></div>
+          <div class="connection" id="connection-indicator" data-state="disconnected"><span class="status-dot" aria-hidden="true"></span><div><strong id="connection-state" role="status">Disconnected</strong><span id="last-sync">Connect to start</span></div></div>
           <button type="button" id="refresh" class="quiet" disabled><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Refresh</button>
           <button type="button" id="view-search" class="search-button" aria-label="Find a page" aria-keyshortcuts="Control+K Meta+K" title="Find a page (Ctrl K)"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg><span>Find a page</span><kbd aria-hidden="true">Ctrl K</kbd></button>
           <button type="button" id="theme-toggle" aria-label="Dark mode" aria-pressed="true" title="Switch light or dark theme"><svg class="ring" aria-hidden="true" viewBox="0 0 76 76"><circle cx="38" cy="38" r="36.5"/></svg><svg class="moon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg><svg class="sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></button>
@@ -145,7 +145,7 @@
       <label>Optimizer route (optional)<input name="trial_route" placeholder="Route ID"></label><label>Pool trial baseline (optional)<input name="trial_baseline" placeholder="Active tunnel ID"></label>
       <label class="wide">Advanced native entry configuration<textarea name="entry_config" spellcheck="false" placeholder="Optional matched native configuration"></textarea></label><label class="wide">Advanced native exit configuration<textarea name="exit_config" spellcheck="false"></textarea></label>
       <button class="primary" type="submit">Deploy and verify</button></form></details></div>
-      <table><thead><tr><th>ID</th><th>Entry</th><th>Exit</th><th>Engine</th><th>Carrier</th><th>Direction</th><th>Native port</th><th>Forward</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="tunnels"></tbody></table></section>
+      <table><thead><tr><th>ID</th><th>Entry</th><th>Exit</th><th>Engine</th><th>Carrier</th><th>Direction</th><th>Native port</th><th>Forward</th><th>State</th><th>Result</th><th>Entry traffic</th><th>Actions</th></tr></thead><tbody id="tunnels"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-services" data-page="services" aria-label="Services" hidden>
 <section class="panel"><div class="panel-heading"><h2>Multi-location and multi-port services</h2><button type="button" class="primary" data-open-standby>Set up automatic failover</button></div><details class="form-panel"><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
@@ -170,19 +170,15 @@
   <p class="section-description">Prepare a second entry with the same public ports, protocols and exit destinations. Approve a preview before deploying its independent tunnel pairs.</p>
   <details class="form-panel" id="standby-setup" open><summary>Prepare a standby entry</summary>
     <form class="editor" id="standby-form">
-      <label>Failover ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+"></label>
       <label>Primary entry<select id="standby-primary" name="primary" required></select></label>
       <label>Standby entry<select id="standby-entry" name="standby" required></select></label>
-      <fieldset class="wide choice-field"><legend>Public routes on the primary</legend><select id="standby-routes" name="routes" multiple required size="6"></select></fieldset>
+      <fieldset class="wide choice-field"><legend>Published tunnels and service ports</legend><select id="standby-routes" name="routes" multiple required size="6"></select></fieldset>
       <p class="notice wide" id="standby-availability" aria-live="polite"></p>
-      <label>First spare native port<input name="first_native_port" type="number" min="1024" max="65535" required></label>
-      <label>Last spare native port<input name="last_native_port" type="number" min="1024" max="65535" required></label>
-      <p class="notice wide">Choose a range permitted on the native listeners. The preview shows which host needs each port.</p>
       <button class="primary" type="submit">Preview standby</button>
     </form>
     <div id="standby-preview" hidden>
       <h3>Standby deployment preview</h3>
-      <table><thead><tr><th>Public port</th><th>Exit</th><th>Destination</th><th>Native listener</th><th>Engine</th></tr></thead><tbody id="standby-preview-ports"></tbody></table>
+      <table><thead><tr><th>Public port</th><th>Source tunnel</th><th>Exit</th><th>Destination</th><th>Native listener</th><th>Engine</th></tr></thead><tbody id="standby-preview-ports"></tbody></table>
       <button type="button" id="prepare-standby" class="primary">Prepare standby</button>
     </div>
   </details>
@@ -224,20 +220,23 @@
       <table><thead><tr><th>Group</th><th>Listener</th><th>Ready entries</th><th>Members and operations</th><th>Actions</th></tr></thead><tbody id="entry-groups"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-monitoring" data-page="monitoring" aria-label="Monitoring" hidden>
-<section class="panel"><div class="panel-heading"><div><h2>Traffic per server</h2><p>Totals are saved in this browser. Traffic can appear at both ends of a tunnel.</p><p id="traffic-storage-unavailable" hidden>Browser storage is unavailable. Totals last until this tab closes.</p></div><button type="button" id="reset-traffic">Reset totals</button></div>
+<section class="panel"><div class="panel-heading"><div><h2>Traffic per server</h2><p>The Controller stores totals for all browsers. Traffic can appear at both ends of a tunnel.</p><p id="traffic-storage-unavailable" hidden>Waiting for a Controller that reports saved traffic totals.</p></div><button type="button" id="reset-traffic">Reset totals</button></div>
 <div class="traffic-totals">
   <div class="traffic-stat up"><span>Upload (TX)</span><strong id="fleet-traffic-tx">—</strong></div>
   <div class="traffic-stat down"><span>Download (RX)</span><strong id="fleet-traffic-rx">—</strong></div>
   <div class="traffic-stat all"><span>Combined</span><strong id="fleet-traffic-sum">—</strong></div>
 </div>
-<table><thead><tr><th>Server</th><th>Upload (TX)</th><th>Download (RX)</th><th>Combined</th><th>Share of fleet</th></tr></thead><tbody id="observed-traffic"></tbody></table></section>
+<table><thead><tr><th>Server</th><th>Upload (TX)</th><th>Download (RX)</th><th>Combined</th><th>Share of fleet</th></tr></thead><tbody id="observed-traffic"></tbody></table>
+<details id="archived-traffic" hidden><summary>Earlier totals saved in this browser</summary><p>These records are shown separately because they can overlap with the Controller totals.</p><ul id="archived-traffic-list"></ul></details></section>
 <section class="panel"><h2>Traffic history</h2><div class="chart-toolbar"><select id="metric-target" aria-label="Traffic history instance"><option value="">Select a tunnel instance</option></select><div class="chart-legend"><span class="tx" id="metric-tx">TX —</span><span class="rx" id="metric-rx">RX —</span></div></div><canvas id="traffic-chart" class="traffic-chart" width="1000" height="230" role="img" aria-label="Tunnel traffic rates over time"></canvas><p class="chart-caption" id="metric-caption" aria-live="polite">Select an instance to view its recent telemetry.</p></section>
-<section class="panel"><h2>Native engine instances</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Engine</th><th>State</th><th>Configured pool</th><th>Live pool</th><th>Carrier</th><th>Streams / TX / RX bytes</th><th>Actions</th></tr></thead><tbody id="inventory"></tbody></table></section>
+<section class="panel"><h2>Native engine instances</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Engine</th><th>State</th><th>Configured pool</th><th>Live pool</th><th>Carrier</th><th>Live streams / recorded TX / RX</th><th>Actions</th></tr></thead><tbody id="inventory"></tbody></table></section>
 <section class="panel"><h2>Path recommendations</h2><form id="rank"><select id="path" aria-label="Directed path" required><option value="">Select a measured path</option></select><select id="policy" aria-label="Ranking policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select><button class="primary">Compare</button></form><table><thead><tr><th>Candidate</th><th>Eligible</th><th>Score</th><th>Reliability</th><th>Latency</th><th>Throughput</th><th>Reason</th></tr></thead><tbody id="ranking"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-operations" data-page="operations" aria-label="Operations" hidden>
+    <section class="panel"><h2>Current issues</h2><table><thead><tr><th>Source</th><th>Node</th><th>Affected resource</th><th>Observed cause</th></tr></thead><tbody id="operation-issues"></tbody></table></section>
+    <section class="panel"><div class="panel-heading"><div><h2>Public port history</h2><p id="incident-status" aria-live="polite"></p></div></div><table><thead><tr><th>Entry</th><th>Route</th><th>Public listener</th><th>First reported</th><th>Ended</th><th>Observed cause</th></tr></thead><tbody id="route-incidents"></tbody></table></section>
     <section class="panel"><h2>Deletion progress</h2><p class="section-description">Resources stay reserved until their Agents confirm cleanup. Failed operations can be retried here.</p><table><thead><tr><th>Resource</th><th>Listeners</th><th>Native tunnels</th><th>State</th><th>Actions</th></tr></thead><tbody id="removals"></tbody></table></section>
-    <section class="panel"><h2>Operations</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Action</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="jobs"></tbody></table></section>
+    <section class="panel"><div class="panel-heading"><div><h2>Operations</h2><p>Active issues and records needed by deployments or cleanup stay visible.</p></div><button type="button" id="clear-operation-history" class="danger">Delete all logs</button></div><table><thead><tr><th>Node</th><th>Instance</th><th>Action</th><th>State</th><th>Result</th><th>Updated</th><th>Actions</th></tr></thead><tbody id="jobs"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-settings" data-page="settings" aria-label="Settings" hidden>
   <section class="panel"><h2>Refresh and display</h2><p class="section-description">Adjust how often the panel retrieves live telemetry. Manual refresh is always available while connected.</p>

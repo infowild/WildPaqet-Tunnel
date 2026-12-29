@@ -58,6 +58,11 @@ func (r *routeRuntime) serveDatagrams(ctx context.Context) {
 	for {
 		n, client, err := r.readDatagram(buffer)
 		if err != nil || ctx.Err() != nil {
+			if err != nil && ctx.Err() == nil {
+				r.mu.Lock()
+				r.udpFailure = probeTransportError(err).Error()
+				r.mu.Unlock()
+			}
 			return
 		}
 		if !client.client.IsValid() {

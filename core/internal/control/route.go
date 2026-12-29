@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,6 +52,11 @@ type routeRuntime struct {
 	failures       map[string]int
 	healthFailures map[string]int
 	verified       map[string]Measurement
+	probeFailures  map[string]string
+	qualityReasons map[string]string
+	tcpFailure     string
+	udpFailure     string
+	relayFailure   string
 	checkHealth    chan struct{}
 	checkQuality   chan struct{}
 	lastSwitch     time.Time
@@ -157,7 +163,13 @@ func (r *routeRuntime) snapshot() RouteStatus {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	s := r.status
-	s.Ready = r.readyLocked(time.Now())
+	now := time.Now()
+	s.Ready = r.readyLocked(now)
+	if !s.Ready {
+		s.Reason = r.readinessDiagnostic(now)
+	} else if r.relayFailure != "" {
+		s.Reason = routeTrafficFailurePrefix + r.relayFailure
+	}
 	spec := r.spec
 	s.Spec = &spec
 	s.Measurements = append([]Measurement(nil), s.Measurements...)
@@ -166,6 +178,49 @@ func (r *routeRuntime) snapshot() RouteStatus {
 		s.Health[k] = v
 	}
 	return s
+}
+
+const routeTrafficFailurePrefix = "TCP forwarding failed: "
+
+// Called with r.mu held. Start with the readiness gate and then include the
+// latest observed failure for each candidate in configuration order.
+func (r *routeRuntime) readinessDiagnostic(now time.Time) string {
+	details := []string{r.status.Reason}
+	if r.spec.Protocol != "udp" && !r.tcpReady.Load() {
+		details = append(details, listenerDiagnostic("TCP", r.tcpFailure))
+	}
+	if (r.spec.Protocol == "udp" || r.spec.Protocol == "both") && !r.udpReady.Load() {
+		details = append(details, listenerDiagnostic("UDP", r.udpFailure))
+	}
+	if r.status.Active != "" {
+		switch {
+		case r.status.HealthCheckedAt.IsZero():
+			details = append(details, "waiting for the active candidate's first health check")
+		case now.Sub(r.status.HealthCheckedAt) > routeHealthMaxAge:
+			details = append(details, "active candidate health check expired")
+		case !r.status.Health[r.status.Active]:
+			details = append(details, "active candidate failed its authenticated health check")
+		case !r.hasFreshVerified(r.status.Active, now):
+			details = append(details, "active candidate has no fresh verified measurement")
+		}
+	}
+	for _, candidate := range r.spec.Candidates {
+		reason := r.probeFailures[candidate.Instance]
+		if reason == "" {
+			reason = r.qualityReasons[candidate.Instance]
+		}
+		if reason != "" {
+			details = append(details, candidate.Instance+": "+reason)
+		}
+	}
+	return boundedDiagnostic(strings.Join(details, "; "), 2048)
+}
+
+func listenerDiagnostic(protocol, failure string) string {
+	if failure == "" {
+		return protocol + " public listener is not running"
+	}
+	return protocol + " public listener stopped: " + failure
 }
 func (r *routeRuntime) stop() {
 	r.tcpReady.Store(false)
@@ -224,6 +279,9 @@ func (r *routeRuntime) replace(spec RouteSpec, probes map[string]ProbeConfig) {
 		}
 	}
 	r.status.Health, r.status.Measurements = health, measurements
+	clear(r.probeFailures)
+	clear(r.qualityReasons)
+	r.relayFailure = ""
 	if !unchanged[r.status.Active] {
 		r.status.HealthCheckedAt = time.Time{}
 		r.status.Previous = r.status.Active
@@ -246,6 +304,9 @@ func (r *routeRuntime) editedCandidate(id string, fresh *Measurement) {
 	delete(r.failures, id)
 	delete(r.healthFailures, id)
 	delete(r.verified, id)
+	delete(r.probeFailures, id)
+	delete(r.qualityReasons, id)
+	r.relayFailure = ""
 	health := maps.Clone(r.status.Health)
 	delete(health, id)
 	r.status.Health = health
@@ -302,6 +363,11 @@ func (r *routeRuntime) accept(ctx context.Context) {
 	for {
 		conn, err := r.listener.Accept()
 		if err != nil {
+			if ctx.Err() == nil {
+				r.mu.Lock()
+				r.tcpFailure = probeTransportError(err).Error()
+				r.mu.Unlock()
+			}
 			return
 		}
 		select {
@@ -316,12 +382,13 @@ func (r *routeRuntime) accept(ctx context.Context) {
 func (r *routeRuntime) relay(ctx context.Context, local net.Conn) {
 	defer local.Close()
 	r.mu.RLock()
-	status, spec := r.status, r.spec
+	status, spec, revision := r.status, r.spec, r.revision
 	r.mu.RUnlock()
 	if status.Active == "" {
 		return
 	}
 	var remote net.Conn
+	var lastFailure string
 	// Retry only a failed connection setup. Established streams remain on their
 	// original candidate and application bytes are never replayed.
 	order := []string{status.Active}
@@ -338,6 +405,8 @@ func (r *routeRuntime) relay(ctx context.Context, local net.Conn) {
 				candidate, err := dialer.DialContext(ctx, "tcp", c.Address)
 				if err == nil {
 					remote = candidate
+				} else {
+					lastFailure = id + " (" + c.Address + "): " + probeTransportError(err).Error()
 				}
 				break
 			}
@@ -345,6 +414,17 @@ func (r *routeRuntime) relay(ctx context.Context, local net.Conn) {
 		if remote != nil {
 			break
 		}
+	}
+	if ctx.Err() == nil {
+		r.mu.Lock()
+		if r.revision == revision {
+			if remote != nil {
+				r.relayFailure = ""
+			} else if lastFailure != "" {
+				r.relayFailure = lastFailure
+			}
+		}
+		r.mu.Unlock()
 	}
 	if remote == nil {
 		return
@@ -370,22 +450,28 @@ func (r *routeRuntime) monitor(ctx context.Context, client *http.Client) {
 	for {
 		spec, probes, revision := r.settings()
 		var measurements []Measurement
+		failures := make(map[string]string)
 		// Run bulk measurements sequentially to avoid competing synthetic
 		// transfers on shared server interfaces. Health probes run separately.
 		for _, c := range spec.Candidates {
 			cfg := probes[c.Instance]
 			var m Measurement
-			if CheckProbe(ctx, client, cfg) {
-				m, _ = Measure(ctx, client, cfg)
+			if err := checkProbeError(ctx, client, cfg); err == nil {
+				var measureErr error
+				m, measureErr = Measure(ctx, client, cfg)
+				if measureErr != nil {
+					failures[c.Instance] = measureErr.Error()
+				}
 			} else {
 				m = Measurement{CandidateID: cfg.CandidateID, Source: cfg.Source, Destination: cfg.Destination, Workload: ProbeWorkload, MeasuredAt: time.Now(), Sent: 1}
+				failures[c.Instance] = err.Error()
 			}
 			measurements = append(measurements, m)
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		r.evaluate(ctx, client, measurements, time.Now(), revision)
+		r.evaluate(ctx, client, measurements, time.Now(), revision, failures)
 		timer := time.NewTimer(time.Duration(spec.IntervalSeconds) * time.Second)
 		select {
 		case <-ctx.Done():
@@ -402,6 +488,7 @@ func (r *routeRuntime) healthMonitor(ctx context.Context, client *http.Client) {
 	for {
 		spec, probes, revision := r.settings()
 		health := make(map[string]bool)
+		failures := make(map[string]string)
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		limit := make(chan struct{}, 3)
@@ -415,10 +502,13 @@ func (r *routeRuntime) healthMonitor(ctx context.Context, client *http.Client) {
 				case <-ctx.Done():
 					return
 				}
-				ok := CheckProbe(ctx, client, cfg)
+				err := checkProbeError(ctx, client, cfg)
 				<-limit
 				mu.Lock()
-				health[cfg.CandidateID] = ok
+				health[cfg.CandidateID] = err == nil
+				if err != nil {
+					failures[cfg.CandidateID] = err.Error()
+				}
 				mu.Unlock()
 			}()
 		}
@@ -426,7 +516,7 @@ func (r *routeRuntime) healthMonitor(ctx context.Context, client *http.Client) {
 		if ctx.Err() != nil {
 			return
 		}
-		r.applyHealth(health, revision, time.Now())
+		r.applyHealth(health, revision, time.Now(), failures)
 		timer := time.NewTimer(5 * time.Second)
 		select {
 		case <-ctx.Done():
@@ -439,7 +529,7 @@ func (r *routeRuntime) healthMonitor(ctx context.Context, client *http.Client) {
 	}
 }
 
-func (r *routeRuntime) applyHealth(health map[string]bool, revision uint64, now time.Time) {
+func (r *routeRuntime) applyHealth(health map[string]bool, revision uint64, now time.Time, failures map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.revision != revision {
@@ -459,6 +549,7 @@ func (r *routeRuntime) applyHealth(health map[string]bool, revision uint64, now 
 		effective[id] = ok || (previous[id] && r.healthFailures[id] < 2)
 	}
 	r.status.Health, r.status.HealthCheckedAt = effective, now
+	r.probeFailures = failures
 	active := r.status.Active
 	if active != "" && r.healthFailures[active] < 2 {
 		return
@@ -523,7 +614,7 @@ func routeTargets(interval int) Targets {
 
 // The route declares equivalent service destinations. Normalize only for
 // comparing these explicitly associated candidates; keep original measurements.
-func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measurements []Measurement, now time.Time, revision uint64) {
+func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measurements []Measurement, now time.Time, revision uint64, failures map[string]string) {
 	r.mu.Lock()
 	if r.revision != revision {
 		r.mu.Unlock()
@@ -537,17 +628,38 @@ func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measur
 		m.Destination = "route-" + spec.ID
 		normalized = append(normalized, m)
 	}
-	ranked, err := Rank(normalized, spec.Policy, routeTargets(spec.IntervalSeconds), now)
+	targets := routeTargets(spec.IntervalSeconds)
+	ranked, err := Rank(normalized, spec.Policy, targets, now)
 	if err != nil {
+		r.qualityReasons = make(map[string]string)
+		for _, candidate := range spec.Candidates {
+			reason := failures[candidate.Instance]
+			if reason == "" {
+				reason = "could not compare probe measurements: " + err.Error()
+			}
+			r.qualityReasons[candidate.Instance] = reason
+		}
 		r.mu.Unlock()
 		return
 	}
 	eligible := make(map[string]bool)
+	r.qualityReasons = make(map[string]string)
 	best := ""
 	if r.verified == nil {
 		r.verified = make(map[string]Measurement)
 	}
 	for _, rec := range ranked {
+		if failure := failures[rec.CandidateID]; failure != "" {
+			r.qualityReasons[rec.CandidateID] = failure
+		} else if rec.Reason != "" {
+			measurement := byID[rec.CandidateID]
+			reason := rec.Reason
+			if measurement.Sent > 0 && rec.Reason == "probe loss exceeds policy limit" {
+				loss := 100 * float64(measurement.Sent-measurement.Received) / float64(measurement.Sent)
+				reason = fmt.Sprintf("probe loss %.1f%% exceeds the %.1f%% policy limit", loss, 100*targets.MaxLoss)
+			}
+			r.qualityReasons[rec.CandidateID] = fmt.Sprintf("%s (%d/%d probe replies)", reason, measurement.Received, measurement.Sent)
+		}
 		if rec.Eligible {
 			r.verified[rec.CandidateID] = byID[rec.CandidateID]
 		}

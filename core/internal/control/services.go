@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -240,6 +241,7 @@ func (c *Controller) reconcileServices() error {
 				continue
 			}
 			var verified []RouteCandidate
+			var failed []string
 			waiting := false
 			for _, candidate := range mapping.Route.Candidates {
 				tunnel := c.tunnels[candidate.Instance]
@@ -247,6 +249,14 @@ func (c *Controller) reconcileServices() error {
 					verified = append(verified, candidate)
 				} else if tunnel.CurrentJob != "" {
 					waiting = true
+				} else if tunnel.ID == "" {
+					failed = append(failed, candidate.Instance+": tunnel is missing")
+				} else {
+					reason := tunnel.Error
+					if reason == "" {
+						reason = "tunnel state " + tunnel.State
+					}
+					failed = append(failed, tunnel.Exit+" ("+candidate.Instance+"): "+reason)
 				}
 			}
 			if waiting {
@@ -269,6 +279,9 @@ func (c *Controller) reconcileServices() error {
 					mapping.State, mapping.RouteJob = "publishing", job.ID
 					c.jobs[job.ID] = job
 				}
+			}
+			if mapping.State == "failed" && len(failed) > 0 {
+				mapping.Error = boundedDiagnostic(mapping.Error+"; "+strings.Join(failed, "; "), 4096)
 			}
 			plan.Ports[index] = mapping
 			c.services[id] = plan

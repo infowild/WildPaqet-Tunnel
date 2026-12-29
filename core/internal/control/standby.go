@@ -108,14 +108,57 @@ func routeProtocol(spec RouteSpec) string {
 	return spec.Protocol
 }
 
+func standbyNativePort(used map[int]bool, preferred, first, last int) int {
+	free := func(start, end int) int {
+		for port := start; port <= end; port++ {
+			if !used[port] {
+				return port
+			}
+		}
+		return 0
+	}
+	if first != 0 {
+		return free(first, last) // Keep explicitly requested ranges working for older clients.
+	}
+	if preferred > managedLoopbackLast && preferred <= 65535 && !used[preferred] {
+		return preferred
+	}
+	if preferred < 1024 || preferred >= managedLoopbackFirst {
+		preferred = 7000
+	}
+	if port := free(preferred, managedLoopbackFirst-1); port != 0 {
+		return port
+	}
+	if port := free(1024, preferred-1); port != 0 {
+		return port
+	}
+	return free(managedLoopbackLast+1, 65535)
+}
+
 // planStandby uses the normal tunnel planner with a separate set of
 // reservations. Even a successful preview leaves controller state unchanged.
 func (c *Controller) planStandby(req standbyRequest, commit bool) (standbyPreview, int, error) {
 	var preview standbyPreview
-	if !validID(req.ID) || len(req.ID) > 40 || !validID(req.Primary) || !validID(req.Standby) ||
-		req.Primary == req.Standby || len(req.Routes) == 0 || len(req.Routes) > 16 ||
-		req.FirstPort < 1024 || req.LastPort < req.FirstPort || req.LastPort > 65535 {
-		return preview, 400, fmt.Errorf("choose two distinct entries, up to sixteen source routes and a valid native port range")
+	if !validID(req.Primary) || !validID(req.Standby) || req.Primary == req.Standby ||
+		len(req.Routes) == 0 || len(req.Routes) > 16 {
+		return preview, 400, fmt.Errorf("choose two distinct entries and up to sixteen source routes")
+	}
+	if (req.FirstPort != 0 || req.LastPort != 0) &&
+		(req.FirstPort < 1024 || req.LastPort < req.FirstPort || req.LastPort > 65535) {
+		return preview, 400, fmt.Errorf("invalid explicit native port range")
+	}
+	requested := slices.Clone(req.Routes)
+	slices.Sort(requested)
+	if count := len(requested); len(slices.Compact(requested)) != count {
+		return preview, 400, fmt.Errorf("source routes must be distinct")
+	}
+	if req.ID == "" {
+		identity := strings.Join(append([]string{req.Primary, req.Standby}, requested...), "/")
+		digest := sha256.Sum256([]byte(identity))
+		req.ID = fmt.Sprintf("standby-%x", digest[:8])
+	}
+	if !validID(req.ID) || len(req.ID) > 40 {
+		return preview, 400, fmt.Errorf("invalid standby ID")
 	}
 	if _, exists := c.services[req.ID]; exists {
 		return preview, 409, fmt.Errorf("service or standby ID already exists")
@@ -128,8 +171,16 @@ func (c *Controller) planStandby(req standbyRequest, commit bool) (standbyPrevie
 		return preview, 409, fmt.Errorf("standby does not have enough service route capacity")
 	}
 	used := c.reservedPorts()
-	requested := slices.Clone(req.Routes)
-	slices.Sort(requested)
+	for id, node := range c.nodes {
+		if !node.LastSeen.IsZero() && time.Since(node.LastSeen) < time.Minute {
+			if used[id] == nil {
+				used[id] = make(map[int]bool)
+			}
+			for _, port := range node.BoundPorts {
+				used[id][int(port)] = true
+			}
+		}
+	}
 	sourceRoutes := make([]RouteSpec, 0, len(req.Routes))
 	plan := ServicePlan{ID: req.ID, Entry: req.Standby, Primary: req.Primary}
 	for _, id := range requested {
@@ -213,19 +264,15 @@ func (c *Controller) planStandby(req standbyRequest, commit bool) (standbyPrevie
 			if settings.reverse() {
 				listener, direction = req.Standby, "reverse"
 			}
-			used := c.reservedPorts()
-			nativePort := req.FirstPort
-			for nativePort <= req.LastPort && used[listener][nativePort] {
-				nativePort++
-			}
-			if nativePort > req.LastPort {
-				return preview, 409, fmt.Errorf("no spare native port in the selected range on %s", listener)
+			nativePort := standbyNativePort(used[listener], settings.TunnelPort, req.FirstPort, req.LastPort)
+			if nativePort == 0 {
+				return preview, 409, fmt.Errorf("no spare native port on %s", listener)
 			}
 			id := fmt.Sprintf("%s-x%d", mapping.Route.ID, j+1)
 			req := TunnelRequest{ID: id, Entry: plan.Entry, Exit: old.Exit, Engine: old.Engine, Carrier: old.Carrier,
 				Direction: direction, Pool: settings.Pool, TLSMode: settings.TLSMode, DialHost: settings.DialHost,
 				TunnelPort: nativePort, Target: old.Target, Protocol: old.Protocol, AutoSetup: true}
-			tunnel, job, code, err := c.planTunnel(req)
+			tunnel, job, code, err := c.planTunnelWithPorts(req, used)
 			if err != nil {
 				return preview, code, fmt.Errorf("standby path for %s via %s: %w", source.ID, old.Exit, err)
 			}

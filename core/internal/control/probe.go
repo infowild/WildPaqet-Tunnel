@@ -5,14 +5,18 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -99,6 +103,39 @@ func CheckProbe(ctx context.Context, client *http.Client, cfg ProbeConfig) bool 
 	return checkProbeError(ctx, client, cfg) == nil
 }
 
+// Report the failed operation without copying request URLs, headers or raw
+// response bodies into Controller history.
+func probeTransportError(err error) error {
+	var networkError net.Error
+	var certificateError *tls.CertificateVerificationError
+	var recordError tls.RecordHeaderError
+	var dnsError *net.DNSError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("request canceled")
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &networkError) && networkError.Timeout():
+		return fmt.Errorf("request timed out")
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("connection refused")
+	case errors.Is(err, syscall.ECONNRESET):
+		return fmt.Errorf("connection reset")
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return fmt.Errorf("network or host unreachable")
+	case errors.As(err, &certificateError):
+		return fmt.Errorf("TLS certificate verification failed")
+	case errors.As(err, &recordError):
+		return fmt.Errorf("peer did not return a valid TLS record")
+	case errors.As(err, &dnsError):
+		return fmt.Errorf("DNS lookup failed")
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return fmt.Errorf("connection closed before a complete response")
+	case errors.Is(err, net.ErrClosed):
+		return fmt.Errorf("socket closed")
+	default:
+		return fmt.Errorf("transport failed without a recognized network error")
+	}
+}
+
 func checkProbeError(ctx context.Context, client *http.Client, cfg ProbeConfig) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -111,15 +148,12 @@ func checkProbeError(ctx context.Context, client *http.Client, cfg ProbeConfig) 
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.URL, "/")+"/echo", bytes.NewReader(frame))
 	if err != nil {
-		return err
+		return fmt.Errorf("could not build probe request")
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	res, err := client.Do(req)
 	if err != nil {
-		if requestError, ok := err.(*url.Error); ok {
-			err = requestError.Err
-		}
-		return fmt.Errorf("probe request: %w", err)
+		return fmt.Errorf("probe request: %w", probeTransportError(err))
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
@@ -127,7 +161,7 @@ func checkProbeError(ctx context.Context, client *http.Client, cfg ProbeConfig) 
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, probeFrameBytes+1))
 	if err != nil {
-		return fmt.Errorf("probe response: %w", err)
+		return fmt.Errorf("probe response: %w", probeTransportError(err))
 	}
 	if !bytes.Equal(data, frame) {
 		return fmt.Errorf("probe echo did not match the request")
@@ -148,13 +182,13 @@ func Measure(ctx context.Context, client *http.Client, cfg ProbeConfig) (Measure
 	request := func(method, path string, data []byte, limit int) ([]byte, http.Header, time.Duration, error) {
 		req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(cfg.URL, "/")+path, bytes.NewReader(data))
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, fmt.Errorf("could not build probe request")
 		}
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		start := time.Now()
 		res, err := client.Do(req)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, probeTransportError(err)
 		}
 		defer res.Body.Close()
 		if res.StatusCode != 200 {
@@ -164,12 +198,16 @@ func Measure(ctx context.Context, client *http.Client, cfg ProbeConfig) (Measure
 		// A one-millisecond timing floor keeps sub-resolution loopback samples
 		// conservative and prevents zero-duration throughput from becoming Inf.
 		elapsed := max(time.Since(start), time.Millisecond)
-		if err != nil || len(body) > limit {
+		if err != nil {
+			return nil, nil, elapsed, probeTransportError(err)
+		}
+		if len(body) > limit {
 			return nil, nil, elapsed, fmt.Errorf("invalid probe response")
 		}
 		return body, res.Header, elapsed, nil
 	}
 	var rtts []float64
+	var echoFailure error
 	for range probeFrames {
 		frame := make([]byte, probeFrameBytes)
 		if _, err := rand.Read(frame); err != nil {
@@ -179,7 +217,11 @@ func Measure(ctx context.Context, client *http.Client, cfg ProbeConfig) (Measure
 		echo, _, elapsed, err := request(http.MethodPost, "/echo", frame, probeFrameBytes)
 		if err != nil || !bytes.Equal(frame, echo) {
 			if ctx.Err() != nil {
-				return m, ctx.Err()
+				return m, fmt.Errorf("echo: %w", probeTransportError(ctx.Err()))
+			}
+			echoFailure = err
+			if echoFailure == nil {
+				echoFailure = fmt.Errorf("echo response did not match")
 			}
 			continue
 		}
@@ -187,7 +229,7 @@ func Measure(ctx context.Context, client *http.Client, cfg ProbeConfig) (Measure
 		rtts = append(rtts, float64(elapsed)/float64(time.Millisecond))
 	}
 	if len(rtts) == 0 {
-		return m, fmt.Errorf("no verified echo responses")
+		return m, fmt.Errorf("no verified echo responses: %w", echoFailure)
 	}
 	for i := 1; i < len(rtts); i++ {
 		m.JitterMS += math.Abs(rtts[i] - rtts[i-1])
@@ -199,11 +241,11 @@ func Measure(ctx context.Context, client *http.Client, cfg ProbeConfig) (Measure
 	m.P95RTTMS = rtts[int(math.Ceil(.95*float64(len(rtts))))-1]
 	data := make([]byte, probeTransferBytes)
 	if _, err := rand.Read(data); err != nil {
-		return m, err
+		return m, fmt.Errorf("could not create upload probe payload")
 	}
 	ack, _, elapsed, err := request(http.MethodPost, "/upload", data, 64)
 	if err != nil {
-		return m, err
+		return m, fmt.Errorf("upload probe: %w", err)
 	}
 	digest := sha256.Sum256(data)
 	if string(ack) != hex.EncodeToString(digest[:]) {
@@ -212,7 +254,7 @@ func Measure(ctx context.Context, client *http.Client, cfg ProbeConfig) (Measure
 	m.UploadMbps = float64(len(data)*8) / elapsed.Seconds() / 1e6
 	download, headers, elapsed, err := request(http.MethodGet, "/download", nil, probeTransferBytes)
 	if err != nil {
-		return m, err
+		return m, fmt.Errorf("download probe: %w", err)
 	}
 	digest = sha256.Sum256(download)
 	if len(download) != probeTransferBytes || headers.Get("X-Probe-SHA256") != hex.EncodeToString(digest[:]) {

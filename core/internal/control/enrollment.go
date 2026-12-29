@@ -210,11 +210,13 @@ func (c *Controller) removeNodeState(w http.ResponseWriter, r *http.Request, cle
 	oldJobs := maps.Clone(c.jobs)
 	oldTunnels := maps.Clone(c.tunnels)
 	oldTickets := maps.Clone(c.onboarding)
+	oldIncidents := c.routeIncidents
 	wasDetached, wasRevoked, wasCleaned := c.detached[id], c.revoked[id], c.cleanedStatic[id]
 	digest := c.enrolled[id]
 	profile, hasProfile := c.profiles[id]
 	profileEdit, hasEdit := c.profileEdits[id]
 	metrics, hasMetrics := c.metrics[id]
+	traffic, hasTraffic := c.traffic[id]
 	if c.tokens[id] != "" {
 		c.detached[id] = true
 		delete(c.cleanedStatic, id)
@@ -234,6 +236,8 @@ func (c *Controller) removeNodeState(w http.ResponseWriter, r *http.Request, cle
 	}
 	delete(c.nodes, id)
 	delete(c.metrics, id)
+	delete(c.traffic, id)
+	c.updateRouteIncidents(id, nil, time.Now().UTC())
 	for tunnelID := range removedTunnels {
 		delete(c.tunnels, tunnelID)
 	}
@@ -249,8 +253,12 @@ func (c *Controller) removeNodeState(w http.ResponseWriter, r *http.Request, cle
 		c.jobs = oldJobs
 		c.tunnels = oldTunnels
 		c.onboarding = oldTickets
+		c.routeIncidents = oldIncidents
 		if hasMetrics {
 			c.metrics[id] = metrics
+		}
+		if hasTraffic {
+			c.traffic[id] = traffic
 		}
 		delete(c.cleanups, id)
 		if !wasDetached {
@@ -326,12 +334,16 @@ func (c *Controller) revokeNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old := c.nodes[id]
+	oldIncidents := c.routeIncidents
+	traffic, hasTraffic := c.traffic[id]
 	profile, hasProfile := c.profiles[id]
 	profileEdit, hasEdit := c.profileEdits[id]
 	delete(c.enrolled, id)
 	delete(c.profiles, id)
 	delete(c.profileEdits, id)
 	delete(c.nodes, id)
+	delete(c.traffic, id)
+	c.updateRouteIncidents(id, nil, time.Now().UTC())
 	c.revoked[id] = true
 	// Invalidate outstanding operations for this identity and any paired
 	// deployment involving it. An already dispatched operation may have run;
@@ -373,6 +385,10 @@ func (c *Controller) revokeNode(w http.ResponseWriter, r *http.Request) {
 	if err := c.saveJobs(); err != nil {
 		c.enrolled[id] = digest
 		c.nodes[id] = old
+		c.routeIncidents = oldIncidents
+		if hasTraffic {
+			c.traffic[id] = traffic
+		}
 		if hasProfile {
 			c.profiles[id] = profile
 		}

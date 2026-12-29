@@ -199,6 +199,17 @@ tcp/tcpmux/ws/wsmux/wss/wssmux. Matched native config
 editing covers engine-specific options (raw KCP, raw carriers, multiple native
 links, FEC, advanced routing). Native engine validation still applies. The
 managed integration tests exercise these generated carriers in both directions.
+
+The Carrier menus show the stream and authentication differences between engines.
+Use the native identifiers above when writing API requests or existing configurations.
+
+| Similar labels | Differences |
+| --- | --- |
+| TCP, WS and WSS in WildGuard and WildBack | WildGuard uses Yamux, carries TCP and UDP forwards, and uses shared-key authentication. Its TLS variants bind that authentication to the TLS connection. WildBack uses SMUX for the `mux` variants and individual connections for the others. Its WSS variants verify the peer certificate, and its `tcp` carrier supports combined TCP/UDP forwarding. |
+| TCP, TLS, WS and WSS in WildSpeed | The generated configuration uses a Noise-authenticated, encrypted session over each carrier. The session protocol differs from both WildGuard and WildBack. |
+| KCP in WildPaqet and WildSpeed | WildPaqet's raw KCP requires matched native configurations. WildSpeed's generated KCP uses a UDP transport and the WildSpeed authenticated session. |
+| QUIC and QUIC v2 in WildSpeed | The `quic` mode uses Quinn and includes the upstream `quic-quinn` alias as a single choice. The `quicv2` mode uses Rama's QUIC v2 implementation. |
+
 Raw WildPaqet KCP uses matched NIC-specific native configurations. For Reverse,
 set `reverse: true` on both peers, set the Entry's transport role to `server`
 and the Exit's role to `client`, and retain forward listeners on Entry. The raw
@@ -220,6 +231,7 @@ Send the admin token as `Authorization: Bearer <token>`.
 |---|---|---|
 | GET | `/v1/nodes` | Node and engine inventory, status, telemetry |
 | GET | `/v1/metrics?node=entry&instance=wp` | Rolling metrics history and directional traffic rates |
+| POST | `/v1/traffic/reset` | Reset shared traffic totals while keeping the latest native counters as baselines |
 | POST | `/v1/nodes/enroll` | Generate a new node credential, returned once |
 | POST | `/v1/nodes/{id}/revoke` | Revoke a panel-enrolled identity and invalidate pending operations |
 | POST | `/v1/nodes/{id}/remove` | Delete a server from inventory after its managed resources have been removed |

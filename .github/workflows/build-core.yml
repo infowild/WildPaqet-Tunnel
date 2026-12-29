@@ -32,10 +32,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: core/go.mod
           cache-dependency-path: core/go.sum
@@ -150,7 +152,9 @@ jobs:
             host: aarch64-linux-musl
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Resolve version label
         id: ref_id
@@ -169,6 +173,8 @@ jobs:
           echo "ref=$REF_ID" >> "$GITHUB_OUTPUT"
 
       - name: Build static linux binary (musl)
+        env:
+          CORE_BUILD_VERSION: ${{ steps.ref_id.outputs.ref }}
         run: |
           mkdir -p dist
           docker run --rm -i \
@@ -176,7 +182,7 @@ jobs:
             -e GOARCH=${{ matrix.goarch }} \
             -e FILENAME=${{ matrix.filename }} \
             -e HOST_TRIPLE='${{ matrix.host }}' \
-            -e VERSION='${{ steps.ref_id.outputs.ref }}' \
+            -e VERSION="$CORE_BUILD_VERSION" \
             ${{ matrix.container }} \
             sh -eus <<'EOF'
           apk update
@@ -191,8 +197,9 @@ jobs:
           export PATH=$PATH:/usr/local/go/bin
           git config --global --add safe.directory /src
 
-          LIBPCAP_VERSION=1.10.5
+          LIBPCAP_VERSION=1.10.6
           wget -q https://www.tcpdump.org/release/libpcap-${LIBPCAP_VERSION}.tar.gz
+          printf '%s  %s\n' '872dd11337fe1ab02ad9d4fee047c9da244d695c6ddf34e2ebb733efd4ed8aa9' "libpcap-${LIBPCAP_VERSION}.tar.gz" | sha256sum -c -
           tar -xzf libpcap-${LIBPCAP_VERSION}.tar.gz
           cd libpcap-${LIBPCAP_VERSION}
           [ -n "$HOST_TRIPLE" ] && HOST_FLAG="--host=$HOST_TRIPLE" || HOST_FLAG=""
@@ -240,7 +247,7 @@ jobs:
           EOF
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: paqet-linux-${{ matrix.filename }}
           path: |
@@ -249,7 +256,7 @@ jobs:
           retention-days: 14
 
       - name: Upload V4 controller and agent
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wildcontrol-linux-${{ matrix.filename }}
           path: |
@@ -272,8 +279,10 @@ jobs:
             rust_target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: core/go.mod
           cache-dependency-path: core/go.sum
@@ -305,13 +314,13 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           case "$ARCH" in
-            amd64) checksum=9d07211ea4cbdd2a7f1a98d876c3381d6c9bf49e255a996d40997079a140eaea ;;
-            arm64) checksum=47ba92b0cca4582d72246e65a6212fea6d49d310f1a5fa96d0f688f58828b13a ;;
+            amd64) checksum=6840e4755ce935ff4dc5fef3b623839807c6ab6e215c55ebc7e64650a74a19bf ;;
+            arm64) checksum=790ff26eae15c66bedb57b35d440339799d9ebb9b5ea1e79e676693c9780b823 ;;
             *) exit 2 ;;
           esac
-          previous="$RUNNER_TEMP/wildpaqet-rc21-$ARCH.tar.gz"
+          previous="$RUNNER_TEMP/wildpaqet-rc22-$ARCH.tar.gz"
           curl --fail --silent --show-error --location --retry 3 --max-time 180 \
-            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.21/wildpaqet-v4-linux-$ARCH.tar.gz"
+            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.22/wildpaqet-v4-linux-$ARCH.tar.gz"
           printf '%s  %s\n' "$checksum" "$previous" | sha256sum --check
           sudo unshare --mount --propagation private bash .github/tests/v4-fresh-agent-install.sh \
             "dist-v4/wildpaqet-v4-linux-$ARCH.tar.gz" "$previous"
@@ -352,7 +361,7 @@ jobs:
           cmp wildpaqet-v4/bin/SHA256SUMS public-check/wildpaqet-v4/bin/SHA256SUMS
       - name: Upload public deployment bundle
         if: startsWith(github.ref, 'refs/tags/core-v4') || (github.event_name == 'workflow_dispatch' && inputs.deployment_bundle)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wildpaqet-v4-linux-${{ matrix.arch }}
           path: |
@@ -367,10 +376,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: startsWith(github.ref, 'refs/tags/core-v4')
+        with:
+          persist-credentials: false
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: ./dist
           pattern: paqet-*
@@ -378,7 +389,7 @@ jobs:
 
       - name: Download V4 management binaries
         if: startsWith(github.ref, 'refs/tags/core-v4')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: ./dist
           pattern: wildcontrol-linux-*
@@ -386,7 +397,7 @@ jobs:
 
       - name: Download V4 deployment bundles
         if: startsWith(github.ref, 'refs/tags/core-v4')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: ./dist
           pattern: wildpaqet-v4-linux-*
@@ -404,8 +415,24 @@ jobs:
           sha256sum wildpaqet-v4-setup.tar.gz > wildpaqet-v4-setup.tar.gz.sha256
           sha256sum --check wildpaqet-v4-setup.tar.gz.sha256
 
+      - name: Verify release assets for both architectures
+        working-directory: dist
+        run: |
+          for arch in amd64 arm64; do
+            core="paqet-linux-$arch-$GITHUB_REF_NAME.tar.gz"
+            hash=$(cat "$core.sha256")
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$hash" "$core" | sha256sum --check --strict
+            if [[ "$GITHUB_REF_NAME" == core-v4* ]]; then
+              sha256sum --check --strict "wildcontrol-linux-$arch.sha256" "wildpaqet-v4-linux-$arch.tar.gz.sha256"
+            fi
+          done
+          if [[ "$GITHUB_REF_NAME" == core-v4* ]]; then
+            sha256sum --check --strict easy-install-v4.sh.sha256 uninstall-v4.sh.sha256 wildpaqet-v4-setup.tar.gz.sha256
+          fi
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           generate_release_notes: true

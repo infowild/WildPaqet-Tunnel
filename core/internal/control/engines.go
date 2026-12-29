@@ -3,12 +3,14 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +19,8 @@ import (
 )
 
 type Engine string
+
+var errStaleNativeTelemetry = errors.New("stale native telemetry")
 
 const (
 	WildPaqet Engine = "wildpaqet"
@@ -91,13 +95,24 @@ func (i Instance) Observe(ctx context.Context) InstanceStatus {
 			s.State = "inactive"
 		} else if string(out) == "failed\n" {
 			s.State = "failed"
+			s.Error = "engine service failed"
+			if detail := systemdFailureDetails(ctx, i.Unit); detail != "" {
+				s.Error += ": " + detail
+			}
 		}
 	}
 	if i.StatusEndpoint != "" {
 		telemetry, err := i.nativeStatus(ctx)
-		if err != nil {
+		if err != nil && s.Error == "" && s.State != "inactive" {
 			s.Error = "native telemetry unavailable"
-		} else {
+			if os.IsNotExist(err) {
+				s.Error = "native telemetry file is missing"
+			} else if os.IsPermission(err) {
+				s.Error = "permission denied reading native telemetry"
+			} else if errors.Is(err, errStaleNativeTelemetry) {
+				s.Error = err.Error()
+			}
+		} else if err == nil {
 			s.Telemetry = telemetry
 		}
 	}
@@ -135,7 +150,7 @@ func (i Instance) nativeStatus(ctx context.Context) (*Telemetry, error) {
 			return nil, err
 		}
 		if time.Since(info.ModTime()) > 10*time.Second {
-			return nil, fmt.Errorf("stale native telemetry")
+			return nil, errStaleNativeTelemetry
 		}
 		f, err := os.Open(i.StatusEndpoint)
 		if err != nil {
@@ -332,5 +347,31 @@ func (i Instance) Act(ctx context.Context, action string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "systemctl", action, "--", i.Unit).Run()
+	if err := exec.CommandContext(ctx, "systemctl", action, "--", i.Unit).Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("systemctl %s %s: %w", action, i.Unit, ctx.Err())
+		}
+		if detail := systemdFailureDetails(ctx, i.Unit); detail != "" {
+			return fmt.Errorf("systemctl %s %s: %w (%s)", action, i.Unit, err, detail)
+		}
+		return fmt.Errorf("systemctl %s %s: %w", action, i.Unit, err)
+	}
+	return nil
+}
+
+func systemdFailureDetails(ctx context.Context, unit string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "show", "--property=ActiveState,Result,ExecMainStatus", "--", unit).Output()
+	if err != nil {
+		return ""
+	}
+	var details []string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if ok && value != "" && len(value) <= 32 && (key == "ActiveState" || key == "Result" || key == "ExecMainStatus") {
+			details = append(details, line)
+		}
+	}
+	return strings.Join(details, ", ")
 }

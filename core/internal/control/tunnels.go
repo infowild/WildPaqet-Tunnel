@@ -66,9 +66,16 @@ func (c *Controller) createTunnel(w http.ResponseWriter, r *http.Request) {
 // The caller holds the controller lock and reserves the result before another
 // pair is planned, so a service batch can commit all its work atomically.
 func (c *Controller) planTunnel(req TunnelRequest) (Tunnel, Job, int, error) {
+	return c.planTunnelWithPorts(req, nil)
+}
+
+func (c *Controller) planTunnelWithPorts(req TunnelRequest, used map[string]map[int]bool) (Tunnel, Job, int, error) {
 	if req.AutoSetup {
 		var err error
-		req, err = c.managedTunnelRequest(req)
+		if used == nil {
+			used = c.reservedPorts()
+		}
+		req, err = c.managedTunnelRequestWithPorts(req, used)
 		if err != nil {
 			return Tunnel{}, Job{}, 400, err
 		}
@@ -504,7 +511,7 @@ func (c *Controller) advanceTunnel(completed Job) error {
 			t.EntryDeployment = nil
 		} else {
 			t.State = "rolling_back_exit"
-			t.Error = "exit deployment failed"
+			t.Error = operationFailure("exit deployment failed", completed)
 			next, err = c.newJob(t.Exit, t.ID, "remove", t.ID, nil)
 		}
 	case "deploying_entry":
@@ -513,7 +520,7 @@ func (c *Controller) advanceTunnel(completed Job) error {
 			t.State = "verifying"
 		} else {
 			t.State = "rolling_back_entry"
-			t.Error = "entry deployment failed"
+			t.Error = operationFailure("entry deployment failed", completed)
 			next, err = c.newJob(t.Entry, t.ID, "remove", t.ID, nil)
 		}
 	case "verifying":
@@ -528,7 +535,7 @@ func (c *Controller) advanceTunnel(completed Job) error {
 			}
 		} else {
 			t.State = "rolling_back_entry"
-			t.Error = "end-to-end verification failed"
+			t.Error = operationFailure("end-to-end verification failed", completed)
 			next, err = c.newJob(t.Entry, t.ID, "remove", t.ID, nil)
 		}
 	case "attaching_trial":
@@ -538,18 +545,18 @@ func (c *Controller) advanceTunnel(completed Job) error {
 			t.TrialSpec = nil
 		} else {
 			t.State = "rolling_back_entry"
-			t.Error = "pool trial route attachment failed"
+			t.Error = operationFailure("pool trial route attachment failed", completed)
 			next, err = c.newJob(t.Entry, t.ID, "remove", t.ID, nil)
 		}
 	case "rolling_back_entry":
 		if completed.State != "succeeded" {
-			t.Error += "; entry cleanup failed"
+			t.Error += "; " + operationFailure("entry cleanup failed", completed)
 		}
 		t.State = "rolling_back_exit"
 		next, err = c.newJob(t.Exit, t.ID, "remove", t.ID, nil)
 	case "rolling_back_exit":
 		if completed.State != "succeeded" {
-			t.Error += "; exit cleanup failed"
+			t.Error += "; " + operationFailure("exit cleanup failed", completed)
 		}
 		t.State = "failed"
 		t.CurrentJob = ""
@@ -560,7 +567,7 @@ func (c *Controller) advanceTunnel(completed Job) error {
 			next, err = c.newJob(t.Entry, t.ID, "start", t.ID, nil)
 		} else {
 			t.State = "stopping_exit"
-			t.Error = "exit start failed"
+			t.Error = operationFailure("exit start failed", completed)
 			next, err = c.newJob(t.Exit, t.ID, "stop", t.ID, nil)
 		}
 	case "starting_entry":
@@ -569,7 +576,7 @@ func (c *Controller) advanceTunnel(completed Job) error {
 			next, err = c.newJob(t.Entry, t.ID, "probe", t.ID, nil)
 		} else {
 			t.State = "stopping_entry"
-			t.Error = "entry start failed"
+			t.Error = operationFailure("entry start failed", completed)
 			next, err = c.newJob(t.Entry, t.ID, "stop", t.ID, nil)
 		}
 	case "reverifying":
@@ -578,18 +585,18 @@ func (c *Controller) advanceTunnel(completed Job) error {
 			t.CurrentJob = ""
 		} else {
 			t.State = "stopping_entry"
-			t.Error = "verification after start failed"
+			t.Error = operationFailure("verification after start failed", completed)
 			next, err = c.newJob(t.Entry, t.ID, "stop", t.ID, nil)
 		}
 	case "stopping_entry":
 		if completed.State != "succeeded" {
-			t.Error += "; entry stop failed"
+			t.Error += "; " + operationFailure("entry stop failed", completed)
 		}
 		t.State = "stopping_exit"
 		next, err = c.newJob(t.Exit, t.ID, "stop", t.ID, nil)
 	case "stopping_exit":
 		if completed.State != "succeeded" {
-			t.Error += "; exit stop failed"
+			t.Error += "; " + operationFailure("exit stop failed", completed)
 		}
 		t.State = "stopped"
 		if t.Error != "" {
@@ -598,13 +605,13 @@ func (c *Controller) advanceTunnel(completed Job) error {
 		t.CurrentJob = ""
 	case "removing_entry":
 		if completed.State != "succeeded" {
-			t.Error += "; entry removal failed"
+			t.Error += "; " + operationFailure("entry removal failed", completed)
 		}
 		t.State = "removing_exit"
 		next, err = c.newJob(t.Exit, t.ID, "remove", t.ID, nil)
 	case "removing_exit":
 		if completed.State != "succeeded" {
-			t.Error += "; exit removal failed"
+			t.Error += "; " + operationFailure("exit removal failed", completed)
 		}
 		t.State = "removed"
 		if t.Error != "" {
