@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // NodeProfile is provided by the fleet installer and remains server-side. The
@@ -45,7 +46,7 @@ func validProfile(p NodeProfile) bool {
 // caller holds the controller lock, so pending deployments and reservations
 // are visible to simultaneous requests, including shared-controller replicas.
 func (c *Controller) managedTunnelRequest(r TunnelRequest, previous ...*TunnelRequest) (TunnelRequest, error) {
-	return c.managedTunnelRequestWithPorts(r, c.reservedPorts(), previous...)
+	return c.managedTunnelRequestWithPorts(r, c.reservedAndBoundPorts(), previous...)
 }
 
 func (c *Controller) managedTunnelRequestWithPorts(r TunnelRequest, used map[string]map[int]bool, previous ...*TunnelRequest) (TunnelRequest, error) {
@@ -173,6 +174,9 @@ func (c *Controller) managedTunnelRequestWithPorts(r TunnelRequest, used map[str
 		return r, fmt.Errorf("select an engine/carrier supporting custom verified certificates")
 	}
 	if usesCertificate {
+		if r.TLSMode == "custom" && r.DialHost == "" {
+			return r, fmt.Errorf("enter the listening server address or DNS name for the custom TLS certificate")
+		}
 		listenerHost := r.ExitHost
 		certProfile := exit
 		if r.reverse() {
@@ -207,6 +211,28 @@ func (c *Controller) managedTunnelRequestWithPorts(r TunnelRequest, used map[str
 		r.Certificate, r.KeyFile, r.CAFile = "", "", ""
 	}
 	return r, nil
+}
+
+func validateCustomTLSAddresses(mode string, addresses map[string]string, entry string, exits []string, reverse bool) error {
+	if mode != "custom" {
+		if len(addresses) != 0 {
+			return fmt.Errorf("custom TLS addresses require custom certificate mode")
+		}
+		return nil
+	}
+	listeners := exits
+	if reverse {
+		listeners = []string{entry}
+	}
+	for _, node := range listeners {
+		if !profileHost.MatchString(addresses[node]) {
+			return fmt.Errorf("enter an IPv4 address or DNS name for the custom TLS listener on %s", node)
+		}
+	}
+	if len(addresses) != len(listeners) {
+		return fmt.Errorf("enter custom TLS addresses for the listening servers only")
+	}
+	return nil
 }
 
 func managedTLSPath(value string) bool {
@@ -278,6 +304,22 @@ func (c *Controller) reservedPorts() map[string]map[int]bool {
 	for _, plan := range c.removals {
 		for _, step := range plan.Routes {
 			reserveAddress(step.Node, step.Listen)
+		}
+	}
+	return used
+}
+
+func (c *Controller) reservedAndBoundPorts() map[string]map[int]bool {
+	used := c.reservedPorts()
+	for id, node := range c.nodes {
+		if time.Since(node.LastSeen) >= time.Minute || len(node.BoundPorts) == 0 {
+			continue
+		}
+		if used[id] == nil {
+			used[id] = make(map[int]bool)
+		}
+		for _, port := range node.BoundPorts {
+			used[id][int(port)] = true
 		}
 	}
 	return used

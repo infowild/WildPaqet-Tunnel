@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 let token = "", generation = 0, connected = false, refreshTask = null;
 let tunnelInventory = [];
 let availableNodes = [];
+let backupServices = [];
 let removalPlans = [];
 let standbyDraft = null, standbyCutoverID = "", standbyCutoverRoutes = "";
 let metricRevision = 0, metricSamples = [], metricChartFrame = "", rankingRevision = 0;
@@ -24,7 +25,7 @@ const pages = {
   failover: ["Failover & HA", "Review route health and configure redundant entry servers."],
   monitoring: ["Monitoring", "Inspect engine traffic, test instances and compare measured paths."],
   operations: ["Operations", "Track deployment, testing and diagnostic results."],
-  settings: ["Settings", "Manage the panel display and refresh preferences."]
+  settings: ["Settings", "Manage panel preferences, Telegram monitoring and backups."]
 };
 function notice(message, kind = "info", source = "") {
   $("notice").textContent = message;
@@ -73,7 +74,10 @@ function showPage(page, focus = false) {
     if (changed && connected) refreshMetrics();
   }
   if (page === "servers" && connected) refreshInstaller();
-  if (page === "settings" && connected) refreshUpdates();
+  if (page === "settings" && connected) {
+    refreshUpdates();
+    refreshTelegram();
+  }
   if (changed && page === "operations" && connected) refreshOperationDetails();
 }
 function navigate(page, focus = true) {
@@ -350,8 +354,9 @@ function syncChoiceList(select) {
       checkbox.type = "checkbox"; checkbox.value = option.value;
       checkbox.addEventListener("change", () => {
         const selected = [...select.options].find(item => item.value === checkbox.value);
-        if (checkbox.checked && ["service-exits", "route-candidates"].includes(select.id) && select.selectedOptions.length >= 8) {
-          checkbox.checked = false; formFeedback(select.form, "Select no more than eight candidates.", "error"); return;
+        const limit = {"service-exits": 8, "route-candidates": 16}[select.id];
+        if (checkbox.checked && select.selectedOptions.length >= limit) {
+          checkbox.checked = false; formFeedback(select.form, `Select no more than ${limit} candidates.`, "error"); return;
         }
         if (selected) selected.selected = checkbox.checked;
         formFeedback(select.form, "");
@@ -395,7 +400,7 @@ function finishProgress() {
   progressDelay = null;
   $("top-progress").removeAttribute("data-busy");
 }
-async function api(path, credential, payload, foreground = Boolean(payload)) {
+async function api(path, credential, payload, foreground = Boolean(payload), download = false) {
   const current = generation;
   const request = {};
   if (foreground) {
@@ -407,10 +412,12 @@ async function api(path, credential, payload, foreground = Boolean(payload)) {
     }
   }
   try {
+    const multipart = payload instanceof FormData;
     const response = await fetch(path, {
       method: payload ? "POST" : "GET",
-      headers: { "Authorization": "Bearer " + credential, "Content-Type": "application/json" },
-      body: payload ? JSON.stringify(payload) : undefined,
+      headers: multipart ? { "Authorization": "Bearer " + credential } :
+        { "Authorization": "Bearer " + credential, "Content-Type": "application/json" },
+      body: multipart ? payload : payload ? JSON.stringify(payload) : undefined,
       cache: "no-store", redirect: "error",
       signal: payload ? undefined : AbortSignal.timeout(20000)
     });
@@ -423,6 +430,10 @@ async function api(path, credential, payload, foreground = Boolean(payload)) {
       const version = response.headers.get("X-WildControl-Version") || "Unavailable";
       updatePanelText($("panel-version"), "WildControl " + version);
       updatePanelText($("settings-version"), version);
+    }
+    if (download) {
+      const filename = response.headers.get("Content-Disposition")?.match(/filename=(wildpaqet-\d{8}T\d{6}Z\.wpaqbackup)$/)?.[1];
+      return {file: await response.blob(), filename: filename || "wildpaqet.wpaqbackup"};
     }
     return await response.json();
   } catch (error) {
@@ -488,6 +499,105 @@ async function submitMutation(form, path, payload, message, onSuccess = () => {}
     if (button) button.disabled = false;
   }
 }
+const panelBackupExport = $("panel-backup-export");
+const panelBackupImport = $("panel-backup-import");
+const panelBackupRestore = $("panel-backup-restore");
+let reviewedPanelBackup = null;
+let panelBackupRevision = 0;
+function showPanelBackupReview(review) {
+  reviewedPanelBackup = review;
+  const summary = $("panel-backup-preview");
+  summary.replaceChildren();
+  summary.hidden = !review;
+  panelBackupRestore.disabled = !review || Boolean(review.restore_block);
+  if (!review) return;
+  summary.append(
+    panelElement("p", `Created ${new Date(review.created_at).toLocaleString()} · Controller ${review.controller_version}`),
+    panelElement("p", `${review.nodes} servers · ${review.tunnels} tunnels · ${review.services} services · ${review.entry_groups} entry groups · ${review.jobs} operations`)
+  );
+  if (review.restore_block) summary.append(panelElement("p", review.restore_block, "notice"));
+}
+panelBackupExport.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!token || !connected || panelBackupExport.dataset.submitting) return;
+  const {passphrase, confirmation} = Object.fromEntries(new FormData(panelBackupExport));
+  if (passphrase !== confirmation) {
+    formFeedback(panelBackupExport, "The passphrases do not match.", "error");
+    return;
+  }
+  const current = generation;
+  const button = panelBackupExport.querySelector('button[type="submit"]');
+  panelBackupExport.dataset.submitting = "true";
+  button.disabled = true;
+  formFeedback(panelBackupExport, "Creating encrypted backup…");
+  try {
+    const {file, filename} = await api("/v1/backup/export", token, {passphrase}, true, true);
+    if (generation !== current) return;
+    const url = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    panelBackupExport.reset();
+    formFeedback(panelBackupExport, "Encrypted backup download started.");
+  } catch (error) {
+    if (generation === current) formFeedback(panelBackupExport, error.message, "error");
+  } finally {
+    delete panelBackupExport.dataset.submitting;
+    button.disabled = false;
+  }
+});
+panelBackupImport.addEventListener("input", () => {
+  panelBackupRevision++;
+  showPanelBackupReview(null);
+  formFeedback(panelBackupImport, "");
+});
+async function submitPanelBackup(restore) {
+  if (!token || !connected || panelBackupImport.dataset.submitting || !panelBackupImport.reportValidity()) return;
+  const revision = panelBackupRevision, current = generation;
+  const review = reviewedPanelBackup;
+  if (restore) {
+    if (!review || review.restore_block ||
+        !await confirmAction("Restore this backup into the empty Controller? Its saved enrollments will become active. Keep the original Controller isolated.") ||
+        current !== generation || revision !== panelBackupRevision || panelBackupImport.dataset.submitting) return;
+  }
+  const payload = new FormData(panelBackupImport);
+  if (payload.get("backup").size > 32 * 1024 * 1024) {
+    formFeedback(panelBackupImport, "Select a backup file up to 32 MiB.", "error");
+    return;
+  }
+  if (restore) payload.set("confirmation", review.digest);
+  const previewButton = panelBackupImport.querySelector('button[type="submit"]');
+  panelBackupImport.dataset.submitting = "true";
+  previewButton.disabled = panelBackupRestore.disabled = true;
+  formFeedback(panelBackupImport, restore ? "Restoring panel state…" : "Validating the backup…");
+  try {
+    const result = await api(restore ? "/v1/backup/restore" : "/v1/backup/preview", token, payload);
+    if (current !== generation) return;
+    if (restore) {
+      panelBackupImport.reset();
+      showPanelBackupReview(null);
+      formFeedback(panelBackupImport, "Panel state restored. Reconnect the Agents to refresh live status.");
+      await refresh(true);
+    } else if (revision === panelBackupRevision) {
+      showPanelBackupReview(result);
+      formFeedback(panelBackupImport, "Backup validated.");
+    }
+  } catch (error) {
+    if (current === generation && (restore || revision === panelBackupRevision)) {
+      showPanelBackupReview(null);
+      formFeedback(panelBackupImport, error.message, "error");
+    }
+  } finally {
+    delete panelBackupImport.dataset.submitting;
+    previewButton.disabled = false;
+  }
+}
+panelBackupImport.addEventListener("submit", event => { event.preventDefault(); submitPanelBackup(false); });
+panelBackupRestore.addEventListener("click", () => submitPanelBackup(true));
 const engineNames = {wildpaqet: "WildPaqet", wildguard: "WildGuard", wildspeed: "WildSpeed", wildback: "WildBack"};
 const formatProbeSpeed = value => Number.isFinite(value) ? (value / 8).toFixed(2) + " MB/s" : "—";
 const poolLabel = engine => engine === "wildback" ? "native pool connections" : "healthy lanes";
@@ -840,6 +950,50 @@ $("clear-operation-history").addEventListener("click", async event => {
   }
 });
 
+const pendingAutoFailover = new Set();
+function autoFailoverCheckbox(controls, label, path, enabled, applied, blocked, error) {
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = enabled;
+  input.disabled = blocked || pendingAutoFailover.has(path);
+  const field = panelElement("label", "", "check");
+  field.append(input, document.createTextNode(label + (enabled !== applied ? error ? " (not applied)" : " (awaiting Agent)" : "")));
+  if (enabled !== applied && error) field.title = error;
+  controls.append(field);
+  const submit = async desired => {
+    if (!connected || pendingAutoFailover.has(path)) return;
+    const current = generation;
+    pendingAutoFailover.add(path);
+    input.disabled = true;
+    try {
+      await api(path, token, {enabled: desired});
+      if (current === generation) notice("Automatic failover update queued for the Entry Agent.");
+    } catch (error) {
+      if (current === generation) {
+        input.checked = enabled;
+        notice(error.message, "error");
+      }
+    } finally {
+      pendingAutoFailover.delete(path);
+      input.disabled = blocked;
+      if (current === generation) await refresh(true);
+    }
+  };
+  input.addEventListener("change", () => submit(input.checked));
+  if (enabled !== applied && error && !blocked) actionButton(controls, "Retry failover setting", () => submit(enabled));
+}
+function serverAutoFailoverCheckbox(controls, plan, node, jobs, label) {
+  const enabled = plan.ports.every(mapping => !mapping.route.entry_standby_disabled);
+  const applied = plan.ports.every(mapping => {
+    const spec = node?.routes?.find(route => route.id === mapping.route.id)?.spec;
+    return spec && !spec.entry_standby_disabled;
+  });
+  const blocked = !node?.online || !node.route_automation || plan.ports.some(mapping =>
+    !node.routes?.some(route => route.id === mapping.route.id && route.spec) ||
+    mapping.state === "provisioning" || pendingRouteOperation(jobs, plan.entry, mapping.route.id));
+  const failed = jobs.find(job => job.state === "failed" && plan.ports.some(mapping => mapping.route_job === job.id));
+  autoFailoverCheckbox(controls, label, `/v1/standby/${encodeURIComponent(plan.id)}/auto-failover`, enabled, applied, blocked, failed?.error);
+}
 function render(nodes, jobs, tunnels, groups, services, removals) {
   const focus = currentRowFocus();
   availableNodes = nodes;
@@ -855,6 +1009,9 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   for (const node of nodes) {
     const resourceRow=tableRow(resources, node.id),resource=node.online?node.resources:null;cell(resourceRow,node.display_name?`${node.display_name} (${node.id})`:node.id);cell(resourceRow,node.tunnel_host||"—");cell(resourceRow,node.online?"online":"offline",node.online?"online":"muted");cell(resourceRow,node.core_version||"—");cell(resourceRow,resource?.cpu_percent!=null?`${resource.cpu_percent.toFixed(1)}%`:"—");cell(resourceRow,resource?.memory_total?`${(100*(1-resource.memory_available/resource.memory_total)).toFixed(1)}%`:"—");cell(resourceRow,resource?resource.load_1.toFixed(2):"—");cell(resourceRow,node.last_seen&&new Date(node.last_seen).getFullYear()>2000?new Date(node.last_seen).toLocaleTimeString():"—");const controls=resourceRow.insertCell();controls.className="actions";if(node.tunnel_host&&node.online)actionButton(controls,"Edit",()=>editServer(node));actionButton(controls,"Delete server",()=>removeManagedServer(node.id),true);if(node.panel_enrolled)actionButton(controls,"Emergency revoke",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`,{},`Revoke ${node.id} management credentials? Existing engines may continue running.`),true);
     actionButton(controls, "Retry connection", () => reconnectServer(node.id));
+    for (const plan of services) {
+      if (plan.primary && plan.entry === node.id) serverAutoFailoverCheckbox(controls, plan, node, jobs, `Auto failover · ${plan.id}`);
+    }
     if (!node.instances?.length) {
       const row = tableRow(inventory, node.id, null); cell(row, node.id, node.online ? "online" : "muted"); cell(row, node.online ? "No instances" : "Offline").colSpan = 8;
     }
@@ -888,11 +1045,24 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   if (!nodes.length) emptyRow(inventory, 9, "No nodes enrolled.");
   if (!nodes.length) emptyRow(resources, 9, "No servers enrolled.");
   tunnelInventory=tunnels;
-  const rows=tableRows();for(const t of tunnels){const row=tableRow(rows, t.id);for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.settings?.direction||(t.engine==="wildback"?"reverse":"direct"),t.settings?.tunnel_port||"—",t.forward,t.deleting?"Deleting":t.state,t.error||"—"])cell(row,value);
+  const standbyPaths = new Map(services.flatMap(service => service.ports.flatMap(mapping =>
+    mapping.route.candidates.filter(candidate => candidate.standby).map(candidate => [candidate.instance, {mapping, candidate}]))));
+  const rows=tableRows();for(const t of tunnels){const row=tableRow(rows, t.id);for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.settings?.direction||(t.engine==="wildback"?"reverse":"direct"),t.settings?.tunnel_port||"—",t.forward,t.deleting?"Deleting":standbyPaths.has(t.id)?`Standby · ${t.state}`:t.state,t.error||"—"])cell(row,value);
     const total = trafficLedger.get(t.entry)?.instances.get(t.id);
     cell(row, total ? `TX ${formatBytes(total.tx)} · RX ${formatBytes(total.rx)}` : "—");
     const actions=row.insertCell();actions.className="actions";
     if(t.deleting){actionButton(actions,"View deletion",()=>navigate("operations"));continue;}
+    const standby = standbyPaths.get(t.id);
+    if (standby) {
+      const entry = nodes.find(node => node.id === t.entry);
+      const spec = entry?.routes?.find(route => route.id === standby.mapping.route.id)?.spec;
+      const current = spec?.candidates?.find(candidate => candidate.instance === t.id);
+      const blocked = !entry?.online || !entry.route_automation || !spec || standby.mapping.state === "provisioning" ||
+        Boolean(pendingRouteOperation(jobs, t.entry, standby.mapping.route.id));
+      const failed = jobs.find(job => job.id === standby.mapping.route_job && job.state === "failed");
+      autoFailoverCheckbox(actions, "Automatic failover", `/v1/tunnels/${encodeURIComponent(t.id)}/auto-failover`,
+        !standby.candidate.standby_disabled, Boolean(current && !current.standby_disabled), blocked, failed?.error);
+    }
     if (canRetryTunnel(t)) actionButton(actions, "Retry tunnel", () =>
       perform(`/v1/tunnels/${encodeURIComponent(t.id)}/retry`, {}, `Retry the failed operation on ${t.id}?`));
     else if (t.state === "active" && !t.current_job) {
@@ -930,6 +1100,7 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   updateRouteCandidates();
   renderEntryGroups(nodes, groups);
   renderServices(services, nodes, jobs, tunnels);
+  setBackupServices(services);
   renderStandbyPlans(services, nodes, tunnels, jobs);
   renderRemovals(removals);
   for (const job of jobs) {
@@ -1002,7 +1173,10 @@ async function refresh(force = false, foreground = false) {
       if (!wasConnected) renderArchivedTraffic(nodes);
       if (generation !== current) return;
       if (activePage === "servers") refreshInstaller();
-      if (activePage === "settings") refreshUpdates();
+      if (activePage === "settings") {
+        refreshUpdates();
+        refreshTelegram();
+      }
       if (activePage === "operations") refreshOperationDetails();
       if(!wasConnected)$("page-title").focus({preventScroll:true});
       if (activePage === "monitoring") await refreshMetrics();
@@ -1030,6 +1204,17 @@ $("login").addEventListener("submit", async event => {
 });
 function disconnect(message = true) {
   generation++; rankingRevision++; token = ""; connected = false; refreshTask = null; tunnelInventory = []; availableNodes = []; removalPlans=[];
+  setBackupServices([]);
+  panelBackupRevision++;
+  panelBackupExport.reset();
+  panelBackupImport.reset();
+  showPanelBackupReview(null);
+  formFeedback(panelBackupExport, "");
+  formFeedback(panelBackupImport, "");
+  telegramRevision++;
+  $("telegram-form").reset();
+  renderTelegram(null);
+  formFeedback($("telegram-form"), "");
   operationIssues = []; installerIssues = []; updaterIssue = null; connectionIssue = null; incidentPoll = null;
   $("incident-status").textContent = "";
   $("operation-issues").replaceChildren();
@@ -1167,6 +1352,9 @@ function updateQuickTLS() {
   $("quick-cert-mode-label").hidden = !certificates;
   form.elements.tls_mode.disabled = !certificates;
   const custom = certificates && form.elements.tls_mode.value === "custom";
+  form.elements.dial_host.required = custom;
+  $("quick-dial-label").textContent = custom ? "Listening address or DNS for the custom TLS certificate" : "Listening server address or DNS (optional)";
+  form.elements.dial_host.placeholder = custom ? "tunnel.example.com" : "Use installed server address";
   const fleetTLS = engine === "wildpaqet" && certificates && !custom;
   const reverse = direction.value === "reverse";
   const peer = availableNodes.find(node => node.id === (reverse ? form.elements.entry.value : form.elements.exit.value));
@@ -1174,7 +1362,13 @@ function updateQuickTLS() {
   form.elements.server_name.readOnly = fleetTLS;
   if (fleetTLS) {
     form.elements.server_name.value = certHost;
+    form.elements.server_name.dataset.fleetName = certHost;
     form.elements.server_name.disabled = true;
+  } else if (Object.hasOwn(form.elements.server_name.dataset, "fleetName")) {
+    if (form.elements.server_name.value === form.elements.server_name.dataset.fleetName) {
+      form.elements.server_name.value = "";
+    }
+    delete form.elements.server_name.dataset.fleetName;
   }
   $("quick-custom-tls").hidden = !custom;
   for (const key of ["certificate","key_file","ca_file"]) form.elements[key].disabled = !custom;
@@ -1219,6 +1413,7 @@ function editQuickTunnel(tunnel, route = "", inPlace = false) {
   form.closest("details").open = true;
   form.elements.engine.value = tunnel.engine;
   updateQuickCarriers();
+  delete form.elements.server_name.dataset.fleetName;
   for (const [key, value] of Object.entries(tunnel.settings)) if (form.elements[key] && key !== "engine") form.elements[key].value = value ?? "";
   setQuickEditMode(form, inPlace ? tunnel.id : "");
   form.elements.id.value = inPlace ? tunnel.id : tunnel.id.slice(0, 60) + "-r";
@@ -1267,20 +1462,60 @@ function updateServiceProtocols() {
     for (const option of protocol.options) option.disabled = back && (option.value === "udp" || (option.value === "both" && $("service-carrier").value !== "tcp"));
     if (protocol.selectedOptions[0]?.disabled) protocol.value = "tcp";
   }
-  const form = $("service-form"), engine = form.elements.engine.value, carrier = form.elements.carrier.value;
+  updateServiceTransport($("service-form"), "service");
+}
+function updateServiceTransport(form, prefix) {
+  const engine = form.elements.engine.value, carrier = form.elements.carrier.value;
   const security = carrierSecurity(engine, carrier);
-  $("service-security").textContent = security;
-  $("service-security").hidden = !security;
+  $(`${prefix}-security`).textContent = security;
+  $(`${prefix}-security`).hidden = !security;
   const certificates = (engine === "wildpaqet" && ["h2","direct"].includes(carrier)) || (engine === "wildback" && ["wss","wssmux"].includes(carrier));
-  $("service-direction-label").hidden = false;
+  $(`${prefix}-direction-label`).hidden = false;
   form.elements.direction.disabled = false;
-  $("service-tls").hidden = !certificates;
+  $(`${prefix}-tls`).hidden = !certificates;
   form.elements.tls_mode.disabled = !certificates;
   const custom = certificates && form.elements.tls_mode.value === "custom";
-  $("service-custom-tls").hidden = !custom;
+  $(`${prefix}-custom-tls`).hidden = !custom;
   for (const field of ["certificate","key_file","ca_file"]) form.elements[field].disabled = !custom;
   form.elements.certificate.required = custom;
   form.elements.key_file.required = custom;
+  syncCustomTLSAddresses(form, prefix, custom);
+}
+function syncCustomTLSAddresses(form, prefix, required) {
+  const fields = $(`${prefix}-tls-addresses`);
+  let entry, exits;
+  if (prefix === "service") {
+    entry = form.elements.entry.value;
+    exits = [...form.elements.exits.selectedOptions].map(option => option.value);
+  } else {
+    const service = backupServices.find(item => item.id === form.elements.service.value);
+    entry = service?.entry;
+    exits = form.elements.exit.value ? [form.elements.exit.value] : service?.exits || [];
+  }
+  const listeners = form.elements.direction.value === "reverse" ? [entry].filter(Boolean) : exits;
+  const existing = new Map([...fields.children].map(label => [label.dataset.node, label]));
+  for (const label of existing.values()) if (!listeners.includes(label.dataset.node)) label.remove();
+  for (const node of listeners) {
+    let label = existing.get(node);
+    if (!label) {
+      label = document.createElement("label");
+      label.dataset.node = node;
+      label.textContent = `TLS address or DNS for ${node}`;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.maxLength = 253;
+      input.placeholder = "tunnel.example.com";
+      label.append(input);
+      fields.append(label);
+    }
+    label.lastElementChild.disabled = !required;
+    label.lastElementChild.required = required;
+  }
+}
+function customTLSAddresses(prefix) {
+  return Object.fromEntries([...$(`${prefix}-tls-addresses`).children]
+    .filter(label => !label.lastElementChild.disabled)
+    .map(label => [label.dataset.node, label.lastElementChild.value.trim()]));
 }
 function updateServiceCarriers() {
   const engine = $("service-engine").value;
@@ -1316,17 +1551,20 @@ function resetServiceForm() {
 function updateServiceExits() {
   const entry = $("service-entry").value;
   replaceOptions($("service-exits"), availableNodes.filter(n => n.online && n.engines?.length && n.tunnel_host && n.probe_configured && n.id !== entry).map(n => [n.id, `${n.id} · ${n.tunnel_host}`]));
+  updateServiceProtocols();
 }
 $("service-engine").addEventListener("change", updateServiceCarriers);
 $("service-carrier").addEventListener("change", updateServiceProtocols);
 $("service-cert-mode").addEventListener("change", updateServiceProtocols);
 $("service-entry").addEventListener("change", updateServiceExits);
+for (const id of ["service-exits", "service-direction"]) $(id).addEventListener("change", updateServiceProtocols);
 $("add-service-port").addEventListener("click", addServicePort);
 resetServiceForm();
 $("service-form").addEventListener("submit", async event => {
   event.preventDefault(); if (!token || !connected) return;
   const form = new FormData(event.target), payload = Object.fromEntries(form);
   payload.exits = form.getAll("exits");
+  if (payload.tls_mode === "custom") payload.tls_addresses = customTLSAddresses("service");
   payload.mappings = [...$("service-mappings").children].map(row => ({port:Number(row.querySelector('[name="port"]').value),target:row.querySelector('[name="target"]').value,protocol:row.querySelector('[name="protocol"]').value}));
   for (const key of ["port","target","protocol"]) delete payload[key];
   payload.pool = Number(payload.pool); payload.tunnel_port = Number(payload.tunnel_port);
@@ -1335,6 +1573,54 @@ $("service-form").addEventListener("submit", async event => {
   if (new Set(payload.mappings.map(mapping => mapping.port)).size !== payload.mappings.length) { formFeedback(event.target, "Each public listener must use a different port.", "error"); return; }
   await submitMutation(event.target, "/v1/services", payload, "Service deployment queued. Verified paths will be published for each port.", resetServiceForm);
 });
+const backupForm = $("backup-tunnel-form");
+function setBackupServices(services) {
+  backupServices = services.filter(service => !service.primary);
+  replaceOptions(backupForm.elements.service, [["", "Select a service"], ...backupServices.map(service => [service.id, `${service.id} · ${service.entry}`])]);
+  updateBackupService();
+}
+function updateBackupService() {
+  const service = backupServices.find(item => item.id === backupForm.elements.service.value);
+  replaceOptions(backupForm.elements.port, [["", "All public ports"], ...(service?.ports || []).map(mapping => [mapping.route.listen.split(":").at(-1), `${mapping.route.listen} · ${mapping.route.protocol}`])]);
+  replaceOptions(backupForm.elements.exit, [["", "All service exits"], ...(service?.exits || []).map(exit => [exit, exit])]);
+  updateServiceTransport(backupForm, "backup");
+}
+function updateBackupCarriers() {
+  const {engine, direction, carrier, pool} = backupForm.elements;
+  direction.value = engine.value === "wildback" ? "reverse" : "direct";
+  carrier.replaceChildren(...carrierOptions(engine.value));
+  pool.max = engine.value === "wildguard" ? 16 : 256;
+  if (Number(pool.value) > Number(pool.max)) pool.value = 2;
+  updateServiceTransport(backupForm, "backup");
+}
+backupForm.elements.service.addEventListener("change", () => {
+  backupForm.elements.port.value = "";
+  backupForm.elements.exit.value = "";
+  updateBackupService();
+});
+backupForm.elements.engine.addEventListener("change", updateBackupCarriers);
+for (const field of ["carrier", "tls_mode", "direction", "exit"]) backupForm.elements[field].addEventListener("change", () => updateServiceTransport(backupForm, "backup"));
+updateBackupCarriers();
+setBackupServices([]);
+backupForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const {service, ...payload} = Object.fromEntries(new FormData(backupForm));
+  payload.port = Number(payload.port);
+  payload.pool = Number(payload.pool);
+  payload.auto_failover = Boolean(payload.auto_failover);
+  if (payload.tls_mode === "custom") payload.tls_addresses = customTLSAddresses("backup");
+  await submitMutation(backupForm, `/v1/services/${encodeURIComponent(service)}/standby-tunnels`, payload,
+    "Standby deployment queued. Verified paths will join the existing listeners.");
+});
+function openServiceBackup(service, port) {
+  navigate("tunnels");
+  $("backup-tunnel-panel").open = true;
+  backupForm.elements.service.value = service;
+  backupForm.elements.exit.value = "";
+  updateBackupService();
+  backupForm.elements.port.value = String(port);
+  backupForm.elements.engine.focus();
+}
 function canRetryTunnel(tunnel) {
   const error = tunnel.error || "";
   const failedStart = /^(exit start failed|entry start failed|verification after start failed)/.test(error);
@@ -1426,7 +1712,8 @@ function renderServices(services, nodes, jobs, tunnels) {
     const locations = row.insertCell();
     const candidates = mapping.route.candidates.map(candidate => byID.get(candidate.instance)).filter(Boolean);
     for (const tunnel of candidates) {
-      const line = document.createElement("div"); line.textContent = `${tunnel.exit} · ${tunnel.engine} · ${tunnel.state}`;
+      const standby = mapping.route.candidates.some(candidate => candidate.instance === tunnel.id && candidate.standby);
+      const line = document.createElement("div"); line.textContent = `${tunnel.exit} · ${tunnel.engine} · ${tunnel.carrier} · ${standby ? "Standby · " : ""}${tunnel.state}`;
       if (tunnel.state === "failed") line.className = "failed";
       locations.append(line);
     }
@@ -1434,7 +1721,12 @@ function renderServices(services, nodes, jobs, tunnels) {
     const route = entry?.routes?.find(r => r.id === mapping.route.id);
     const pending = pendingRouteOperation(jobs, service.entry, mapping.route.id);
     const job = byJob.get(mapping.route_job);
-    if (route) publishedRouteStatus(row, entry, route, pending);
+    if (route) {
+      publishedRouteStatus(row, entry, route, pending);
+      if (mapping.error || job?.state === "failed") {
+        row.lastElementChild.append(panelElement("div", mapping.error || job.error || "Route update failed", "failed"));
+      }
+    }
     else {
       const status = !entry?.online ? "Entry Agent offline" : mapping.error || job?.error ||
         (job?.state === "succeeded" ? "Waiting for route report" : job?.state || mapping.state);
@@ -1449,6 +1741,9 @@ function renderServices(services, nodes, jobs, tunnels) {
       actionButton(controls,mapping.state === "provisioning" ? "Publish available" : "Publish verified",()=>editRoute({...mapping.route,candidates:candidates.filter(t => t.state === "active").map(t => ({instance:t.id}))}));
     }
     const port=Number(mapping.route.listen.split(":").at(-1));
+    if (!service.primary && route?.spec && mapping.state !== "provisioning" && !pending) {
+      actionButton(controls, "Add standby tunnel", () => openServiceBackup(service.id, port));
+    }
     const recovered = route?.spec && candidates.some(t => t.state === "active" &&
       !route.spec.candidates.some(candidate => candidate.instance === t.id));
     if (mapping.state !== "provisioning" && !pending && job?.state !== "pending" &&
@@ -1499,7 +1794,7 @@ function standbyPayload() {
   const fields = new FormData($("standby-form"));
   return {
     primary: fields.get("primary"), standby: fields.get("standby"),
-    routes: fields.getAll("routes").sort()
+    routes: fields.getAll("routes").sort(), auto_failover: fields.has("auto_failover")
   };
 }
 function clearStandbyPreview() {
@@ -1727,6 +2022,7 @@ function renderStandbyPlans(services, nodes, tunnels, jobs) {
       cell(row, `${plan.entry} · ${standbyState}`, standbyReady ? "online" : error ? "failed" : "muted");
       cell(row, mapping.route.candidates.map(candidate => byID.get(candidate.instance)?.exit).filter(Boolean).join(", ") || "—");
       const controls = row.insertCell(); controls.className = "actions";
+      serverAutoFailoverCheckbox(controls, plan, standby, jobs, "Automatic failover");
       if (ready) actionButton(controls, "Configure cutover", () => openStandbyCutover(plan));
       if (error) actionButton(controls, "View service retry", () => navigate("services"));
     }
@@ -1935,6 +2231,99 @@ function displayUpdateJob(job) {
   }
   updateButtons();
 }
+let telegramRevision = 0;
+let telegramLoading = false;
+let telegramChanging = false;
+let telegramPaired = false;
+function renderTelegram(config) {
+  const configured = Boolean(config?.configured);
+  $("telegram-status").textContent = configured
+    ? `@${config.username} · ${config.paired ? "Linked to a private chat" : "Waiting for pairing"}`
+    : "No bot connected.";
+  $("telegram-error").textContent = config?.error || "";
+  $("telegram-error").hidden = !config?.error;
+  $("telegram-controls").hidden = !configured;
+  if (configured) $("telegram-open").href = `https://t.me/${encodeURIComponent(config.username)}`;
+  else $("telegram-open").removeAttribute("href");
+  $("telegram-pairing").hidden = !config?.code;
+  $("telegram-code").textContent = config?.code ? `/link ${config.code}` : "";
+  $("telegram-expiry").textContent = config?.code ? `Expires at ${new Date(config.code_expires).toLocaleTimeString()}.` : "";
+  telegramPaired = Boolean(config?.paired);
+  $("telegram-backup-setting").hidden = !telegramPaired;
+  $("telegram-backup-enabled").checked = Boolean(config?.backup_enabled);
+  $("telegram-backup-enabled").disabled = telegramChanging || !telegramPaired;
+  const schedule = $("telegram-backup-status");
+  schedule.hidden = !config?.backup_enabled;
+  schedule.textContent = config?.backup_enabled
+    ? [config.backup_error,
+        Date.parse(config.backup_last) > 0 ? `Last sent ${new Date(config.backup_last).toLocaleString()}` : "",
+        config.backup_due ? `Next attempt ${new Date(config.backup_due).toLocaleString()}` : ""].filter(Boolean).join(" · ")
+    : "";
+}
+async function refreshTelegram() {
+  if (!connected || telegramLoading || telegramChanging) return;
+  const current = generation, revision = telegramRevision;
+  telegramLoading = true;
+  try {
+    const config = await api("/v1/telegram", token);
+    if (current === generation && revision === telegramRevision) renderTelegram(config);
+  } catch (error) {
+    if (current === generation && revision === telegramRevision) {
+      $("telegram-error").textContent = error.message;
+      $("telegram-error").hidden = false;
+    }
+  } finally {
+    telegramLoading = false;
+  }
+}
+async function changeTelegram(path, payload) {
+  if (!connected || telegramChanging) return;
+  const current = generation, form = $("telegram-form");
+  telegramRevision++;
+  telegramChanging = true;
+  $("telegram-backup-enabled").disabled = true;
+  const buttons = [form.querySelector("button"), $("telegram-pair"), $("telegram-remove")];
+  for (const button of buttons) button.disabled = true;
+  formFeedback(form, "");
+  try {
+    const config = await api(path, token, payload);
+    if (current !== generation) return;
+    form.reset();
+    renderTelegram(config);
+  } catch (error) {
+    if (current === generation) formFeedback(form, error.message, "error");
+  } finally {
+    telegramChanging = false;
+    for (const button of buttons) button.disabled = false;
+    $("telegram-backup-enabled").disabled = !telegramPaired;
+    if (current === generation) refreshTelegram();
+  }
+}
+$("telegram-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const payload = Object.fromEntries(new FormData(event.currentTarget));
+  event.currentTarget.reset();
+  changeTelegram("/v1/telegram", payload);
+});
+$("telegram-pair").addEventListener("click", async () => {
+  const current = generation;
+  if (await confirmAction("Generate a new code? This will unlink the current Telegram chat.") && current === generation) {
+    changeTelegram("/v1/telegram/pair", {});
+  }
+});
+$("telegram-remove").addEventListener("click", async () => {
+  const current = generation;
+  if (await confirmAction("Disconnect this bot and stop Telegram monitoring and alerts?") && current === generation) {
+    changeTelegram("/v1/telegram/remove", {});
+  }
+});
+$("telegram-backup-enabled").addEventListener("change", async event => {
+  const input = event.currentTarget, enabled = input.checked, current = generation;
+  input.checked = !enabled;
+  if (enabled && !await confirmAction("Send the encrypted backup and its passphrase together to the paired private Telegram chat every 24 hours?")) return;
+  if (current === generation) changeTelegram("/v1/telegram/backup", {enabled});
+});
+
 async function refreshUpdates() {
   if (!connected || updatePoll) return;
   const current = generation, request = {};

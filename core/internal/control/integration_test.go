@@ -4,16 +4,275 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type telegramTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport telegramTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
+}
+
+func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	botToken := "123456789:" + strings.Repeat("x", 35)
+	tokens := map[string]string{"entry": strings.Repeat("b", 32)}
+	statePath := filepath.Join(t.TempDir(), "controller.json")
+	c, err := NewPersistentController(admin, tokens, statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type delivery struct {
+		Chat    int64  `json:"chat_id"`
+		Message string `json:"text"`
+	}
+	var sent []delivery
+	var updates []telegramUpdate
+	var duringPoll func()
+	api := telegramAPI{client: &http.Client{Transport: telegramTestTransport(func(r *http.Request) (*http.Response, error) {
+		var result any
+		if r.URL.Host != "api.telegram.org" || !strings.HasPrefix(r.URL.Path, "/bot"+botToken+"/") {
+			t.Fatal("request did not reach the expected test Bot API path")
+		}
+		switch r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:] {
+		case "getMe":
+			result = map[string]any{"is_bot": true, "username": "WildTestBot"}
+		case "getUpdates":
+			if duringPoll != nil {
+				duringPoll()
+				duringPoll = nil
+			}
+			result = updates
+			updates = nil
+		case "sendMessage":
+			var message delivery
+			if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+				return nil, err
+			}
+			sent = append(sent, message)
+			result = map[string]int{"message_id": len(sent)}
+		default:
+			t.Fatal("unexpected Telegram method")
+		}
+		body, err := json.Marshal(map[string]any{"ok": true, "result": result})
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})}}
+	original := telegramService
+	telegramService = api
+	t.Cleanup(func() { telegramService = original })
+	request := func(method, path, auth, body string, status int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, "/v1/telegram"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+auth)
+		w := httptest.NewRecorder()
+		c.Handler().ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s returned %d, want %d: %s", path, w.Code, status, w.Body)
+		}
+		return w.Body.String()
+	}
+	request(http.MethodGet, "", tokens["entry"], "", http.StatusUnauthorized)
+	config := request(http.MethodPost, "", admin, `{"token":"`+botToken+`"}`, http.StatusOK)
+	if strings.Contains(config, botToken) || !strings.Contains(config, "WildTestBot") || c.telegram.Code == "" {
+		t.Fatal("invalid or unsafe Telegram settings response")
+	}
+	visit := func(_ context.Context, write bool, visit func(*Controller) bool) error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if visit(c) && write {
+			return c.saveJobs()
+		}
+		return nil
+	}
+	began := time.Now().Add(-2 * time.Minute)
+	cycle := func() { telegramCycle(t.Context(), api, visit, began) }
+	queue := func(id, chat int64, kind, text string) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"update_id": id, "message": map[string]any{
+			"text": text, "chat": map[string]any{"type": kind, "id": chat},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var update telegramUpdate
+		if err := json.Unmarshal(body, &update); err != nil {
+			t.Fatal(err)
+		}
+		updates = append(updates, update)
+	}
+	code := c.telegram.Code
+	queue(1, 99, "private", "/status")
+	queue(2, 99, "group", "/link "+code)
+	queue(3, 99, "private", "/link wrong")
+	cycle()
+	if len(sent) != 0 || c.telegram.Chat != 0 || c.telegram.Offset != 4 {
+		t.Fatal("unpaired chat received information or could claim the bot")
+	}
+	queue(4, 42, "private", "/link "+code)
+	cycle()
+	if len(sent) != 1 || sent[0].Chat != 42 || c.telegram.Chat != 42 || c.telegram.Code != "" {
+		t.Fatal("private pairing did not consume the code")
+	}
+	spec := &RouteSpec{ID: "web", Listen: "0.0.0.0:8443", Protocol: "both",
+		Candidates: []RouteCandidate{{Instance: "path"}, {Instance: "backup", Standby: true}}}
+	c.nodes["entry"] = NodeStatus{ID: "entry", LastSeen: time.Now(), Routes: []RouteStatus{
+		{ID: spec.ID, Spec: spec, Active: "backup", Previous: "path", Ready: true, Reason: "health-check failover; dial timeout"},
+	}}
+	queue(5, 99, "private", "/incidents")
+	queue(6, 42, "private", "/status")
+	cycle()
+	if len(sent) != 3 || !strings.Contains(sent[1].Message, "Servers online: 1/1") ||
+		!strings.Contains(sent[2].Message, "Standby backup") || !strings.Contains(sent[2].Message, "dial timeout") {
+		t.Fatalf("monitoring or alert delivery mismatch: %+v", sent)
+	}
+	if slices.ContainsFunc(sent, func(message delivery) bool { return message.Chat != 42 }) {
+		t.Fatal("monitoring data was sent outside the paired chat")
+	}
+	cycle()
+	if len(sent) != 3 {
+		t.Fatal("ongoing incident was notified again")
+	}
+	reloaded, err := NewPersistentController(admin, tokens, statePath)
+	if err != nil || reloaded.telegram.Chat != 42 || reloaded.telegram.Offset != 7 || len(reloaded.telegram.Alerts) != 1 {
+		t.Fatalf("bot pairing and delivery state were not persisted: %v", err)
+	}
+	if reloaded.telegramMonitoring(time.Now(), time.Now()).issues["route/entry/web"] == "" {
+		t.Fatal("an unreported listener was marked cleared after a Controller restart")
+	}
+	node := c.nodes["entry"]
+	node.Routes[0].Active, node.Routes[0].Previous, node.Routes[0].Reason = "path", "", "verified route"
+	c.nodes["entry"] = node
+	cycle()
+	if len(sent) != 4 || !strings.Contains(sent[3].Message, "Cleared · Public listener entry/web") {
+		t.Fatal("recovery notification missing")
+	}
+	snapshot, _, err := c.backupSnapshot()
+	if err != nil || bytes.Contains(snapshot.State, []byte(botToken)) {
+		t.Fatal("Telegram credentials leaked into panel backup")
+	}
+	duringPoll = func() { request(http.MethodPost, "/pair", admin, "{}", http.StatusOK) }
+	queue(7, 42, "private", "/status")
+	cycle()
+	if len(sent) != 4 || c.telegram.Chat != 0 {
+		t.Fatal("unlinked chat received status after the poll resumed")
+	}
+	request(http.MethodPost, "/remove", admin, "{}", http.StatusOK)
+	cycle()
+	if c.telegram != nil || len(sent) != 4 {
+		t.Fatal("removed bot still has configuration or sent messages")
+	}
+}
+
+func TestTelegramTransportErrorHidesToken(t *testing.T) {
+	token := "123456789:" + strings.Repeat("x", 35)
+	api := telegramAPI{client: &http.Client{Transport: telegramTestTransport(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New(r.URL.String())
+	})}}
+	err := api.call(t.Context(), token, "getMe", struct{}{}, nil)
+	if err == nil || strings.Contains(err.Error(), token) {
+		t.Fatal("Telegram transport error failed to redact the token")
+	}
+}
+
+func TestTelegramDailyBackup(t *testing.T) {
+	admin, token := strings.Repeat("a", 32), "123456789:"+strings.Repeat("x", 35)
+	c, err := NewController(admin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.telegram = telegramPairing(token, "WildTestBot", 0)
+	c.telegram.Chat = 42
+	toggle := httptest.NewRequest(http.MethodPost, "/v1/telegram/backup", strings.NewReader(`{"enabled":true}`))
+	toggle.Header.Set("Authorization", "Bearer "+admin)
+	response := httptest.NewRecorder()
+	c.Handler().ServeHTTP(response, toggle)
+	if response.Code != http.StatusOK || !c.telegram.BackupEnabled || time.Until(c.telegram.BackupDue) < 23*time.Hour {
+		t.Fatalf("daily backup was not scheduled: %s", response.Body)
+	}
+	deliveries := 0
+	api := telegramAPI{client: &http.Client{Transport: telegramTestTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/sendDocument") {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || int64(len(body)) != r.ContentLength {
+				t.Fatalf("backup upload did not declare its exact multipart size: %v", err)
+			}
+			_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil {
+				return nil, err
+			}
+			parts := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+			var archive []byte
+			var chat, password string
+			for {
+				part, err := parts.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return nil, err
+				}
+				data, err := io.ReadAll(part)
+				if err != nil {
+					return nil, err
+				}
+				switch part.FormName() {
+				case "caption":
+					_, password, _ = strings.Cut(string(data), "Backup passphrase: ")
+				case "chat_id":
+					chat = string(data)
+				case "document":
+					archive = data
+				case "protect_content":
+					t.Fatal("Telegram file protection would block saving the backup")
+				}
+			}
+			plain, err := openPanelBackup([]byte(password), archive)
+			if chat != "42" || len(password) != 48 || err != nil || bytes.Contains(plain, []byte(token)) {
+				t.Fatal("backup did not include a usable passphrase and encrypted panel data for the paired chat")
+			}
+			deliveries++
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":[]}`))}, nil
+	})}}
+	visit := func(_ context.Context, _ bool, use func(*Controller) bool) error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		use(c)
+		return nil
+	}
+	telegramCycle(t.Context(), api, visit, time.Now())
+	if deliveries != 0 {
+		t.Fatal("backup was sent before its scheduled time")
+	}
+	c.jobs["pending"] = Job{State: "pending"}
+	c.telegram.BackupDue = time.Now().Add(-time.Minute)
+	telegramCycle(t.Context(), api, visit, time.Now())
+	if deliveries != 0 || c.telegram.BackupError == "" || time.Until(c.telegram.BackupDue) < 14*time.Minute {
+		t.Fatal("the worker did not defer a backup while a job was pending")
+	}
+	delete(c.jobs, "pending")
+	c.telegram.BackupDue = time.Now().Add(-time.Minute)
+	telegramCycle(t.Context(), api, visit, time.Now())
+	telegramCycle(t.Context(), api, visit, time.Now())
+	if deliveries != 1 || c.telegram.BackupLast.IsZero() || time.Until(c.telegram.BackupDue) < 23*time.Hour {
+		t.Fatal("daily backup was not delivered once and rescheduled")
+	}
+}
 
 func TestPublishedRouteRecheckThroughControllerAndAgent(t *testing.T) {
 	admin, token := strings.Repeat("a", 32), strings.Repeat("b", 32)

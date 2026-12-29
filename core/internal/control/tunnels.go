@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 )
@@ -73,7 +74,7 @@ func (c *Controller) planTunnelWithPorts(req TunnelRequest, used map[string]map[
 	if req.AutoSetup {
 		var err error
 		if used == nil {
-			used = c.reservedPorts()
+			used = c.reservedAndBoundPorts()
 		}
 		req, err = c.managedTunnelRequestWithPorts(req, used)
 		if err != nil {
@@ -168,6 +169,10 @@ func (c *Controller) createRoute(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if mapping.State == "provisioning" {
+				if hasStandbyPaths(mapping.Route.Candidates) {
+					http.Error(w, "standby tunnel deployment is in progress", 409)
+					return
+				}
 				if spec.Listen != mapping.Route.Listen || spec.Protocol != mapping.Route.Protocol {
 					http.Error(w, "use the requested service listener and protocol to publish available locations", 409)
 					return
@@ -203,6 +208,10 @@ func (c *Controller) createRoute(w http.ResponseWriter, r *http.Request) {
 // planRoute validates and allocates a job without mutating shared state. This
 // lets an entry group queue all of its members in the same transaction.
 func (c *Controller) planRoute(spec RouteSpec) (Job, int, error) {
+	return c.planRouteUpdate(spec, false)
+}
+
+func (c *Controller) planRouteUpdate(spec RouteSpec, retainPublished bool) (Job, int, error) {
 	if c.routeRemoving(spec.Node, spec.ID) {
 		return Job{}, 409, fmt.Errorf("route deletion is in progress")
 	}
@@ -240,16 +249,51 @@ func (c *Controller) planRoute(spec RouteSpec) (Job, int, error) {
 	if !ok || node.LastSeen.IsZero() || time.Since(node.LastSeen) >= time.Minute {
 		return Job{}, 409, fmt.Errorf("node unavailable")
 	}
+	var owned RouteSpec
+	live := c.reportedRoute(spec.Node, spec.ID).Spec
+	for _, service := range c.services {
+		if service.Entry != spec.Node {
+			continue
+		}
+		for _, mapping := range service.Ports {
+			if mapping.Route.ID == spec.ID {
+				owned = mapping.Route
+			}
+		}
+	}
+	if owned.ID != "" {
+		spec.EntryStandbyDisabled = owned.EntryStandbyDisabled
+	}
+	if spec.EntryStandbyDisabled && !node.RouteAutomation {
+		return Job{}, 409, fmt.Errorf("update the entry Agent to control automatic server failover")
+	}
 	for index, candidate := range spec.Candidates {
 		if c.tunnelRemoving(candidate.Instance) {
 			return Job{}, 409, fmt.Errorf("candidate deletion is in progress")
 		}
 		t, ok := c.tunnels[candidate.Instance]
 		compatible := t.Protocol == "both" || ((spec.Protocol == "" || spec.Protocol == "tcp") && t.Protocol == "tcp") || (spec.Protocol == "udp" && t.Protocol == "udp")
-		if !ok || t.Entry != spec.Node || t.State != "active" || !compatible {
+		retained := retainPublished && live != nil && t.State != "removed" && t.State != "unmanaged" &&
+			slices.ContainsFunc(live.Candidates, func(old RouteCandidate) bool {
+				return old.Instance == candidate.Instance && old.Address == t.Forward
+			})
+		if !ok || t.Entry != spec.Node || (t.State != "active" && !retained) || !compatible {
 			return Job{}, 409, fmt.Errorf("candidate is not a verified tunnel on this entry node")
 		}
 		spec.Candidates[index].Address = t.Forward
+		spec.Candidates[index].Standby = candidate.Standby || owned.isStandby(candidate.Instance) ||
+			(live != nil && live.isStandby(candidate.Instance))
+		if owned.isStandby(candidate.Instance) {
+			spec.Candidates[index].StandbyDisabled = !owned.automaticCandidate(candidate.Instance)
+		} else if live != nil && live.isStandby(candidate.Instance) {
+			spec.Candidates[index].StandbyDisabled = !live.automaticCandidate(candidate.Instance)
+		}
+		if spec.Candidates[index].Standby && !node.RouteStandby {
+			return Job{}, 409, fmt.Errorf("entry agent does not support standby tunnels")
+		}
+		if spec.Candidates[index].StandbyDisabled && !node.RouteAutomation {
+			return Job{}, 409, fmt.Errorf("update the entry Agent to control automatic tunnel failover")
+		}
 	}
 	if err := spec.Validate(); err != nil {
 		return Job{}, 400, err

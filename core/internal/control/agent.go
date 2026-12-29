@@ -188,6 +188,8 @@ func (a *Agent) exchangeReport(ctx context.Context, client *http.Client, data []
 			req.Header.Set("X-WildPaqet-Core-Version", coreVersion)
 		}
 		req.Header.Set(routeCheckHeader, "1")
+		req.Header.Set(routeStandbyHeader, "1")
+		req.Header.Set(routeAutomationHeader, "1")
 		if boundPorts != "" {
 			req.Header.Set(boundPortsHeader, boundPorts)
 		}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 )
 
 func (a *Agent) loadRoutes(ctx context.Context, client *http.Client) error {
@@ -84,9 +85,14 @@ func (a *Agent) installRoute(ctx context.Context, client *http.Client, spec Rout
 		if old.Listen != spec.Listen || oldProtocol != newProtocol {
 			return fmt.Errorf("changing listener requires a new route ID")
 		}
-		probes, err := a.routeProbes(spec)
-		if err != nil {
-			return err
+		route := a.routes[spec.ID]
+		_, probes, _ := route.settings()
+		if !onlyStandbyAutomationChanged(old, spec) {
+			var err error
+			probes, err = a.routeProbes(spec)
+			if err != nil {
+				return err
+			}
 		}
 		a.routeSpecs[spec.ID] = spec
 		data, err := json.Marshal(a.routeSpecs)
@@ -97,7 +103,7 @@ func (a *Agent) installRoute(ctx context.Context, client *http.Client, spec Rout
 			a.routeSpecs[spec.ID] = old
 			return err
 		}
-		a.routes[spec.ID].replace(spec, probes)
+		route.replace(spec, probes)
 		return nil
 	}
 	route, err := a.launchRoute(ctx, client, spec)
@@ -116,6 +122,21 @@ func (a *Agent) installRoute(ctx context.Context, client *http.Client, spec Rout
 	}
 	a.routes[spec.ID] = route
 	return nil
+}
+
+func onlyStandbyAutomationChanged(a, b RouteSpec) bool {
+	if len(a.Candidates) != len(b.Candidates) {
+		return false
+	}
+	changed := a.EntryStandbyDisabled != b.EntryStandbyDisabled
+	a.EntryStandbyDisabled = b.EntryStandbyDisabled
+	a.Candidates = slices.Clone(a.Candidates)
+	for index := range a.Candidates {
+		disabled := b.Candidates[index].StandbyDisabled
+		changed = changed || a.Candidates[index].StandbyDisabled != disabled
+		a.Candidates[index].StandbyDisabled = disabled
+	}
+	return changed && reflect.DeepEqual(a, b) && b.Validate() == nil
 }
 
 func (a *Agent) removeRoute(id string) error {

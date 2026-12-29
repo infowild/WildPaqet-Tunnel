@@ -75,7 +75,7 @@ func (r *routeRuntime) serveDatagrams(ctx context.Context) {
 		flow := r.udpFlows[client]
 		if flow != nil {
 			up, observed := status.Health[flow.candidate]
-			if observed && !up && status.Active != flow.candidate {
+			if !spec.automaticCandidate(flow.candidate) || (observed && !up && status.Active != flow.candidate) {
 				_ = flow.conn.Close()
 				delete(r.udpFlows, client)
 				flow = nil
@@ -83,7 +83,7 @@ func (r *routeRuntime) serveDatagrams(ctx context.Context) {
 		}
 		if flow == nil && status.Active != "" && len(r.udpFlows) < 1024 {
 			for _, candidate := range spec.Candidates {
-				if candidate.Instance == status.Active {
+				if candidate.Instance == status.Active && !candidate.StandbyDisabled {
 					addr, err := net.ResolveUDPAddr("udp", candidate.Address)
 					if err == nil {
 						if conn, err := net.DialUDP("udp", nil, addr); err == nil {

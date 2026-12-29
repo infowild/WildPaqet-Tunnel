@@ -99,7 +99,15 @@ func (c *Controller) planTunnelRetry(old Tunnel) (Tunnel, Job, int, error) {
 	}
 	delete(c.tunnels, old.ID)
 	defer func() { c.tunnels[old.ID] = old }()
-	return c.planTunnel(*old.Settings)
+	settings := *old.Settings
+	if settings.TLSMode == "custom" && settings.DialHost == "" {
+		// Older controllers saved the resolved address without an override.
+		settings.DialHost = settings.ExitHost
+		if settings.reverse() {
+			settings.DialHost = settings.EntryHost
+		}
+	}
+	return c.planTunnel(settings)
 }
 
 func (c *Controller) retryTunnel(w http.ResponseWriter, r *http.Request) {

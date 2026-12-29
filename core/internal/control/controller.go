@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
@@ -22,6 +23,8 @@ import (
 var panelFiles embed.FS
 
 const routeCheckHeader = "X-WildControl-Route-Check"
+const routeStandbyHeader = "X-WildControl-Route-Standby"
+const routeAutomationHeader = "X-WildControl-Standby-Automation"
 
 type Job struct {
 	ID          string       `json:"id"`
@@ -66,31 +69,35 @@ type NodeStatus struct {
 	ProbeConfigured bool             `json:"probe_configured,omitempty"`
 	CoreVersion     string           `json:"core_version,omitempty"`
 	BoundPorts      []uint16         `json:"bound_ports,omitempty"`
+	RouteStandby    bool             `json:"route_standby,omitempty"`
+	RouteAutomation bool             `json:"route_automation,omitempty"`
 	Traffic         *trafficView     `json:"traffic"`
 }
 
 type Controller struct {
-	mu             sync.Mutex
-	admin          string
-	tokens         map[string]string
-	profiles       map[string]NodeProfile
-	profileEdits   map[string]NodeProfileEdit
-	onboarding     map[string]EnrollmentTicket
-	enrolled       map[string]string
-	revoked        map[string]bool
-	detached       map[string]bool
-	cleanups       map[string]bool
-	cleanedStatic  map[string]bool
-	nodes          map[string]NodeStatus
-	jobs           map[string]Job
-	tunnels        map[string]Tunnel
-	metrics        map[string]map[string][]MetricSample
-	traffic        map[string]nodeTraffic
-	entryGroups    map[string]EntryGroup
-	services       map[string]ServicePlan
-	removals       map[string]Removal
-	routeIncidents []routeIncident
-	statePath      string
+	mu                 sync.Mutex
+	admin              string
+	tokens             map[string]string
+	configuredProfiles map[string]NodeProfile
+	profiles           map[string]NodeProfile
+	profileEdits       map[string]NodeProfileEdit
+	onboarding         map[string]EnrollmentTicket
+	enrolled           map[string]string
+	revoked            map[string]bool
+	detached           map[string]bool
+	cleanups           map[string]bool
+	cleanedStatic      map[string]bool
+	nodes              map[string]NodeStatus
+	jobs               map[string]Job
+	tunnels            map[string]Tunnel
+	metrics            map[string]map[string][]MetricSample
+	traffic            map[string]nodeTraffic
+	entryGroups        map[string]EntryGroup
+	services           map[string]ServicePlan
+	removals           map[string]Removal
+	routeIncidents     []routeIncident
+	telegram           *telegramState
+	statePath          string
 }
 
 type controllerState struct {
@@ -111,6 +118,7 @@ type controllerState struct {
 	Services       map[string]ServicePlan               `json:"services,omitempty"`
 	Removals       map[string]Removal                   `json:"removals,omitempty"`
 	RouteIncidents []routeIncident                      `json:"route_incidents,omitempty"`
+	Telegram       *telegramState                       `json:"telegram,omitempty"`
 }
 
 func NewController(admin string, nodes map[string]string, profiles ...map[string]NodeProfile) (*Controller, error) {
@@ -148,6 +156,7 @@ func NewController(admin string, nodes map[string]string, profiles ...map[string
 			c.profiles[id] = profile
 		}
 	}
+	c.configuredProfiles = maps.Clone(c.profiles)
 	return c, nil
 }
 
@@ -200,6 +209,7 @@ func (c *Controller) restoreState(data []byte) error {
 	if saved.Jobs != nil {
 		c.jobs = saved.Jobs
 		c.routeIncidents = saved.RouteIncidents
+		c.telegram = saved.Telegram
 		if saved.Tunnels != nil {
 			c.tunnels = saved.Tunnels
 		}
@@ -301,9 +311,10 @@ func (c *Controller) restoreState(data []byte) error {
 	return nil
 }
 
-func (c *Controller) marshalState(shared bool) ([]byte, error) {
+func (c *Controller) snapshotState(shared bool) controllerState {
 	state := controllerState{Jobs: c.jobs, Tunnels: c.tunnels, Enrolled: c.enrolled, Revoked: c.revoked, Detached: c.detached, EntryGroups: c.entryGroups, Services: c.services, Removals: c.removals, RouteIncidents: c.routeIncidents}
 	state.Onboarding = c.onboarding
+	state.Telegram = c.telegram
 	state.Cleanups = c.cleanups
 	state.CleanedStatic = c.cleanedStatic
 	state.ProfileEdits = c.profileEdits
@@ -318,7 +329,11 @@ func (c *Controller) marshalState(shared bool) ([]byte, error) {
 	} else {
 		state.Traffic = c.traffic
 	}
-	return json.Marshal(state)
+	return state
+}
+
+func (c *Controller) marshalState(shared bool) ([]byte, error) {
+	return json.Marshal(c.snapshotState(shared))
 }
 
 func (c *Controller) saveJobs() error {
@@ -370,6 +385,14 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/nodes/{id}/report", c.report)
 	mux.HandleFunc("GET /v1/nodes", c.adminOnly(c.inventory))
 	mux.HandleFunc("GET /v1/metrics", c.adminOnly(c.metricHistory))
+	mux.HandleFunc("GET /v1/telegram", c.adminOnly(c.telegramSettings))
+	mux.HandleFunc("POST /v1/telegram", c.adminOnly(c.configureTelegram))
+	mux.HandleFunc("POST /v1/telegram/pair", c.adminOnly(c.resetTelegramPair))
+	mux.HandleFunc("POST /v1/telegram/backup", c.adminOnly(c.setTelegramBackupSchedule))
+	mux.HandleFunc("POST /v1/telegram/remove", c.adminOnly(c.removeTelegram))
+	mux.HandleFunc("POST /v1/backup/export", c.panelBackupOnly(c.exportPanelBackup))
+	mux.HandleFunc("POST /v1/backup/preview", c.panelBackupOnly(c.previewPanelBackup))
+	mux.HandleFunc("POST /v1/backup/restore", c.panelBackupOnly(c.restorePanelBackup))
 	mux.HandleFunc("POST /v1/traffic/reset", c.adminOnly(c.resetTraffic))
 	mux.HandleFunc("POST /v1/nodes/enroll", c.adminOnly(c.enrollNode))
 	mux.HandleFunc("POST /v1/onboarding", c.adminOnly(c.issueEnrollment))
@@ -398,11 +421,13 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tunnels/{id}/retry", c.adminOnly(c.retryTunnel))
 	mux.HandleFunc("POST /v1/tunnels/{id}/action", c.adminOnly(c.tunnelAction))
 	mux.HandleFunc("POST /v1/tunnels/{id}/edit", c.adminOnly(c.editManagedTunnel))
+	mux.HandleFunc("POST /v1/tunnels/{id}/auto-failover", c.adminOnly(c.setTunnelAutoFailover))
 	mux.HandleFunc("POST /v1/routes", c.adminOnly(c.createRoute))
 	mux.HandleFunc("POST /v1/routes/{id}/recheck", c.adminOnly(c.recheckRoute))
 	mux.HandleFunc("POST /v1/routes/{id}/remove", c.adminOnly(c.removeRoute))
 	mux.HandleFunc("GET /v1/services", c.adminOnly(c.listServices))
 	mux.HandleFunc("POST /v1/services/{id}/retry", c.adminOnly(c.retryService))
+	mux.HandleFunc("POST /v1/services/{id}/standby-tunnels", c.adminOnly(c.addServiceBackup))
 	mux.HandleFunc("POST /v1/services", c.adminOnly(c.createService))
 	mux.HandleFunc("POST /v1/services/{id}/remove", c.adminOnly(c.removeService))
 	mux.HandleFunc("GET /v1/removals", c.adminOnly(c.listRemovals))
@@ -416,6 +441,7 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/standby/preview", c.adminOnly(c.previewStandby))
 	mux.HandleFunc("POST /v1/standby", c.adminOnly(c.prepareStandby))
 	mux.HandleFunc("POST /v1/standby/{id}/vrrp", c.adminOnly(c.exportStandbyVRRP))
+	mux.HandleFunc("POST /v1/standby/{id}/auto-failover", c.adminOnly(c.setServerAutoFailover))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -482,7 +508,7 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	}
 	clear(seen)
 	for _, route := range report.Routes {
-		if !validID(route.ID) || seen[route.ID] || len(route.Measurements) > 8 || len(route.Health) > 8 || len(route.Reason) > 2048 || (route.Spec != nil && (route.Spec.ID != route.ID || route.Spec.Node != id || route.Spec.Validate() != nil)) || (route.VirtualIP != "" && !validEntryIP(route.VirtualIP)) || (route.OwnsVirtualIP && route.VirtualIP == "") {
+		if !validID(route.ID) || seen[route.ID] || len(route.Measurements) > 2*maxPathsPerTier || len(route.Health) > 2*maxPathsPerTier || len(route.Reason) > 2048 || (route.Spec != nil && (route.Spec.ID != route.ID || route.Spec.Node != id || route.Spec.Validate() != nil)) || (route.VirtualIP != "" && !validEntryIP(route.VirtualIP)) || (route.OwnsVirtualIP && route.VirtualIP == "") {
 			http.Error(w, "invalid route status", 400)
 			return
 		}
@@ -542,7 +568,8 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 	c.recordMetrics(id, report.Instances, now)
 	c.nodes[id] = NodeStatus{ID: id, LastSeen: now, Online: true, Instances: report.Instances, Engines: report.Engines, Routes: report.Routes, Resources: report.Resources,
 		EntryHealth: report.EntryHealth, RouteCheck: r.Header.Get(routeCheckHeader) == "1", CoreVersion: coreVersion,
-		BoundPorts: parseBoundPorts(r.Header.Get(boundPortsHeader))}
+		BoundPorts: parseBoundPorts(r.Header.Get(boundPortsHeader)), RouteStandby: r.Header.Get(routeStandbyHeader) == "1",
+		RouteAutomation: r.Header.Get(routeAutomationHeader) == "1"}
 	if err := c.reconcileRemovals(); err != nil {
 		http.Error(w, "could not persist removal", 500)
 		return

@@ -203,26 +203,24 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
         # The public panel-first API needs no credentials or internal ports
         # from the operator. Both service ports are independently verified.
         assert probe not in json.dumps(api("/v1/nodes"))
-        api(
-            "/v1/services",
-            {
-                "id": "quick",
-                "entry": "entry",
-                "exits": ["exit"],
-                "engine": "wildpaqet",
-                "carrier": "stealth",
-                "pool": 2,
-                "tunnel_port": 26700,
-                "listen_host": "127.0.0.1",
-                "policy": "balanced",
-                "optimize": True,
-                "interval_seconds": 15,
-                "mappings": [
-                    {"port": 26750, "target": "127.0.0.1:26400", "protocol": "both"},
-                    {"port": 26751, "target": "127.0.0.1:26400", "protocol": "both"},
-                ],
-            },
-        )
+        quick_request = {
+            "id": "quick",
+            "entry": "entry",
+            "exits": ["exit"],
+            "engine": "wildpaqet",
+            "carrier": "stealth",
+            "pool": 2,
+            "tunnel_port": 26700,
+            "listen_host": "127.0.0.1",
+            "policy": "balanced",
+            "optimize": True,
+            "interval_seconds": 15,
+            "mappings": [
+                {"port": 26750, "target": "127.0.0.1:26400", "protocol": "both"},
+                {"port": 26751, "target": "127.0.0.1:26400", "protocol": "both"},
+            ],
+        }
+        api("/v1/services", quick_request)
 
         def quick_routes():
             return [
@@ -269,7 +267,7 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
         print("PASS verified direction edits preserve the published TCP/UDP service", flush=True)
         # A valid request with unavailable certificate files must fail on the
         # Agent and restore the previous verified native pair.
-        broken = {**edited_tunnel()["settings"], "carrier": "h2", "tls_mode": "custom",
+        broken = {**edited_tunnel()["settings"], "carrier": "h2", "tls_mode": "custom", "dial_host": "127.0.0.1",
                   "certificate": "/etc/wildcontrol/tls/nonexistent.crt",
                   "key_file": "/etc/wildcontrol/tls/nonexistent.key"}
         api(f"/v1/tunnels/{edit_id}/edit", broken)
@@ -299,7 +297,14 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
         wait_for(lambda: not any(s["id"] == "quick" for s in api("/v1/services")), timeout=90)
         assert not any(t["id"].startswith("quick-") for t in api("/v1/tunnels"))
         assert not quick_routes()
-        print("PASS published port and service deletion remove both native ends and release listeners", flush=True)
+        api("/v1/services", quick_request)
+        wait_for(lambda: len(quick_routes()) == 2, timeout=150)
+        for port in (26750, 26751):
+            tcp_test(port)
+            udp_test(port)
+        api("/v1/services/quick/remove", {})
+        wait_for(lambda: not any(s["id"] == "quick" for s in api("/v1/services")), timeout=90)
+        print("PASS service deletion and recreation reuse both public ports and native tunnel pairs", flush=True)
         cases = [
             ("wb-tcp", "wildback", "tcp", "both"),
             ("wb-tcpmux", "wildback", "tcpmux", "tcp"),
@@ -416,6 +421,16 @@ with tempfile.TemporaryDirectory(prefix="wildback-managed-") as tmp:
                     rogue.sendall(bytes(64))
                     assert rogue.recv(8) == b""
             print(f"PASS {identifier} verified native {protocol} traffic", flush=True)
+            api(f"/v1/tunnels/{identifier}/action", {"action": "remove"})
+            wait_for(lambda: tunnel(identifier) is None, timeout=90)
+            for node in ("entry", "exit"):
+                assert not (root / node / identifier).exists(), f"{identifier} retained native files on {node}"
+            api("/v1/tunnels", req)
+            wait_for(lambda: verified(identifier), timeout=150)
+            tcp_test(base + 1)
+            if protocol == "both":
+                udp_test(base + 1)
+            print(f"PASS {identifier} deleted and recreated on the same native and forward ports", flush=True)
             if index >= original_count:
                 api(f"/v1/tunnels/{identifier}/action", {"action": "remove"})
                 wait_for(lambda: tunnel(identifier) is None, timeout=60)

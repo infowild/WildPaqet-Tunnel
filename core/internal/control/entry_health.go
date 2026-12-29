@@ -72,7 +72,7 @@ func (a *Agent) healthHandler() http.Handler {
 			route := a.routes[id]
 			if route != nil {
 				route.mu.RLock()
-				ready := route.readyLocked(time.Now())
+				ready := !route.spec.EntryStandbyDisabled && route.readyLocked(time.Now())
 				route.mu.RUnlock()
 				if ready {
 					continue

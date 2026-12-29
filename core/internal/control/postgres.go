@@ -119,7 +119,7 @@ func NewSharedController(ctx context.Context, cfg DatabaseConfig, admin string, 
 	if err != nil {
 		return nil, fmt.Errorf("could not create database pool")
 	}
-	s := &SharedController{pool: pool, cluster: cfg.Cluster, admin: admin, nodes: nodes, profiles: initial.profiles, fingerprint: fingerprint, static: initial.Handler(), slots: make(chan struct{}, 32)}
+	s := &SharedController{pool: pool, cluster: cfg.Cluster, admin: admin, nodes: nodes, profiles: initial.configuredProfiles, fingerprint: fingerprint, static: initial.Handler(), slots: make(chan struct{}, 32)}
 	if cfg.BootstrapStateFile != "" {
 		data, err := os.ReadFile(cfg.BootstrapStateFile)
 		if err != nil || initial.restoreState(data) != nil {
@@ -198,8 +198,23 @@ func (s *SharedController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Consume and bound the body before taking a distributed row lock. A
 	// slow sender cannot hold the lock open while uploading its request.
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	var limit int64 = 1 << 20
+	if panelBackupUpload(r) {
+		select {
+		case sharedBackupUploads <- struct{}{}:
+			defer func() { <-sharedBackupUploads }()
+		default:
+			http.Error(w, "another backup upload is running", http.StatusServiceUnavailable)
+			return
+		}
+		limit = panelBackupUploadLimit
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
+		if _, tooLarge := err.(*http.MaxBytesError); tooLarge {
+			http.Error(w, "request exceeds the upload limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -249,6 +264,30 @@ func (s *SharedController) authorizeReport(ctx context.Context, r *http.Request)
 }
 
 func (s *SharedController) serveTransaction(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+	write := r.Method != http.MethodGet && r.Method != http.MethodHead
+	if r.Method == http.MethodPost && (r.URL.Path == "/v1/backup/export" || r.URL.Path == "/v1/backup/preview") {
+		write = false
+	}
+	response := &bufferedResponse{header: make(http.Header)}
+	if err := s.withController(ctx, write, func(c *Controller) bool {
+		c.Handler().ServeHTTP(response, r.WithContext(ctx))
+		return response.status < 400
+	}); err != nil {
+		return err
+	}
+	if response.status == 0 {
+		response.status = http.StatusOK
+	}
+	for k, values := range response.header {
+		w.Header()[k] = values
+	}
+	w.WriteHeader(response.status)
+	_, _ = w.Write(response.body.Bytes())
+	return nil
+}
+
+// A callback returns true when a write transaction should persist the state.
+func (s *SharedController) withController(ctx context.Context, write bool, use func(*Controller) bool) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadWrite})
 	if err != nil {
 		return err
@@ -258,7 +297,6 @@ func (s *SharedController) serveTransaction(ctx context.Context, w http.Response
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
-	write := r.Method != http.MethodGet && r.Method != http.MethodHead
 	query := `SELECT primary_state.credentials, primary_state.document, traffic_state.credentials, traffic_state.document
 		FROM wildcontrol.state AS primary_state JOIN wildcontrol.state AS traffic_state ON traffic_state.cluster=$2 AND traffic_state.version=1
 		WHERE primary_state.cluster=$1 AND primary_state.version=1`
@@ -282,12 +320,7 @@ func (s *SharedController) serveTransaction(ctx context.Context, w http.Response
 		return err
 	}
 	c.restoreTraffic(ledgers)
-	response := &bufferedResponse{header: make(http.Header)}
-	c.Handler().ServeHTTP(response, r.WithContext(ctx))
-	if response.status == 0 {
-		response.status = http.StatusOK
-	}
-	if write && response.status < 400 {
+	if changed := use(c); write && changed {
 		updated, err := c.marshalState(true)
 		if err != nil {
 			return err
@@ -305,15 +338,7 @@ func (s *SharedController) serveTransaction(ctx context.Context, w http.Response
 			}
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	for k, values := range response.header {
-		w.Header()[k] = values
-	}
-	w.WriteHeader(response.status)
-	_, _ = w.Write(response.body.Bytes())
-	return nil
+	return tx.Commit(ctx)
 }
 
 type bufferedResponse struct {

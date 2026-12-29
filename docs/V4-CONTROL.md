@@ -140,6 +140,83 @@ channel. For an entry group, the same listener can be activated on multiple
 agents and a network-level VIP or external load balancer routes incoming flows
 to a ready entry.
 
+### Telegram monitoring
+
+Create a bot with BotFather and enter its token in **Settings → Telegram
+monitoring**. Open the bot from the panel and send the displayed `/link`
+command in the bot's private chat within ten minutes. Pairing enables alerts
+for that chat. The Controller makes outbound HTTPS requests to
+`api.telegram.org` using long polling. Keep the bot dedicated to this
+Controller and its replicas so another poller or webhook does not take over.
+
+Use `/status`, `/servers`, `/tunnels` and `/incidents` for read-only monitoring.
+Alerts include the listener, tunnel or Agent identity and the diagnostic the
+Controller observed. A missing heartbeat means the Agent cannot be reached
+through the control plane. The underlying server or network fault may require
+investigation. The bot also reports activation of a standby tunnel and when an
+issue clears. Only the paired private chat receives monitoring data.
+
+Reconnect the bot on a replacement Controller after restoring a backup.
+The bot token, chat pairing and delivered notifications stay with the original
+state store. If the original Controller or its outbound connection is down, it
+cannot deliver alerts until communication resumes.
+
+To schedule a backup, enable **Send an encrypted backup and its passphrase
+every 24 hours** after pairing the private chat. The first backup is due
+24 hours after enabling the schedule. Each delivery generates a fresh
+passphrase and includes it in the Telegram document caption so that the file
+and its passphrase arrive together. Anyone with access to that chat can read
+both. Use a trusted private chat. A busy or temporarily unreachable Controller
+retries a failed backup. Pairing a replacement chat requires enabling the
+schedule again.
+
+### Automatic standby switches
+
+Automatic failover is off by default for newly prepared standby tunnels and
+standby servers. Use **Automatic failover** next to the standby tunnel in
+**Tunnels**, or next to the standby plan in **Servers** or **Failover & HA**.
+Previously published standby paths keep their existing automatic eligibility
+until you change the setting. The Entry Agent must support the new controls
+and acknowledge the route update before it takes effect.
+
+For a generated tunnel using a custom TLS certificate, enter the listening
+server's IPv4 address or DNS name. Multi-port services and standby tunnel
+batches request an address for each listening server. Enter the Entry address
+for reverse connections and the Exit addresses for direct connections. Fleet
+certificates use the previously configured server identity. On WildPaqet, a
+custom TLS server name can verify a DNS certificate while dialing a separate
+address. WildBack verifies the configured listening address itself.
+
+Disabled standby tunnels still run verification probes. The route skips them
+when selecting a path for new connections and datagrams. Existing TCP streams
+stay pinned until they close. A disabled standby server can be verified on its
+own addresses while its local readiness endpoints return HTTP 503 to VRRP
+and load balancers. Configure external cutover to use those readiness checks.
+
+### Controller backup and restore
+
+Use **Settings → Backup & Restore** to download a passphrase-encrypted
+`.wpaqbackup` file. Finish pending deployments, edits and removals first. The
+file contains the Controller's durable enrollment, node profile, tunnel,
+service, failover, job and traffic state. One-time enrollment codes and live
+telemetry are excluded. Keep the backup and its passphrase in separate
+locations.
+
+Restore into an isolated Controller with an empty state file or a new shared
+PostgreSQL state store. Configure the same static node credentials and profiles
+from the original deployment configuration. The destination may have a
+different admin token and TLS setup. Preview the file and verify its time and
+inventory before confirming. Use a snapshot that reflects the fleet's latest
+credential revocations, fence the original Controller and its replicas, and
+reconnect Agents once the replacement is ready.
+
+Keep independent copies of the private deployment plan, enrollment service
+and SSH management files, controller TLS material, and each Agent's configured
+`managed_root` with its engine and listener state. The panel restore recovers
+Controller state and reuses the existing Agent files when the Agents report
+again. It does not install engines, recreate missing Agent files or restore a
+PostgreSQL server.
+
 ## Install the services
 
 After staging binaries and preparing the JSON configuration, run the install

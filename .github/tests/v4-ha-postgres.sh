@@ -34,4 +34,4 @@ GRANT SELECT, INSERT, UPDATE ON wildcontrol.state TO wildcontrol;
 SQL
 cd "$repo/core"
 WILD_V4_TEST_POSTGRES_DSN="postgres://wildcontrol:$password@127.0.0.1:$port/wildcontrol?sslmode=verify-full&sslrootcert=$lab/server.crt&target_session_attrs=read-write" \
-    go test -race -count=1 -run '^TestSharedControllerReplicas$' ./internal/control
+    go test -race -count=1 -run '^TestSharedController(Replicas|PanelBackupRestore|TelegramLeadership)$' ./internal/control

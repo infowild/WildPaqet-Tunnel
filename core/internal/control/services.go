@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,32 +18,34 @@ type ServiceMapping struct {
 }
 
 type ServiceRequest struct {
-	ID              string           `json:"id"`
-	Entry           string           `json:"entry"`
-	Exits           []string         `json:"exits"`
-	Engine          Engine           `json:"engine"`
-	Carrier         string           `json:"carrier"`
-	Direction       string           `json:"direction,omitempty"`
-	TLSMode         string           `json:"tls_mode,omitempty"`
-	Certificate     string           `json:"certificate,omitempty"`
-	KeyFile         string           `json:"key_file,omitempty"`
-	CAFile          string           `json:"ca_file,omitempty"`
-	Pool            int              `json:"pool"`
-	TunnelPort      int              `json:"tunnel_port"`
-	ListenHost      string           `json:"listen_host"`
-	Policy          Policy           `json:"policy"`
-	Optimize        bool             `json:"optimize"`
-	IntervalSeconds int              `json:"interval_seconds"`
-	Mappings        []ServiceMapping `json:"mappings"`
+	ID              string            `json:"id"`
+	Entry           string            `json:"entry"`
+	Exits           []string          `json:"exits"`
+	Engine          Engine            `json:"engine"`
+	Carrier         string            `json:"carrier"`
+	Direction       string            `json:"direction,omitempty"`
+	TLSMode         string            `json:"tls_mode,omitempty"`
+	Certificate     string            `json:"certificate,omitempty"`
+	KeyFile         string            `json:"key_file,omitempty"`
+	CAFile          string            `json:"ca_file,omitempty"`
+	TLSAddresses    map[string]string `json:"tls_addresses,omitempty"`
+	Pool            int               `json:"pool"`
+	TunnelPort      int               `json:"tunnel_port"`
+	ListenHost      string            `json:"listen_host"`
+	Policy          Policy            `json:"policy"`
+	Optimize        bool              `json:"optimize"`
+	IntervalSeconds int               `json:"interval_seconds"`
+	Mappings        []ServiceMapping  `json:"mappings"`
 }
 
 type ServicePortPlan struct {
-	Route       RouteSpec `json:"route"`
-	Target      string    `json:"target"`
-	SourceRoute string    `json:"source_route,omitempty"`
-	State       string    `json:"state"`
-	RouteJob    string    `json:"route_job,omitempty"`
-	Error       string    `json:"error,omitempty"`
+	Route            RouteSpec `json:"route"`
+	Target           string    `json:"target"`
+	SourceRoute      string    `json:"source_route,omitempty"`
+	State            string    `json:"state"`
+	RouteJob         string    `json:"route_job,omitempty"`
+	Error            string    `json:"error,omitempty"`
+	AttachingStandby bool      `json:"attaching_standby,omitempty"`
 }
 
 type ServicePlan struct {
@@ -130,12 +133,16 @@ func (c *Controller) planService(req ServiceRequest) (ServicePlan, int, error) {
 		}
 		seen[exit] = true
 	}
+	reverse := (TunnelRequest{Engine: req.Engine, Direction: req.Direction}).reverse()
+	if err := validateCustomTLSAddresses(req.TLSMode, req.TLSAddresses, req.Entry, req.Exits, reverse); err != nil {
+		return ServicePlan{}, 400, err
+	}
 	plan := ServicePlan{ID: req.ID, Entry: req.Entry, Exits: req.Exits, Ports: make([]ServicePortPlan, 0, len(req.Mappings))}
 	routes := c.routeIDs(req.Entry)
 	if len(routes)+len(req.Mappings) > 128 {
 		return ServicePlan{}, 409, fmt.Errorf("entry does not have enough service route capacity")
 	}
-	used := c.reservedPorts()
+	used := c.reservedAndBoundPorts()
 	ports := make(map[int]bool)
 	for _, mapping := range req.Mappings {
 		if mapping.Port < 1 || mapping.Port > 65535 {
@@ -176,7 +183,11 @@ func (c *Controller) planService(req ServiceRequest) (ServicePlan, int, error) {
 		mapping := &plan.Ports[index]
 		for location, exit := range req.Exits {
 			identifier := fmt.Sprintf("%s-x%d", mapping.Route.ID, location+1)
-			tunnel, job, status, err := c.planTunnel(TunnelRequest{ID: identifier, Entry: req.Entry, Exit: exit, Engine: req.Engine, Carrier: req.Carrier, Direction: req.Direction, TLSMode: req.TLSMode, Certificate: req.Certificate, KeyFile: req.KeyFile, CAFile: req.CAFile, Pool: req.Pool, TunnelPort: req.TunnelPort + index*len(req.Exits) + location, Target: mapping.Target, Protocol: mapping.Route.Protocol, AutoSetup: true})
+			listener := exit
+			if reverse {
+				listener = req.Entry
+			}
+			tunnel, job, status, err := c.planTunnel(TunnelRequest{ID: identifier, Entry: req.Entry, Exit: exit, Engine: req.Engine, Carrier: req.Carrier, Direction: req.Direction, TLSMode: req.TLSMode, Certificate: req.Certificate, KeyFile: req.KeyFile, CAFile: req.CAFile, DialHost: req.TLSAddresses[listener], Pool: req.Pool, TunnelPort: req.TunnelPort + index*len(req.Exits) + location, Target: mapping.Target, Protocol: mapping.Route.Protocol, AutoSetup: true})
 			if err != nil {
 				return ServicePlan{}, status, fmt.Errorf("%s: %w", identifier, err)
 			}
@@ -240,6 +251,10 @@ func (c *Controller) reconcileServices() error {
 			if mapping.State != "provisioning" || c.mappingRemoving(id, mapping.Route.ID) {
 				continue
 			}
+			live := c.reportedRoute(plan.Entry, mapping.Route.ID)
+			if mapping.AttachingStandby && live.Spec == nil {
+				continue
+			}
 			var verified []RouteCandidate
 			var failed []string
 			waiting := false
@@ -271,13 +286,26 @@ func (c *Controller) reconcileServices() error {
 			} else {
 				spec := mapping.Route
 				spec.Candidates = verified
+				if live.Spec != nil && hasStandbyPaths(mapping.Route.Candidates) {
+					spec = *live.Spec
+					if mapping.AttachingStandby {
+						verified = slices.DeleteFunc(verified, func(candidate RouteCandidate) bool { return !candidate.Standby })
+					}
+					spec.Candidates = mergeRouteCandidates(live.Spec.Candidates, verified)
+					if len(failed) != 0 && slices.Equal(spec.Candidates, live.Spec.Candidates) {
+						mapping.State, mapping.Error = "failed", "No additional path completed end-to-end verification"
+					}
+				}
 				var err error
-				job, _, err = c.planRoute(spec)
-				if err != nil {
-					mapping.State, mapping.Error = "failed", err.Error()
-				} else {
-					mapping.State, mapping.RouteJob = "publishing", job.ID
-					c.jobs[job.ID] = job
+				if mapping.State != "failed" {
+					job, _, err = c.planRoute(spec)
+					if err != nil {
+						mapping.State, mapping.Error = "failed", err.Error()
+					} else {
+						mapping.State, mapping.RouteJob = "publishing", job.ID
+						mapping.AttachingStandby = false
+						c.jobs[job.ID] = job
+					}
 				}
 			}
 			if mapping.State == "failed" && len(failed) > 0 {

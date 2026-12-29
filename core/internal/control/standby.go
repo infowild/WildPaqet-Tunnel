@@ -11,13 +11,14 @@ import (
 )
 
 type standbyRequest struct {
-	ID          string   `json:"id"`
-	Primary     string   `json:"primary"`
-	Standby     string   `json:"standby"`
-	Routes      []string `json:"routes"`
-	FirstPort   int      `json:"first_native_port"`
-	LastPort    int      `json:"last_native_port"`
-	PreviewHash string   `json:"preview_hash,omitempty"`
+	ID           string   `json:"id"`
+	Primary      string   `json:"primary"`
+	Standby      string   `json:"standby"`
+	Routes       []string `json:"routes"`
+	FirstPort    int      `json:"first_native_port"`
+	LastPort     int      `json:"last_native_port"`
+	PreviewHash  string   `json:"preview_hash,omitempty"`
+	AutoFailover bool     `json:"auto_failover,omitempty"`
 }
 
 type standbyPath struct {
@@ -170,23 +171,23 @@ func (c *Controller) planStandby(req standbyRequest, commit bool) (standbyPrevie
 	if len(routeIDs)+len(req.Routes) > 128 {
 		return preview, 409, fmt.Errorf("standby does not have enough service route capacity")
 	}
-	used := c.reservedPorts()
-	for id, node := range c.nodes {
-		if !node.LastSeen.IsZero() && time.Since(node.LastSeen) < time.Minute {
-			if used[id] == nil {
-				used[id] = make(map[int]bool)
-			}
-			for _, port := range node.BoundPorts {
-				used[id][int(port)] = true
-			}
-		}
-	}
+	used := c.reservedAndBoundPorts()
 	sourceRoutes := make([]RouteSpec, 0, len(req.Routes))
+	if !req.AutoFailover && !c.nodes[req.Standby].RouteAutomation {
+		return preview, 409, fmt.Errorf("update the standby Agent before deploying a standby with automatic failover disabled")
+	}
 	plan := ServicePlan{ID: req.ID, Entry: req.Standby, Primary: req.Primary}
 	for _, id := range requested {
 		source := c.reportedRoute(req.Primary, id)
 		if !validID(id) || !recentRouteReady(source) || !c.stableRoute(req.Primary, id) {
 			return preview, 409, fmt.Errorf("source route %s is missing, changing or has no recent healthy path", id)
+		}
+		if hasStandbyPaths(source.Spec.Candidates) && !c.nodes[req.Standby].RouteStandby {
+			return preview, 409, fmt.Errorf("update the standby entry agent before mirroring route %s with standby tunnels", id)
+		}
+		if slices.ContainsFunc(source.Spec.Candidates, func(candidate RouteCandidate) bool { return candidate.StandbyDisabled }) &&
+			!c.nodes[req.Standby].RouteAutomation {
+			return preview, 409, fmt.Errorf("update the standby Agent before mirroring disabled automatic tunnel failover")
 		}
 		if source.Spec.Node != req.Primary || source.Spec.ID != id || source.Spec.Validate() != nil {
 			return preview, 409, fmt.Errorf("source route %s has an invalid published configuration", id)
@@ -226,6 +227,7 @@ func (c *Controller) planStandby(req standbyRequest, commit bool) (standbyPrevie
 		spec := *source.Spec
 		sourceRoutes = append(sourceRoutes, spec)
 		spec.ID, spec.Node, spec.Protocol, spec.Candidates = routeID, req.Standby, routeProtocol(spec), nil
+		spec.EntryStandbyDisabled = !req.AutoFailover
 		plan.Ports = append(plan.Ports, ServicePortPlan{Route: spec, SourceRoute: id, State: "provisioning"})
 	}
 
@@ -278,7 +280,7 @@ func (c *Controller) planStandby(req standbyRequest, commit bool) (standbyPrevie
 			}
 			c.tunnels[tunnel.ID], c.jobs[job.ID] = tunnel, job
 			created = append(created, tunnel)
-			mapping.Route.Candidates = append(mapping.Route.Candidates, RouteCandidate{Instance: id, Address: tunnel.Forward})
+			mapping.Route.Candidates = append(mapping.Route.Candidates, RouteCandidate{Instance: id, Address: tunnel.Forward, Standby: candidate.Standby, StandbyDisabled: candidate.StandbyDisabled})
 			if !slices.Contains(plan.Exits, tunnel.Exit) {
 				plan.Exits = append(plan.Exits, tunnel.Exit)
 			}

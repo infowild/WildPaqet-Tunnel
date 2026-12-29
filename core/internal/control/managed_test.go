@@ -1,19 +1,166 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
+
+func TestPanelBackupRoundTrip(t *testing.T) {
+	admin, replacementAdmin := strings.Repeat("a", 32), strings.Repeat("f", 32)
+	tokens := map[string]string{"entry": strings.Repeat("b", 32)}
+	profiles := map[string]NodeProfile{"entry": {TunnelHost: "entry.example.com"}}
+	source, err := NewController(admin, tokens, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitToken := strings.Repeat("c", 32)
+	source.enrolled["exit"] = enrollmentDigest(exitToken)
+	source.profiles["exit"] = NodeProfile{TunnelHost: "exit.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("d", 32)}
+	source.revoked["retired"] = true
+	source.onboarding["unused-code"] = EnrollmentTicket{ID: "unused", Expires: time.Now().Add(time.Hour)}
+	edit := NodeProfileEdit{TunnelHost: "new-entry.example.com", DisplayName: "Primary"}
+	source.profiles["entry"] = edit.apply(source.profiles["entry"])
+	source.profileEdits["entry"] = edit
+	for _, id := range []string{"entry", "exit"} {
+		source.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), Engines: []Engine{WildPaqet}}
+	}
+	plan, _, err := source.planService(ServiceRequest{ID: "web", Entry: "entry", Exits: []string{"exit"},
+		Engine: WildPaqet, Carrier: "stealth", TunnelPort: 7100,
+		Mappings: []ServiceMapping{{Port: 8444, Target: "127.0.0.1:443"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	passphrase := "backup smoke passphrase"
+	export := func(credential string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/v1/backup/export", strings.NewReader(`{"passphrase":"`+passphrase+`"}`))
+		request.Header.Set("Authorization", "Bearer "+credential)
+		response := httptest.NewRecorder()
+		source.Handler().ServeHTTP(response, request)
+		return response
+	}
+	if got := export(exitToken).Code; got != http.StatusUnauthorized {
+		t.Fatalf("Agent credential could export panel backup: %d", got)
+	}
+	if got := export(admin).Code; got != http.StatusConflict {
+		t.Fatalf("export accepted a pending deployment: %d", got)
+	}
+	tunnelID := plan.Ports[0].Route.Candidates[0].Instance
+	tunnel := source.tunnels[tunnelID]
+	job := source.jobs[tunnel.CurrentJob]
+	job.State, job.Deployment = "succeeded", nil
+	tunnel.State, tunnel.CurrentJob, tunnel.EntryDeployment = "active", "", nil
+	source.jobs[job.ID], source.tunnels[tunnelID] = job, tunnel
+	if err := source.reconcileServices(); err != nil {
+		t.Fatal(err)
+	}
+	routeJob := source.jobs[source.services[plan.ID].Ports[0].RouteJob]
+	routeJob.State = "succeeded"
+	source.jobs[routeJob.ID] = routeJob
+	source.traffic["entry"] = nodeTraffic{Total: trafficBytes{TX: 123}}
+	response := export(admin)
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(response.Header().Get("Content-Disposition"), ".wpaqbackup") {
+		t.Fatalf("backup export failed: %d %s", response.Code, response.Body)
+	}
+	archive := response.Body.Bytes()
+	if bytes.Contains(archive, []byte("new-entry.example.com")) {
+		t.Fatal("backup exposed unencrypted profile")
+	}
+
+	statePath := filepath.Join(t.TempDir(), "restored.json")
+	destination, err := NewPersistentController(replacementAdmin, tokens, statePath, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload := func(action, password, confirmation string, data []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		if err := form.WriteField("passphrase", password); err != nil {
+			t.Fatal(err)
+		}
+		if confirmation != "" {
+			if err := form.WriteField("confirmation", confirmation); err != nil {
+				t.Fatal(err)
+			}
+		}
+		file, err := form.CreateFormFile("backup", "panel.wpaqbackup")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := form.Close(); err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/backup/"+action, &body)
+		request.Header.Set("Authorization", "Bearer "+replacementAdmin)
+		request.Header.Set("Content-Type", form.FormDataContentType())
+		response := httptest.NewRecorder()
+		destination.Handler().ServeHTTP(response, request)
+		return response
+	}
+	if res := upload("preview", "wrong backup passphrase", "", archive); res.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("wrong passphrase returned %d", res.Code)
+	}
+	tampered := bytes.Clone(archive)
+	tampered[len(tampered)-1] ^= 1
+	if res := upload("preview", passphrase, "", tampered); res.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("tampered file returned %d", res.Code)
+	}
+	if res := upload("restore", passphrase, "", archive); res.Code != http.StatusConflict {
+		t.Fatalf("restore without review returned %d", res.Code)
+	}
+	review := upload("preview", passphrase, "", archive)
+	var summary panelBackupPreview
+	if review.Code != http.StatusOK || json.Unmarshal(review.Body.Bytes(), &summary) != nil ||
+		summary.Block != "" || summary.Nodes != 2 || summary.Tunnels != 1 || summary.Services != 1 || len(destination.services) != 0 {
+		t.Fatalf("invalid preview: %d %s", review.Code, review.Body)
+	}
+	destination.revoked["later-revocation"] = true
+	if res := upload("restore", passphrase, summary.Digest, archive); res.Code != http.StatusConflict ||
+		!destination.revoked["later-revocation"] || len(destination.services) != 0 {
+		t.Fatalf("restore overwrote existing state: %d %s", res.Code, res.Body)
+	}
+	delete(destination.revoked, "later-revocation")
+	destination.statePath = filepath.Join(statePath, "not-a-directory")
+	if res := upload("restore", passphrase, summary.Digest, archive); res.Code != http.StatusInternalServerError ||
+		len(destination.services) != 0 || len(destination.enrolled) != 0 {
+		t.Fatalf("failed disk write modified live state: %d %s", res.Code, res.Body)
+	}
+	destination.statePath = statePath
+	if res := upload("restore", passphrase, summary.Digest, archive); res.Code != http.StatusOK {
+		t.Fatalf("restore failed: %d %s", res.Code, res.Body)
+	}
+	loaded, err := NewPersistentController(replacementAdmin, tokens, statePath, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.enrolled["exit"] != enrollmentDigest(exitToken) || !loaded.revoked["retired"] ||
+		loaded.profiles["entry"].TunnelHost != edit.TunnelHost || len(loaded.onboarding) != 0 ||
+		loaded.traffic["entry"].Total.TX != 123 || loaded.tunnels[tunnelID].State != "active" ||
+		loaded.services[plan.ID].Ports[0].Route.Listen != "0.0.0.0:8444" || len(loaded.jobs) != 2 {
+		t.Fatalf("restored state differs from the backup")
+	}
+	if !loaded.nodes["exit"].LastSeen.IsZero() || loaded.nextPendingJob("entry") != nil {
+		t.Fatalf("restore recreated live telemetry or queued new work")
+	}
+}
 
 func TestPanelFirstManagedTunnel(t *testing.T) {
 	admin, entryToken, exitToken := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
@@ -559,7 +706,7 @@ func TestUDPRoutePreservesHealthyFlowAndFailsOver(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := &routeRuntime{spec: RouteSpec{Candidates: []RouteCandidate{{"a", a.LocalAddr().String()}, {"b", b.LocalAddr().String()}}}, status: RouteStatus{Active: "a", Health: map[string]bool{"a": true, "b": true}}, udp: front, udpFlows: make(map[udpFlowKey]*udpFlow), cancel: cancel}
+	r := &routeRuntime{spec: RouteSpec{Candidates: []RouteCandidate{{Instance: "a", Address: a.LocalAddr().String()}, {Instance: "b", Address: b.LocalAddr().String()}}}, status: RouteStatus{Active: "a", Health: map[string]bool{"a": true, "b": true}}, udp: front, udpFlows: make(map[udpFlowKey]*udpFlow), cancel: cancel}
 	go r.serveDatagrams(ctx)
 	defer r.stop()
 	client, err := net.DialUDP("udp", nil, front.LocalAddr().(*net.UDPAddr))
@@ -632,7 +779,7 @@ func TestPoolTrialProposalAndAttachment(t *testing.T) {
 	}
 	base := TunnelRequest{ID: "base", Entry: "entry", Exit: "exit", Engine: WildGuard, Carrier: "tcp-tls", Pool: 2, ExitHost: "127.0.0.1", ExitBind: "127.0.0.1", TunnelPort: 20001, EntryForward: "127.0.0.1:20002", Target: "127.0.0.1:443", Protocol: "tcp", ProbeForward: "127.0.0.1:20003", ProbeTarget: "127.0.0.1:9000"}
 	c.tunnels["base"] = Tunnel{ID: "base", Entry: "entry", Exit: "exit", Engine: WildGuard, Carrier: "tcp-tls", State: "active", Forward: base.EntryForward, Settings: &base}
-	spec := RouteSpec{ID: "r", Node: "entry", Listen: "127.0.0.1:20000", Protocol: "tcp", Policy: Balanced, Optimize: true, IntervalSeconds: 60, Candidates: []RouteCandidate{{"base", base.EntryForward}, {"backup", "127.0.0.1:20004"}}}
+	spec := RouteSpec{ID: "r", Node: "entry", Listen: "127.0.0.1:20000", Protocol: "tcp", Policy: Balanced, Optimize: true, IntervalSeconds: 60, Candidates: []RouteCandidate{{Instance: "base", Address: base.EntryForward}, {Instance: "backup", Address: "127.0.0.1:20004"}}}
 	c.nodes["entry"] = NodeStatus{ID: "entry", Online: true, LastSeen: now, Routes: []RouteStatus{{ID: "r", Active: "base", Spec: &spec, Measurements: []Measurement{m}}}}
 	request := TunnelRequest{ID: "trial", TrialRoute: "r", TrialBaseline: "base", TunnelPort: 20101, EntryForward: "127.0.0.1:20102", ProbeForward: "127.0.0.1:20103", ProbeURL: "https://127.0.0.1:20103", ProbeToken: strings.Repeat("p", 32), EntryMetrics: "127.0.0.1:20104", ExitMetrics: "127.0.0.1:20105"}
 	prepared, trial, err := c.preparePoolTrial(request)
@@ -929,6 +1076,11 @@ func TestManagedTunnelCertificateSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := TunnelRequest{ID: "reverse", Entry: "iran", Exit: "usa", Engine: WildBack, Carrier: "wssmux", Pool: 8, TunnelPort: 7000, Target: "127.0.0.1:7443", Protocol: "tcp", DialHost: "reverse.example.com", TLSMode: "custom", Certificate: "/etc/wildcontrol/tls/fullchain.pem", KeyFile: "/etc/wildcontrol/tls/privkey.pem"}
+	missing := req
+	missing.DialHost = ""
+	if _, err := c.managedTunnelRequest(missing); err == nil || !strings.Contains(err.Error(), "enter the listening server address") {
+		t.Fatalf("custom TLS accepted without an explicit listening address: %v", err)
+	}
 	settings, err := c.managedTunnelRequest(req)
 	if err != nil || settings.EntryHost != req.DialHost || settings.ServerName != req.DialHost || settings.Certificate != req.Certificate {
 		t.Fatalf("custom reverse certificate not preserved: %v", err)
@@ -956,6 +1108,73 @@ func TestManagedTunnelCertificateSettings(t *testing.T) {
 	}
 }
 
+func TestCustomTLSServiceAndStandbyRequireEachListeningAddress(t *testing.T) {
+	admin := strings.Repeat("a", 32)
+	tokens := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}
+	profiles := map[string]NodeProfile{
+		"entry": {TunnelHost: "entry.example.com"},
+		"east":  {TunnelHost: "east.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("e", 32)},
+		"west":  {TunnelHost: "west.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("f", 32)},
+	}
+	for _, direction := range []string{"direct", "reverse"} {
+		t.Run(direction, func(t *testing.T) {
+			c, err := NewController(admin, tokens, profiles)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for id := range tokens {
+				c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), RouteStandby: true, RouteAutomation: true, Engines: []Engine{WildPaqet}}
+			}
+			req := ServiceRequest{ID: "service", Entry: "entry", Exits: []string{"east", "west"},
+				Engine: WildPaqet, Carrier: "h2", Direction: direction, TLSMode: "custom",
+				Certificate: "/etc/wildcontrol/tls/fullchain.pem", KeyFile: "/etc/wildcontrol/tls/privkey.pem",
+				TunnelPort: 7100, Mappings: []ServiceMapping{{Port: 8444, Target: "127.0.0.1:443"}}}
+			if _, _, err := c.planService(req); err == nil || len(c.jobs) != 0 {
+				t.Fatal("custom TLS service queued native jobs with missing listener addresses")
+			}
+			req.TLSAddresses = map[string]string{"east": "custom-east.example.com", "west": "custom-west.example.com"}
+			if direction == "reverse" {
+				req.TLSAddresses = map[string]string{"entry": "custom-entry.example.com"}
+			}
+			service, _, err := c.planService(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			published := service.Ports[0].Route
+			entry := c.nodes["entry"]
+			entry.Routes = []RouteStatus{{ID: published.ID, Spec: &published, Ready: true}}
+			c.nodes["entry"] = entry
+			service.Ports[0].State = "published"
+			c.services[service.ID] = service
+			check := func(candidates []RouteCandidate, hosts map[string]string) {
+				t.Helper()
+				for _, candidate := range candidates {
+					settings := c.tunnels[candidate.Instance].Settings
+					host, listener := settings.ExitHost, settings.Exit
+					if settings.reverse() {
+						host, listener = settings.EntryHost, settings.Entry
+					}
+					if host != hosts[listener] || settings.ServerName != host {
+						t.Fatalf("wrong custom TLS host for %s: %q", listener, host)
+					}
+				}
+			}
+			check(published.Candidates, req.TLSAddresses)
+			backup := serviceBackupRequest{Engine: WildPaqet, Carrier: "direct", Direction: direction, TLSMode: "custom",
+				Certificate: req.Certificate, KeyFile: req.KeyFile}
+			if _, _, err := c.planServiceBackup(service.ID, backup); err == nil || len(c.tunnels) != 2 {
+				t.Fatal("standby accepted missing TLS listener addresses or changed tunnel state")
+			}
+			backup.TLSAddresses = req.TLSAddresses
+			extended, _, err := c.planServiceBackup(service.ID, backup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(extended.Ports[0].Route.Candidates[2:], backup.TLSAddresses)
+		})
+	}
+}
+
 func TestManagedEngineDirections(t *testing.T) {
 	c, err := NewController(strings.Repeat("a", 32), map[string]string{"iran": strings.Repeat("b", 32), "usa": strings.Repeat("c", 32)},
 		map[string]NodeProfile{"iran": {TunnelHost: "iran.example.com"}, "usa": {TunnelHost: "usa.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("p", 32)}})
@@ -967,7 +1186,9 @@ func TestManagedEngineDirections(t *testing.T) {
 		carrier string
 	}{
 		{WildPaqet, "stealth"}, {WildPaqet, "h2"}, {WildPaqet, "direct"},
-		{WildGuard, "tcp-tls"}, {WildSpeed, "tcp"}, {WildBack, "tcp"}, {WildBack, "wssmux"},
+		{WildGuard, "tcp-mux"}, {WildGuard, "tcp-tls"}, {WildGuard, "ws-mux"}, {WildGuard, "wss"},
+		{WildSpeed, "tcp"}, {WildSpeed, "tls"}, {WildSpeed, "ws"}, {WildSpeed, "wss"}, {WildSpeed, "quic"}, {WildSpeed, "quicv2"}, {WildSpeed, "kcp"},
+		{WildBack, "tcp"}, {WildBack, "tcpmux"}, {WildBack, "ws"}, {WildBack, "wsmux"}, {WildBack, "wss"}, {WildBack, "wssmux"},
 	} {
 		for _, direction := range []string{"direct", "reverse"} {
 			t.Run(string(candidate.engine)+"/"+candidate.carrier+"/"+direction, func(t *testing.T) {
@@ -1031,5 +1252,171 @@ func TestManagedEngineDirections(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestServiceStandbyTunnelsKeepPublishedListeners(t *testing.T) {
+	credential := strings.Repeat("a", 32)
+	tokens := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}
+	profiles := map[string]NodeProfile{
+		"entry": {TunnelHost: "entry.example.com"},
+		"east":  {TunnelHost: "east.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("e", 32)},
+		"west":  {TunnelHost: "west.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("f", 32)},
+	}
+	c, err := NewController(credential, tokens, profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range tokens {
+		c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), RouteStandby: true, RouteAutomation: true, Engines: []Engine{WildPaqet, WildGuard}}
+	}
+	plan, _, err := c.planService(ServiceRequest{ID: "multi", Entry: "entry", Exits: []string{"east", "west"},
+		Engine: WildPaqet, Carrier: "stealth", TunnelPort: 7100, Optimize: true,
+		Mappings: []ServiceMapping{{Port: 8444, Target: "127.0.0.1:443"}, {Port: 8445, Target: "127.0.0.1:53", Protocol: "both"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := func(id, state string) {
+		tunnel := c.tunnels[id]
+		job := c.jobs[tunnel.CurrentJob]
+		job.State, job.Deployment = "succeeded", nil
+		tunnel.State, tunnel.CurrentJob, tunnel.EntryDeployment = state, "", nil
+		c.tunnels[id], c.jobs[job.ID] = tunnel, job
+	}
+	entry := c.nodes["entry"]
+	for _, mapping := range plan.Ports {
+		for _, candidate := range mapping.Route.Candidates {
+			finish(candidate.Instance, "active")
+		}
+		spec := mapping.Route
+		spec.Candidates = spec.Candidates[:1] // Existing listener has a manually selected primary.
+		entry.Routes = append(entry.Routes, RouteStatus{ID: spec.ID, Spec: &spec, Ready: true, Active: spec.Candidates[0].Instance})
+	}
+	c.nodes["entry"] = entry
+	plan.Ports[0].State, plan.Ports[1].State = "publishing", "publishing"
+	c.services[plan.ID] = plan
+	west := c.nodes["west"]
+	west.Engines = []Engine{WildPaqet}
+	c.nodes["west"] = west
+	req := serviceBackupRequest{Engine: WildGuard, Carrier: "tcp-tls"}
+	if _, _, err := c.planServiceBackup(plan.ID, req); err == nil || len(c.tunnels) != 4 || len(c.jobs) != 4 {
+		t.Fatalf("unsupported exit did not roll back the batch: %v", err)
+	}
+	west.Engines = []Engine{WildPaqet, WildGuard}
+	c.nodes["west"] = west
+	east := c.nodes["east"]
+	east.BoundPorts = []uint16{7101, 7103}
+	c.nodes["east"] = east
+	request := httptest.NewRequest(http.MethodPost, "/v1/services/multi/standby-tunnels",
+		strings.NewReader(`{"engine":"wildguard","carrier":"tcp-tls"}`))
+	request.Header.Set("Authorization", "Bearer "+credential)
+	response := httptest.NewRecorder()
+	c.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("standby request failed: %s", response.Body.String())
+	}
+	updated := c.services[plan.ID]
+	for _, mapping := range updated.Ports {
+		if len(mapping.Route.Candidates) != 4 || mapping.Route.Listen != c.reportedRoute("entry", mapping.Route.ID).Spec.Listen {
+			t.Fatalf("unexpected standby plan: %+v", mapping)
+		}
+		for _, candidate := range mapping.Route.Candidates[2:] {
+			tunnel := c.tunnels[candidate.Instance]
+			if !candidate.Standby || !candidate.StandbyDisabled || tunnel.Target != mapping.Target || tunnel.Protocol != mapping.Route.Protocol ||
+				tunnel.Settings.TunnelPort < 7100 || (tunnel.Exit == "east" && tunnel.Settings.TunnelPort <= 7103) {
+				t.Fatalf("wrong backup tunnel: %+v", tunnel)
+			}
+		}
+	}
+	if err := c.reconcileServices(); err != nil || len(c.jobs) != 8 {
+		t.Fatalf("published before standby verification: %v", err)
+	}
+	for index, mapping := range updated.Ports {
+		for _, candidate := range mapping.Route.Candidates[2:] {
+			state := "active"
+			if index == 1 {
+				state = "failed"
+			}
+			finish(candidate.Instance, state)
+		}
+	}
+	if err := c.reconcileServices(); err != nil {
+		t.Fatal(err)
+	}
+	published, failed := c.services[plan.ID].Ports[0], c.services[plan.ID].Ports[1]
+	spec := c.jobs[published.RouteJob].Route
+	if spec == nil || spec.Listen != entry.Routes[0].Spec.Listen || !spec.Optimize || len(spec.Candidates) != 3 ||
+		spec.Candidates[0] != entry.Routes[0].Spec.Candidates[0] || !spec.Candidates[1].Standby || !spec.Candidates[2].Standby {
+		t.Fatalf("published route did not preserve the listener and its primary: %+v", spec)
+	}
+	if failed.State != "failed" || failed.RouteJob != "" {
+		t.Fatalf("failed standby deployment modified the other listener: %+v", failed)
+	}
+	job := c.jobs[published.RouteJob]
+	job.State = "succeeded"
+	c.jobs[job.ID] = job
+	entry.Routes[0].Spec = job.Route
+	c.nodes["entry"] = entry
+	primary := c.tunnels[published.Route.Candidates[0].Instance]
+	primary.State = "stopped"
+	c.tunnels[primary.ID] = primary
+	candidate := published.Route.Candidates[2].Instance
+	toggle := httptest.NewRequest(http.MethodPost, "/v1/tunnels/"+candidate+"/auto-failover", strings.NewReader(`{"enabled":true}`))
+	toggle.Header.Set("Authorization", "Bearer "+credential)
+	response = httptest.NewRecorder()
+	c.Handler().ServeHTTP(response, toggle)
+	if response.Code != http.StatusOK {
+		t.Fatalf("toggle failed: %s", response.Body.String())
+	}
+	mapping := c.services[plan.ID].Ports[0]
+	queued := c.jobs[mapping.RouteJob].Route
+	if queued.Listen != spec.Listen || !queued.automaticCandidate(candidate) ||
+		queued.automaticCandidate(published.Route.Candidates[3].Instance) {
+		t.Fatalf("toggle changed another standby or the public listener: %+v", queued)
+	}
+}
+
+func TestRoutePrefersPrimaryBeforeStandby(t *testing.T) {
+	now := time.Now()
+	spec := RouteSpec{ID: "service", Node: "entry", Listen: "127.0.0.1:8444", IntervalSeconds: 60, Policy: Latency, Optimize: true}
+	for i := 0; i < 2*maxPathsPerTier; i++ {
+		spec.Candidates = append(spec.Candidates, RouteCandidate{
+			Instance: fmt.Sprintf("path-%d", i), Address: fmt.Sprintf("127.0.0.1:%d", 20000+i), Standby: i >= maxPathsPerTier,
+		})
+	}
+	if err := spec.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	primary, alternate := spec.Candidates[0].Instance, spec.Candidates[maxPathsPerTier].Instance
+	measure := func(id string, rtt float64) Measurement {
+		return Measurement{CandidateID: id, Source: "entry", Destination: "exit", Workload: "probe", MeasuredAt: now,
+			Verified: true, Sent: 24, Received: 24, P95RTTMS: rtt, UploadMbps: 100, DownloadMbps: 100}
+	}
+	r := &routeRuntime{spec: spec, failures: map[string]int{}, healthFailures: map[string]int{}, trials: map[string][]Trial{}}
+	samples := []Measurement{measure(primary, 60), measure(alternate, 5)}
+	r.evaluate(t.Context(), nil, samples, now, 0, nil)
+	if r.status.Active != primary {
+		t.Fatalf("startup selected %q instead of primary", r.status.Active)
+	}
+	later := now.Add(3 * time.Minute)
+	for i := 0; i < 3; i++ {
+		r.evaluate(t.Context(), nil, samples, later, 0, nil)
+	}
+	if r.status.Active != primary {
+		t.Fatalf("optimization selected standby %q", r.status.Active)
+	}
+	for i := 0; i < 2; i++ {
+		r.applyHealth(map[string]bool{primary: false, alternate: true}, 0, later, nil)
+	}
+	if r.status.Active != alternate {
+		t.Fatalf("failed primary did not switch to standby: %q", r.status.Active)
+	}
+	disabled := spec
+	disabled.Candidates = slices.Clone(spec.Candidates)
+	disabled.Candidates[maxPathsPerTier].StandbyDisabled = true
+	r.replace(disabled, nil)
+	r.evaluate(t.Context(), nil, samples[1:], later, 1, nil)
+	if r.status.Active != "" {
+		t.Fatalf("disabled standby was selected after primary failure: %q", r.status.Active)
 	}
 }

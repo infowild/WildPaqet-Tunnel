@@ -77,6 +77,7 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 31000), TCP) as tcp, socketse
         with tempfile.TemporaryDirectory(prefix="wildpaqet-raw-") as temp:
             root = pathlib.Path(temp)
             secret = secrets.token_hex(32)
+            replacement_secret = secrets.token_hex(32)
             transport = {"protocol": "kcp", "conn": 2, "kcp": {"mode": "fast", "block": "aes-128-gcm", "key": secret, "smuxkalive": 2, "smuxktimeout": 8}}
             listener = "entry" if reverse else "exit"
             dialer = "exit" if reverse else "entry"
@@ -135,10 +136,23 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 31000), TCP) as tcp, socketse
                 start(restart)
                 wait_for(lambda: traffic_ready(port + 1))
                 wait_for(lambda: health("entry") == 2 and health("exit") == 2)
-                print(f"PASS raw KCP {'reverse' if reverse else 'direct'} TCP, UDP, pool and reconnect", flush=True)
+                # Recreate both ends with a fresh key and the same addresses
+                # and ports after the original pair has fully stopped.
+                stop(dialer)
+                stop(listener)
+                for config_path in native.values():
+                    config = json.loads(config_path.read_text())
+                    config["transport"]["kcp"]["key"] = replacement_secret
+                    config_path.write_text(json.dumps(config))
+                start(listener)
+                wait_for(lambda: (root / (listener + ".json")).exists())
+                start(dialer)
+                wait_for(lambda: health("entry") == 2 and health("exit") == 2)
+                wait_for(lambda: traffic_ready(port + 1))
+                print(f"PASS raw KCP {'reverse' if reverse else 'direct'} TCP, UDP, pool, reconnect and recreation", flush=True)
             except Exception:
                 for log in root.glob("*.log"):
-                    print(log.name, log.read_text().replace(secret, "[redacted]"))
+                    print(log.name, log.read_text().replace(secret, "[redacted]").replace(replacement_secret, "[redacted]"))
                 raise
             finally:
                 for node in list(processes):

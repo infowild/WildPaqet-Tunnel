@@ -17,18 +17,24 @@ import (
 )
 
 type RouteCandidate struct {
-	Instance string `json:"instance"`
-	Address  string `json:"address"`
+	Instance        string `json:"instance"`
+	Address         string `json:"address"`
+	Standby         bool   `json:"standby,omitempty"`
+	StandbyDisabled bool   `json:"standby_disabled,omitempty"`
 }
+
+const maxPathsPerTier = 8
+
 type RouteSpec struct {
-	ID              string           `json:"id"`
-	Node            string           `json:"node"`
-	Listen          string           `json:"listen"`
-	Protocol        string           `json:"protocol,omitempty"`
-	Candidates      []RouteCandidate `json:"candidates"`
-	Policy          Policy           `json:"policy"`
-	Optimize        bool             `json:"optimize"`
-	IntervalSeconds int              `json:"interval_seconds"`
+	ID                   string           `json:"id"`
+	Node                 string           `json:"node"`
+	Listen               string           `json:"listen"`
+	Protocol             string           `json:"protocol,omitempty"`
+	Candidates           []RouteCandidate `json:"candidates"`
+	Policy               Policy           `json:"policy"`
+	Optimize             bool             `json:"optimize"`
+	IntervalSeconds      int              `json:"interval_seconds"`
+	EntryStandbyDisabled bool             `json:"entry_standby_disabled,omitempty"`
 }
 type RouteStatus struct {
 	ID              string          `json:"id"`
@@ -72,7 +78,7 @@ type routeRuntime struct {
 }
 
 func (s RouteSpec) Validate() error {
-	if !validID(s.ID) || !validID(s.Node) || len(s.Candidates) < 1 || len(s.Candidates) > 8 || s.IntervalSeconds < 15 || s.IntervalSeconds > 3600 {
+	if !validID(s.ID) || !validID(s.Node) || len(s.Candidates) < 1 || len(s.Candidates) > 2*maxPathsPerTier || s.IntervalSeconds < 15 || s.IntervalSeconds > 3600 {
 		return fmt.Errorf("invalid route configuration")
 	}
 	if s.Policy != Balanced && s.Policy != Latency && s.Policy != Throughput {
@@ -86,7 +92,14 @@ func (s RouteSpec) Validate() error {
 	}
 	seen := make(map[string]bool)
 	addresses := make(map[string]bool)
+	standbys := 0
 	for _, c := range s.Candidates {
+		if c.StandbyDisabled && !c.Standby {
+			return fmt.Errorf("only standby candidates can have automatic failover disabled")
+		}
+		if c.Standby {
+			standbys++
+		}
 		host, _, err := splitEndpoint(c.Address)
 		if !validID(c.Instance) || seen[c.Instance] || addresses[c.Address] || err != nil || !net.ParseIP(host).IsLoopback() {
 			return fmt.Errorf("route candidates must be distinct local forwarding endpoints")
@@ -94,7 +107,28 @@ func (s RouteSpec) Validate() error {
 		seen[c.Instance] = true
 		addresses[c.Address] = true
 	}
+	if standbys > maxPathsPerTier || len(s.Candidates)-standbys > maxPathsPerTier {
+		return fmt.Errorf("a route supports up to eight primary and eight standby paths")
+	}
 	return nil
+}
+
+func (s RouteSpec) isStandby(id string) bool {
+	for _, candidate := range s.Candidates {
+		if candidate.Instance == id {
+			return candidate.Standby
+		}
+	}
+	return false
+}
+
+func (s RouteSpec) automaticCandidate(id string) bool {
+	for _, candidate := range s.Candidates {
+		if candidate.Instance == id {
+			return !candidate.StandbyDisabled
+		}
+	}
+	return false
 }
 
 func startRoute(ctx context.Context, spec RouteSpec, probes map[string]ProbeConfig, client *http.Client) (*routeRuntime, error) {
@@ -283,9 +317,14 @@ func (r *routeRuntime) replace(spec RouteSpec, probes map[string]ProbeConfig) {
 	clear(r.qualityReasons)
 	r.relayFailure = ""
 	if !unchanged[r.status.Active] {
-		r.status.HealthCheckedAt = time.Time{}
 		r.status.Previous = r.status.Active
 		r.status.Active = ""
+		if spec.isStandby(r.status.Previous) && !spec.automaticCandidate(r.status.Previous) {
+			r.status.Active = r.bestHealthyVerified(time.Now())
+		}
+		if r.status.Active == "" {
+			r.status.HealthCheckedAt = time.Time{}
+		}
 	}
 	r.status.Reason = "route configuration updated; verifying candidates"
 	r.requestCheck()
@@ -337,7 +376,7 @@ func (r *routeRuntime) editedCandidate(id string, fresh *Measurement) {
 	}
 	r.status.Health[id] = true
 	r.status.HealthCheckedAt = now
-	if r.status.Active == "" {
+	if r.status.Active == "" && r.spec.automaticCandidate(id) {
 		r.status.Active = id
 	}
 	r.status.Reason = "edited path verified"
@@ -400,7 +439,7 @@ func (r *routeRuntime) relay(ctx context.Context, local net.Conn) {
 	}
 	for _, id := range order {
 		for _, c := range spec.Candidates {
-			if c.Instance == id {
+			if c.Instance == id && !c.StandbyDisabled {
 				dialer := net.Dialer{Timeout: 3 * time.Second}
 				candidate, err := dialer.DialContext(ctx, "tcp", c.Address)
 				if err == nil {
@@ -551,7 +590,7 @@ func (r *routeRuntime) applyHealth(health map[string]bool, revision uint64, now 
 	r.status.Health, r.status.HealthCheckedAt = effective, now
 	r.probeFailures = failures
 	active := r.status.Active
-	if active != "" && r.healthFailures[active] < 2 {
+	if active != "" && r.spec.automaticCandidate(active) && r.healthFailures[active] < 2 {
 		return
 	}
 	next := r.bestHealthyVerified(now)
@@ -591,7 +630,7 @@ func (r *routeRuntime) bestHealthyVerified(now time.Time) string {
 	}
 	var measurements []Measurement
 	for id, m := range r.verified {
-		if r.status.Health[id] {
+		if r.status.Health[id] && r.spec.automaticCandidate(id) {
 			m.Destination = "route-" + r.spec.ID
 			measurements = append(measurements, m)
 		}
@@ -600,12 +639,18 @@ func (r *routeRuntime) bestHealthyVerified(now time.Time) string {
 	if err != nil {
 		return ""
 	}
+	backup := ""
 	for _, candidate := range ranked {
 		if candidate.Eligible {
-			return candidate.CandidateID
+			if !r.spec.isStandby(candidate.CandidateID) {
+				return candidate.CandidateID
+			}
+			if backup == "" {
+				backup = candidate.CandidateID
+			}
 		}
 	}
-	return ""
+	return backup
 }
 
 func routeTargets(interval int) Targets {
@@ -664,8 +709,8 @@ func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measur
 			r.verified[rec.CandidateID] = byID[rec.CandidateID]
 		}
 		up, observed := r.status.Health[rec.CandidateID]
-		eligible[rec.CandidateID] = rec.Eligible && (!observed || up)
-		if eligible[rec.CandidateID] && best == "" {
+		eligible[rec.CandidateID] = rec.Eligible && (!observed || up) && spec.automaticCandidate(rec.CandidateID)
+		if eligible[rec.CandidateID] && (best == "" || (spec.isStandby(best) && !spec.isStandby(rec.CandidateID))) {
 			best = rec.CandidateID
 		}
 	}
@@ -680,9 +725,12 @@ func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measur
 	}
 	healthyVerified := r.status.Health[active] && !r.status.HealthCheckedAt.IsZero() &&
 		now.Sub(r.status.HealthCheckedAt) <= routeHealthMaxAge && r.hasFreshVerified(active, now)
-	if active == "" || (r.failures[active] >= 2 && !healthyVerified) {
-		if best == "" {
-			best = r.bestHealthyVerified(now)
+	if !spec.automaticCandidate(active) || (r.failures[active] >= 2 && !healthyVerified) {
+		if best == "" || spec.isStandby(best) {
+			healthy := r.bestHealthyVerified(now)
+			if best == "" || (healthy != "" && !spec.isStandby(healthy)) {
+				best = healthy
+			}
 		}
 		if best == "" {
 			r.status.Active = ""
@@ -699,7 +747,8 @@ func (r *routeRuntime) evaluate(ctx context.Context, client *http.Client, measur
 		r.mu.Unlock()
 		return
 	}
-	if !r.spec.Optimize || !eligible[active] || best == "" || best == active || now.Sub(r.lastSwitch) < 2*time.Minute {
+	if !r.spec.Optimize || !eligible[active] || best == "" || best == active ||
+		spec.isStandby(best) != spec.isStandby(active) || now.Sub(r.lastSwitch) < 2*time.Minute {
 		r.mu.Unlock()
 		return
 	}

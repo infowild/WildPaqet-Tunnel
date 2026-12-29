@@ -50,7 +50,7 @@ func (c *Controller) preparePoolTrial(input TunnelRequest) (TunnelRequest, *Rout
 			break
 		}
 	}
-	if route == nil || route.Spec == nil || !route.Spec.Optimize || route.Active != baseline.ID || len(route.Spec.Candidates) >= 8 {
+	if route == nil || route.Spec == nil || !route.Spec.Optimize || route.Active != baseline.ID {
 		return input, nil, fmt.Errorf("select the active candidate of an optimization-enabled route with spare capacity")
 	}
 	for _, job := range c.jobs {
@@ -105,7 +105,7 @@ func (c *Controller) preparePoolTrial(input TunnelRequest) (TunnelRequest, *Rout
 		return input, nil, fmt.Errorf("trial must use independent ports")
 	}
 	spec := *route.Spec
-	spec.Candidates = append(append([]RouteCandidate(nil), spec.Candidates...), RouteCandidate{Instance: req.ID, Address: req.EntryForward})
+	spec.Candidates = append(append([]RouteCandidate(nil), spec.Candidates...), RouteCandidate{Instance: req.ID, Address: req.EntryForward, Standby: spec.isStandby(baseline.ID), StandbyDisabled: !spec.automaticCandidate(baseline.ID)})
 	if err := spec.Validate(); err != nil {
 		return input, nil, err
 	}

@@ -50,6 +50,14 @@ jobs:
       - name: Verify manager syntax
         run: bash -n wildpaqet.sh
 
+      - name: Verify V4 release version
+        if: startsWith(github.ref, 'refs/tags/core-v4')
+        run: |
+          version=$(awk -F '"' '/^const Version[[:space:]]*=/ { print $2; exit }' core/internal/buildinfo/buildinfo.go)
+          installer_tag=$(sed -n 's/^tag=//p' scripts/easy-install-v4.sh)
+          test "core-$version" = "$GITHUB_REF_NAME"
+          test "$installer_tag" = "$GITHUB_REF_NAME"
+
       - name: Test manager pairing code
         run: bash .github/tests/pairing-code.sh
 
@@ -314,13 +322,13 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           case "$ARCH" in
-            amd64) checksum=6840e4755ce935ff4dc5fef3b623839807c6ab6e215c55ebc7e64650a74a19bf ;;
-            arm64) checksum=790ff26eae15c66bedb57b35d440339799d9ebb9b5ea1e79e676693c9780b823 ;;
+            amd64) checksum=48e5c035eed3d2eab2795cbadeac0c687a855a999251f7357f9899bf67c477d1 ;;
+            arm64) checksum=8ecb399049027346154c742469fd283aa5b167a8f92bc4270754b3a74d9c7754 ;;
             *) exit 2 ;;
           esac
-          previous="$RUNNER_TEMP/wildpaqet-rc22-$ARCH.tar.gz"
+          previous="$RUNNER_TEMP/wildpaqet-rc23-$ARCH.tar.gz"
           curl --fail --silent --show-error --location --retry 3 --max-time 180 \
-            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.22/wildpaqet-v4-linux-$ARCH.tar.gz"
+            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.23/wildpaqet-v4-linux-$ARCH.tar.gz"
           printf '%s  %s\n' "$checksum" "$previous" | sha256sum --check
           sudo unshare --mount --propagation private bash .github/tests/v4-fresh-agent-install.sh \
             "dist-v4/wildpaqet-v4-linux-$ARCH.tar.gz" "$previous"

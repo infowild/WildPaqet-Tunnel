@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,6 +139,18 @@ func TestEntryReadinessRequiresFreshHealthAndAllListeners(t *testing.T) {
 		t.Fatal(err)
 	}
 	route.mu.Lock()
+	route.spec.EntryStandbyDisabled = true
+	route.mu.Unlock()
+	if CheckRouteReady(address, "edge") == nil || !route.snapshot().Ready {
+		t.Fatal("disabled server standby advertised readiness or lost its diagnostic state")
+	}
+	route.mu.Lock()
+	route.spec.EntryStandbyDisabled = false
+	route.mu.Unlock()
+	if err := CheckRouteReady(address, "edge"); err != nil {
+		t.Fatal(err)
+	}
+	route.mu.Lock()
 	route.status.HealthCheckedAt = now.Add(-time.Minute)
 	route.mu.Unlock()
 	if CheckRouteReady(address, "edge") == nil || CheckRouteReady(address, "missing") == nil || CheckRouteReady("192.0.2.1:8080", "edge") == nil {
@@ -176,7 +192,7 @@ func TestStandbyPreservesExistingPublicPortsAndThreeExits(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id := range tokens {
-		c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), Online: true, EntryHealth: true, Engines: []Engine{WildPaqet}}
+		c.nodes[id] = NodeStatus{ID: id, LastSeen: time.Now(), Online: true, EntryHealth: true, RouteAutomation: true, Engines: []Engine{WildPaqet}}
 	}
 	source, _, err := c.planService(ServiceRequest{ID: "existing", Entry: "iran-one", Exits: []string{"east", "west", "north"}, Engine: WildPaqet, Carrier: "stealth", TunnelPort: 7100,
 		Mappings: []ServiceMapping{{Port: 8443, Target: "127.0.0.1:443", Protocol: "tcp"}, {Port: 8053, Target: "127.0.0.1:53", Protocol: "both"}}})
@@ -348,6 +364,20 @@ func TestStandbyPreservesExistingPublicPortsAndThreeExits(t *testing.T) {
 	if w := request(cutoverPath, cutover, true); w.Code != 409 {
 		t.Fatalf("stale data-plane health passed cutover checks: %d %s", w.Code, w.Body)
 	}
+	for _, port := range c.services[plan.ID].Ports {
+		if !port.Route.EntryStandbyDisabled || !c.jobs[port.RouteJob].Route.EntryStandbyDisabled {
+			t.Fatalf("new standby %s was exposed for automatic cutover", port.Route.ID)
+		}
+	}
+	if w := request("/v1/standby/"+plan.ID+"/auto-failover", map[string]bool{"enabled": true}, true); w.Code != 200 {
+		t.Fatalf("could not enable automatic server failover: %d %s", w.Code, w.Body)
+	}
+	for _, port := range c.services[plan.ID].Ports {
+		job := c.jobs[port.RouteJob]
+		if job.State != "pending" || job.Route == nil || job.Route.EntryStandbyDisabled || job.Route.Listen != port.Route.Listen {
+			t.Fatalf("server toggle did not queue a readiness update for %s", port.Route.ID)
+		}
+	}
 }
 
 func TestStandbyAutomaticallyAllocatesReversePortOnStandby(t *testing.T) {
@@ -386,7 +416,7 @@ func TestStandbyAutomaticallyAllocatesReversePortOnStandby(t *testing.T) {
 	standby.BoundPorts = []uint16{7200}
 	c.nodes[standby.ID] = standby
 
-	req := standbyRequest{Primary: primary.ID, Standby: standby.ID, Routes: []string{route.ID}}
+	req := standbyRequest{Primary: primary.ID, Standby: standby.ID, Routes: []string{route.ID}, AutoFailover: true}
 	preview, code, err := c.planStandby(req, false)
 	if err != nil || code != 200 || len(preview.Ports) != 1 || len(preview.Ports[0].Paths) != 1 {
 		t.Fatalf("preview: %d %+v %v", code, preview, err)
@@ -546,6 +576,427 @@ func TestSharedControllerReplicas(t *testing.T) {
 	if res := request(b, "POST", "/v1/nodes/enroll", admin, `{"id":"node"}`); res.Code != 409 {
 		t.Fatal("revoked node could re-enroll through peer")
 	}
+}
+
+func TestSharedControllerPanelBackupRestore(t *testing.T) {
+	dsn := os.Getenv("WILD_V4_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set WILD_V4_TEST_POSTGRES_DSN to test a disposable TLS PostgreSQL database")
+	}
+	admin, newAdmin := strings.Repeat("a", 32), strings.Repeat("h", 32)
+	ids := []string{"entry", "east", "west"}
+	tokens := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}
+	profiles := map[string]NodeProfile{
+		"entry": {TunnelHost: "entry.example.com"},
+		"east":  {TunnelHost: "east.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("e", 32)},
+		"west":  {TunnelHost: "west.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("f", 32)},
+	}
+	tag := strconv.FormatInt(time.Now().UnixNano(), 36)
+	sourceConfig := DatabaseConfig{DSN: dsn, Cluster: "backup-source-" + tag}
+	destinationConfig := DatabaseConfig{DSN: dsn, Cluster: "backup-destination-" + tag}
+	open := func(cfg DatabaseConfig, credential string) *SharedController {
+		t.Helper()
+		c, err := NewSharedController(t.Context(), cfg, credential, tokens, profiles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	source := open(sourceConfig, admin)
+	destination := open(destinationConfig, newAdmin)
+	send := func(c *SharedController, method, path, credential, mediaType string, data []byte, status int) []byte {
+		t.Helper()
+		r := httptest.NewRequest(method, path, bytes.NewReader(data)).WithContext(t.Context())
+		r.Header.Set("Authorization", "Bearer "+credential)
+		r.Header.Set("Content-Type", mediaType)
+		r.Header.Set(routeStandbyHeader, "1")
+		r.Header.Set(routeAutomationHeader, "1")
+		w := httptest.NewRecorder()
+		c.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s returned %d, want %d: %.512s", method, path, w.Code, status, w.Body.Bytes())
+		}
+		return w.Body.Bytes()
+	}
+	post := func(c *SharedController, path, credential string, body any, status int) []byte {
+		t.Helper()
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return send(c, http.MethodPost, path, credential, "application/json", data, status)
+	}
+	reports := make(map[string]Report)
+	heartbeat := func(c *SharedController, id string) *Job {
+		t.Helper()
+		var job *Job
+		data := post(c, "/v1/nodes/"+id+"/report", tokens[id], reports[id], http.StatusOK)
+		if err := json.Unmarshal(data, &job); err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	for _, id := range ids {
+		reports[id] = Report{Engines: []Engine{WildPaqet, WildGuard}}
+		heartbeat(source, id)
+	}
+	// Reserve distinct public ports together before selecting the fixture ports.
+	var reserved []net.Listener
+	var mappings []ServiceMapping
+	for index, protocol := range []string{"tcp", "both"} {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { listener.Close() })
+		reserved = append(reserved, listener)
+		target := net.JoinHostPort("127.0.0.1", strconv.Itoa(8443+index))
+		mappings = append(mappings, ServiceMapping{Port: listener.Addr().(*net.TCPAddr).Port, Target: target, Protocol: protocol})
+	}
+	for _, listener := range reserved {
+		_ = listener.Close()
+	}
+	post(source, "/v1/services", admin, ServiceRequest{ID: "multi", Entry: "entry", Exits: ids[1:],
+		Engine: WildPaqet, Carrier: "stealth", TunnelPort: 7100, ListenHost: "127.0.0.1", Optimize: true, Mappings: mappings}, http.StatusOK)
+	inspection := &Inspection{Logs: strings.Repeat("inspection data\n", 4000)}
+	drain := func() {
+		t.Helper()
+		for range 30 {
+			idle := true
+			for _, id := range ids {
+				job := heartbeat(source, id)
+				report := reports[id]
+				report.Result = nil
+				if job != nil {
+					idle = false
+					result := &Job{ID: job.ID, State: "succeeded"}
+					switch job.Action {
+					case "deploy":
+						report.Instances = append(report.Instances, InstanceStatus{ID: job.Instance,
+							Engine: job.Deployment.Engine, State: "active", Installed: true, Telemetry: &Telemetry{TXBytes: 10, RXBytes: 20}})
+					case "probe":
+						result.Measurement = &Measurement{CandidateID: job.Instance, Source: id, Verified: true, Sent: 24, Received: 24}
+					case "route":
+						status := RouteStatus{ID: job.Instance, Spec: job.Route, Active: job.Route.Candidates[0].Instance, Ready: true}
+						report.Routes = slices.DeleteFunc(report.Routes, func(route RouteStatus) bool { return route.ID == status.ID })
+						report.Routes = append(report.Routes, status)
+					case "inspect":
+						result.Inspection = inspection
+					default:
+						t.Fatalf("unexpected Agent job: %s", job.Action)
+					}
+					report.Result = result
+				}
+				reports[id] = report
+			}
+			if idle {
+				return
+			}
+		}
+		t.Fatal("source did not reach a stable state")
+	}
+	drain()
+	post(source, "/v1/services/multi/standby-tunnels", admin, serviceBackupRequest{Engine: WildGuard, Carrier: "tcp-tls"}, http.StatusOK)
+	drain()
+	if len(reports["entry"].Routes) != 2 || len(reports["entry"].Instances) != 8 {
+		t.Fatal("source did not deploy two public listeners and eight tunnel pairs")
+	}
+	for _, route := range reports["entry"].Routes {
+		if !route.Spec.Candidates[2].StandbyDisabled || !route.Spec.Candidates[3].StandbyDisabled {
+			t.Fatalf("fresh standby paths on %s were not disabled by default", route.ID)
+		}
+		post(source, "/v1/tunnels/"+route.Spec.Candidates[2].Instance+"/auto-failover", admin,
+			map[string]bool{"enabled": true}, http.StatusOK)
+	}
+	drain()
+	// Realistic accumulated inspection history makes the encrypted upload exceed
+	// the ordinary API's 1 MiB limit.
+	for range 17 {
+		post(source, "/v1/jobs", admin, map[string]string{"node": "entry", "action": "inspect", "instance": reports["entry"].Instances[0].ID}, http.StatusOK)
+		drain()
+	}
+	get := func(c *SharedController, endpoint, credential string) []byte {
+		t.Helper()
+		return send(c, http.MethodGet, "/v1/"+endpoint, credential, "", nil, http.StatusOK)
+	}
+	endpoints := []string{"services", "tunnels", "jobs"}
+	expected := make(map[string][]byte)
+	for _, endpoint := range endpoints {
+		expected[endpoint] = get(source, endpoint, admin)
+	}
+	password := "postgres integration backup passphrase"
+	export := post(source, "/v1/backup/export", admin, map[string]string{"passphrase": password}, http.StatusOK)
+	if len(export) <= 1<<20 {
+		t.Fatalf("backup fixture must exceed the normal request limit, got %d bytes", len(export))
+	}
+	upload := func(action, digest string, file []byte, status int) []byte {
+		t.Helper()
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		if err := form.WriteField("passphrase", password); err != nil {
+			t.Fatal(err)
+		}
+		if digest != "" {
+			if err := form.WriteField("confirmation", digest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		part, err := form.CreateFormFile("backup", "panel.wpaqbackup")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(file); err != nil {
+			t.Fatal(err)
+		}
+		if err := form.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return send(destination, http.MethodPost, "/v1/backup/"+action, newAdmin, form.FormDataContentType(), body.Bytes(), status)
+	}
+	var review panelBackupPreview
+	if err := json.Unmarshal(upload("preview", "", export, http.StatusOK), &review); err != nil ||
+		review.Block != "" || review.Nodes != 3 || review.Tunnels != 8 || review.Services != 1 || review.Jobs != 47 {
+		t.Fatalf("unexpected restore preview: %+v (%v)", review, err)
+	}
+	if got := strings.TrimSpace(string(get(destination, "services", newAdmin))); got != "[]" {
+		t.Fatalf("preview changed the destination: %s", got)
+	}
+	tampered := bytes.Clone(export)
+	tampered[len(tampered)-1] ^= 1
+	upload("restore", review.Digest, tampered, http.StatusConflict)
+	upload("restore", review.Digest, export, http.StatusOK)
+	destination.Close()
+	destination = open(destinationConfig, newAdmin)
+	upload("restore", review.Digest, export, http.StatusConflict)
+	for _, endpoint := range endpoints {
+		if !bytes.Equal(expected[endpoint], get(destination, endpoint, newAdmin)) {
+			t.Errorf("%s differs after restore and Controller reopen", endpoint)
+		}
+		if !bytes.Equal(expected[endpoint], get(source, endpoint, admin)) {
+			t.Errorf("restore also changed the source's %s", endpoint)
+		}
+	}
+	var jobs []Job
+	if err := json.Unmarshal(get(destination, "jobs", newAdmin), &jobs); err != nil {
+		t.Fatal(err)
+	}
+	for index, before := range reports["entry"].Routes {
+		current := slices.IndexFunc(jobs, func(job Job) bool { return job.Route != nil && reflect.DeepEqual(*job.Route, *before.Spec) })
+		if current < 0 {
+			t.Fatalf("published listener %s and its candidate tiers were not preserved", before.ID)
+		}
+		spec := *jobs[current].Route
+		for index, candidate := range spec.Candidates {
+			if candidate.Standby != (index >= 2) || candidate.StandbyDisabled != (index == 3) {
+				t.Fatalf("unexpected standby priority on %s: %+v", spec.Listen, spec.Candidates)
+			}
+		}
+		if spec.Protocol == "both" {
+			reports["entry"].Routes[index] = exerciseRestoredTCPAndUDP(t, spec)
+		}
+	}
+	for _, id := range ids {
+		if job := heartbeat(destination, id); job != nil {
+			t.Fatalf("restored Agent %s received unexpected work: %+v", id, job)
+		}
+	}
+	var nodes []NodeStatus
+	if err := json.Unmarshal(get(destination, "nodes", newAdmin), &nodes); err != nil || len(nodes) != len(ids) {
+		t.Fatalf("unexpected restored inventory: %d nodes (%v)", len(nodes), err)
+	}
+	for _, node := range nodes {
+		report, exists := reports[node.ID]
+		if !exists || !node.Online || !reflect.DeepEqual(node.Routes, report.Routes) ||
+			node.Traffic == nil || node.Traffic.TX != uint64(len(report.Instances)*10) || node.Traffic.RX != uint64(len(report.Instances)*20) {
+			t.Fatalf("Agent reconnection or restored traffic failed for %s: %+v", node.ID, node)
+		}
+	}
+}
+
+func TestSharedControllerTelegramLeadership(t *testing.T) {
+	dsn := os.Getenv("WILD_V4_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set WILD_V4_TEST_POSTGRES_DSN to test a disposable TLS PostgreSQL database")
+	}
+	admin := strings.Repeat("a", 32)
+	cfg := DatabaseConfig{DSN: dsn, Cluster: "telegram-" + strconv.FormatInt(time.Now().UnixNano(), 36)}
+	open := func() *SharedController {
+		t.Helper()
+		c, err := NewSharedController(t.Context(), cfg, admin, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	primary, peer := open(), open()
+	state := telegramPairing("123456789:"+strings.Repeat("x", 35), "WildTestBot", 0)
+	state.Chat = 42
+	if err := primary.withController(t.Context(), true, func(c *Controller) bool {
+		c.telegram = state
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enable := httptest.NewRequest(http.MethodPost, "/v1/telegram/backup", strings.NewReader(`{"enabled":true}`))
+	enable.Header.Set("Authorization", "Bearer "+admin)
+	scheduled := httptest.NewRecorder()
+	primary.ServeHTTP(scheduled, enable)
+	if scheduled.Code != http.StatusOK {
+		t.Fatalf("could not schedule backup on first replica: %d %s", scheduled.Code, scheduled.Body)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/v1/telegram", nil)
+	request.Header.Set("Authorization", "Bearer "+admin)
+	response := httptest.NewRecorder()
+	peer.ServeHTTP(response, request)
+	var view telegramSettingsView
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil ||
+		!view.Paired || !view.BackupEnabled || time.Until(view.BackupDue) < 23*time.Hour ||
+		strings.Contains(response.Body.String(), state.Token) {
+		t.Fatal("the peer did not report the persisted bot configuration safely")
+	}
+
+	original := telegramService
+	t.Cleanup(func() { telegramService = original })
+	polls := make(chan struct{}, 4)
+	telegramService = telegramAPI{client: &http.Client{Transport: telegramTestTransport(func(r *http.Request) (*http.Response, error) {
+		polls <- struct{}{}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}}
+	start := func(c *SharedController) (context.CancelFunc, chan struct{}) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.runTelegramLeader(ctx)
+		}()
+		t.Cleanup(func() { cancel(); <-done })
+		return cancel, done
+	}
+	awaitPoll := func() {
+		t.Helper()
+		select {
+		case <-polls:
+		case <-time.After(5 * time.Second):
+			t.Fatal("leader did not start polling")
+		}
+	}
+	stop, done := start(primary)
+	awaitPoll()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	peer.runTelegramLeader(ctx)
+	cancel()
+	select {
+	case <-polls:
+		t.Fatal("two PostgreSQL replicas polled the same bot")
+	default:
+	}
+	stop()
+	<-done
+	start(peer)
+	awaitPoll()
+}
+
+func exerciseRestoredTCPAndUDP(t *testing.T, spec RouteSpec) RouteStatus {
+	t.Helper()
+	tcp, err := net.Listen("tcp4", spec.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	address, err := net.ResolveUDPAddr("udp4", spec.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.ListenUDP("udp4", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	route := &routeRuntime{
+		spec: spec, listener: tcp, udp: udp, cancel: cancel,
+		status:       RouteStatus{ID: spec.ID},
+		checkQuality: make(chan struct{}, 1), checkHealth: make(chan struct{}, 1),
+		failures: make(map[string]int), healthFailures: make(map[string]int),
+		udpFlows: make(map[udpFlowKey]*udpFlow),
+	}
+	defer route.stop()
+	route.tcpReady.Store(true)
+	route.udpReady.Store(true)
+	go route.accept(ctx)
+	go route.serveDatagrams(ctx)
+	// Use actual loopback forwarding endpoints and inject repeatable health
+	// measurements in place of external native tunnel processes.
+	for _, path := range []RouteCandidate{spec.Candidates[0], spec.Candidates[2]} {
+		backend, err := net.Listen("tcp4", path.Address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer backend.Close()
+		packetBackend, err := net.ListenPacket("udp4", path.Address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer packetBackend.Close()
+		go func() {
+			conn, err := backend.Accept()
+			if err == nil {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, path.Instance)
+			}
+		}()
+		go func() {
+			buf := make([]byte, 64)
+			if _, client, err := packetBackend.ReadFrom(buf); err == nil {
+				_, _ = packetBackend.WriteTo([]byte(path.Instance), client)
+			}
+		}()
+	}
+	now := time.Now().UTC()
+	primary, backup := spec.Candidates[0].Instance, spec.Candidates[2].Instance
+	measurement := func(id string, latency float64) Measurement {
+		return Measurement{CandidateID: id, Source: spec.Node, Destination: "test-exit", Workload: ProbeWorkload,
+			MeasuredAt: now, Verified: true, Sent: 24, Received: 24, P95RTTMS: latency, UploadMbps: 100, DownloadMbps: 100}
+	}
+	route.evaluate(ctx, nil, []Measurement{measurement(primary, 50), measurement(backup, 5)}, now, 0, nil)
+	datagrams, err := net.Dial("udp4", spec.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer datagrams.Close()
+	checkTraffic := func(expected string) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp4", spec.Listen, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if data, err := io.ReadAll(conn); err != nil || string(data) != expected {
+			t.Fatalf("TCP delivered %q, want %q (%v)", data, expected, err)
+		}
+		_ = datagrams.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := datagrams.Write([]byte("probe")); err != nil {
+			t.Fatal(err)
+		}
+		var buffer [128]byte
+		if n, err := datagrams.Read(buffer[:]); err != nil || string(buffer[:n]) != expected {
+			t.Fatalf("UDP delivered %q, want %q (%v)", buffer[:n], expected, err)
+		}
+	}
+	checkTraffic(primary)
+	for range 2 {
+		route.applyHealth(map[string]bool{primary: false, backup: true}, 0, time.Now().UTC(), nil)
+	}
+	checkTraffic(backup)
+	status := route.snapshot()
+	if !status.Ready || status.Active != backup || status.Previous != primary {
+		t.Fatalf("route did not report a ready standby after failover: %+v", status)
+	}
+	return status
 }
 
 func TestDatabaseTLSRequired(t *testing.T) {

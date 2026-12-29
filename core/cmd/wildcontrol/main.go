@@ -200,6 +200,7 @@ func run(ctx context.Context, mode, path string) error {
 			return err
 		}
 		var handler http.Handler
+		var runTelegram func(context.Context)
 		if cfg.Database != nil {
 			startup, cancel := context.WithTimeout(ctx, 15*time.Second)
 			shared, err := control.NewSharedController(startup, *cfg.Database, cfg.AdminToken, cfg.Nodes, cfg.NodeProfiles)
@@ -209,13 +210,25 @@ func run(ctx context.Context, mode, path string) error {
 			}
 			defer shared.Close()
 			handler = shared
+			runTelegram = shared.RunTelegram
 		} else {
 			c, err := control.NewPersistentController(cfg.AdminToken, cfg.Nodes, cfg.StateFile, cfg.NodeProfiles)
 			if err != nil {
 				return err
 			}
 			handler = c.Handler()
+			runTelegram = c.RunTelegram
 		}
+		botContext, stopBot := context.WithCancel(ctx)
+		botDone := make(chan struct{})
+		go func() {
+			defer close(botDone)
+			runTelegram(botContext)
+		}()
+		defer func() {
+			stopBot()
+			<-botDone
+		}()
 		server := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 		go func() {
 			<-ctx.Done()
