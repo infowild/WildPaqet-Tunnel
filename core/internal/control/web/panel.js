@@ -107,6 +107,7 @@ function setConnection(state, label, detail) {
   if (state === "stale") {
     trafficSamples.clear();
     $("flow-state").textContent = "Last received data";
+    $("network-flow").dataset.flow = "idle";
     $("throughput").textContent = "—";
     $("throughput-detail").textContent = "Connection interrupted";
     for (const rate of $("path-map").querySelectorAll(".path-rate")) rate.textContent = "—";
@@ -129,7 +130,6 @@ function applyTheme() {
   document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
   if (activePage === "monitoring") drawMetrics(metricSamples);
 }
-$("theme-toggle").addEventListener("click", () => { $("theme").value = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; savePreference("wildcontrol-theme",$("theme").value); applyTheme(); });
 function renderSearch() {
   const query=$("page-query").value.trim().toLowerCase(), result=$("page-results");result.replaceChildren();
   for(const [id,[title,description]] of Object.entries(pages)){
@@ -153,10 +153,27 @@ function confirmAction(message) {
   $("confirm-message").textContent=message;dialog.returnValue="";
   return new Promise(resolve=>{dialog.addEventListener("close",()=>resolve(dialog.returnValue==="confirm"),{once:true});dialog.showModal();});
 }
+const slowerPollingPages = new Set(["tunnels", "services", "failover", "settings"]);
+function canPollPanel() {
+  const focused = document.activeElement;
+  const editing = focused?.closest("main") &&
+    focused.matches("input:not([type=checkbox]):not([type=button]), textarea, select") &&
+    !["theme", "polling"].includes(focused.id);
+  return connected && !document.hidden && !editing && !document.querySelector("dialog[open]");
+}
 function setPolling() {
-  clearInterval(pollTimer);
+  clearTimeout(pollTimer);
   const delay = Number($("polling").value);
-  if (delay > 0) pollTimer = setInterval(() => { if (!document.hidden) refresh(); }, delay);
+  if (delay > 0) {
+    const schedule = () => {
+      const interval = slowerPollingPages.has(activePage) ? Math.max(3 * delay, 15000) : delay;
+      pollTimer = setTimeout(() => {
+        if (canPollPanel()) refresh();
+        schedule();
+      }, interval);
+    };
+    schedule();
+  }
   if (connected) {
     const last = $("last-sync").textContent.replace(/ · paused$/, "");
     $("last-sync").textContent = last + (delay === 0 ? " · paused" : "");
@@ -165,7 +182,7 @@ function setPolling() {
 $("theme").addEventListener("change", () => { savePreference("wildcontrol-theme", $("theme").value); applyTheme(); });
 $("polling").addEventListener("change", () => { savePreference("wildcontrol-polling", $("polling").value); setPolling(); });
 mediaTheme.addEventListener("change", applyTheme);
-document.addEventListener("visibilitychange", () => { if (!document.hidden && Number($("polling").value)) refresh(); });
+document.addEventListener("visibilitychange", () => { if (Number($("polling").value) && canPollPanel()) refresh(); });
 
 const tableSearch = new Map();
 function initTables() {
@@ -499,6 +516,14 @@ async function saveTrafficTotals(nodes, reports, reset = false) {
 function renderTrafficTotals(nodes) {
   const table = $("observed-traffic");
   table.replaceChildren();
+  let tx = 0, rx = 0;
+  for (const node of nodes) {
+    const totals = trafficLedger.get(node.id);
+    if (!totals) continue;
+    tx += totals.tx;
+    rx += totals.rx;
+  }
+  const combined = tx + rx;
   for (const node of nodes) {
     const totals = trafficLedger.get(node.id);
     if (!totals) continue;
@@ -506,10 +531,26 @@ function renderTrafficTotals(nodes) {
     cell(row, node.display_name || node.id);
     cell(row, formatBytes(totals.tx));
     cell(row, formatBytes(totals.rx));
+    const total = totals.tx + totals.rx;
+    cell(row, formatBytes(total));
+    const share = combined > 0 ? 100 * total / combined : 0;
+    const shareCell = cell(row, "");
+    const meter = panelElement("span", "", "meter");
+    meter.setAttribute("aria-hidden", "true");
+    meter.style.setProperty("--v", `${share}%`);
+    meter.append(document.createElement("i"));
+    const display = panelElement("div", "", "meter-cell");
+    display.append(meter, panelElement("span", share.toFixed(1) + "%", "meter-value"));
+    shareCell.append(display);
   }
-  $("reset-traffic").disabled = !table.rows.length;
-  if (!table.rows.length) emptyRow(table, 3, "Waiting for server reports with traffic counters.");
+  const hasTotals = table.rows.length > 0;
+  $("fleet-traffic-tx").textContent = hasTotals ? formatBytes(tx) : "—";
+  $("fleet-traffic-rx").textContent = hasTotals ? formatBytes(rx) : "—";
+  $("fleet-traffic-sum").textContent = hasTotals ? formatBytes(combined) : "—";
+  $("reset-traffic").disabled = !hasTotals;
+  if (!hasTotals) emptyRow(table, 5, "Waiting for server reports with traffic counters.");
   decorateTable(table);
+  overviewWidgets.updateTraffic();
 }
 window.addEventListener("storage", event => {
   if (!connected || !trafficStorageAvailable ||
@@ -533,14 +574,6 @@ function panelElement(tag, text, className = "") {
   return element;
 }
 function renderLivePaths(nodes, tunnels) {
-  const byId = new Map(nodes.map(node => [node.id, node]));
-  function endpoint(id, role) {
-    const node = byId.get(id);
-    const element = panelElement("div", "", "path-node");
-    element.toggleAttribute("data-offline", !!node && !node.online);
-    element.append(panelElement("small", role), panelElement("strong", node?.display_name || id));
-    return element;
-  }
   const rates = new Map();
   const active = tunnels.filter(tunnel => tunnel.state === "active" && !tunnel.deleting);
   for (const tunnel of active) {
@@ -554,87 +587,9 @@ function renderLivePaths(nodes, tunnels) {
   $("throughput-detail").textContent = rates.size
     ? rates.size + " of " + active.length + " active tunnels measured"
     : active.length ? "Waiting for consecutive server reports" : "No active tunnels";
-  const paths = $("path-map"), limit = 10;
-  paths.replaceChildren();
-  for (const tunnel of tunnels.slice(0, limit)) {
-    const row = panelElement("li", "", "path-row");
-    const center = panelElement("div", "", "path-name");
-    const state = tunnel.deleting ? "Deleting" : tunnel.state.replaceAll("_", " ");
-    const rate = rates.get(tunnel.id);
-    center.append(panelElement("strong", tunnel.id), panelElement("small", (engineNames[tunnel.engine] || tunnel.engine) + " · " + state),
-      panelElement("span", rate == null ? "—" : formatBytes(rate) + "/s", "path-rate"));
-    row.append(endpoint(tunnel.entry, "Entry"), center, endpoint(tunnel.exit, "Exit"));
-    paths.append(row);
-  }
-  paths.hidden = !tunnels.length;
-  $("path-empty").hidden = !!tunnels.length;
-  $("path-more").hidden = tunnels.length <= limit;
-  $("path-more").textContent = tunnels.length > limit ? "View all " + tunnels.length + " tunnels" : "";
-}
-let attentionSignature = "";
-function renderAttention(nodes, jobs, tunnels, groups, services, removals) {
-  const issues = [];
-  const add = (text, page, severity = "crit") => issues.push({text, page, severity});
-  for (const node of nodes) {
-    const name = node.display_name || node.id;
-    if (!node.online) {
-      add(name + " is offline", "servers");
-      continue;
-    }
-    const resources = node.resources;
-    if (resources?.cpu_percent >= 90) add(name + " has high CPU use", "servers", "warn");
-    if (resources?.memory_total > 0 && resources.memory_available <= resources.memory_total * .1) {
-      add(name + " has high memory use", "servers", "warn");
-    }
-    for (const instance of node.instances || []) {
-      const detail = name + " · " + instance.id;
-      const pool = instance.telemetry;
-      if (instance.error) add(detail + " reported an instance error", "monitoring");
-      else if (instance.state === "active" && instance.engine !== "wildback" && pool?.total_pool > pool?.healthy_pool) {
-        add(detail + " has degraded lanes", "monitoring", pool.healthy_pool ? "warn" : "crit");
-      }
-    }
-    for (const route of node.routes || []) {
-      if (route.ready === false) add(name + " · " + route.id + " is not ready", "services", "warn");
-    }
-  }
-  for (const tunnel of tunnels) {
-    if (!tunnel.deleting && (tunnel.error || tunnel.state.includes("failed"))) add(tunnel.id + " reported a tunnel error", "tunnels");
-  }
-  for (const group of groups) {
-    if (group.vip_conflict) add(group.id + " has a virtual IP conflict", "failover");
-    else if (!group.removing && group.ready < 2) add(group.id + " has fewer than two ready entries", "failover", "warn");
-  }
-  for (const service of services) {
-    for (const port of service.ports || []) {
-      if (port.error) add(service.id + " · " + port.route.listen + " reported a service error", "services");
-    }
-  }
-  for (const job of jobs) {
-    if (job.state === "failed") add(job.node + " · " + job.action + " failed", "operations");
-  }
-  for (const removal of removals) {
-    if (removal.state === "failed") add(removal.target + " deletion failed", "operations");
-  }
-  issues.sort((a, b) => a.severity.localeCompare(b.severity) || a.text.localeCompare(b.text));
-  const signature = JSON.stringify(issues);
-  if (signature === attentionSignature) return;
-  attentionSignature = signature;
-  $("attention").hidden = !issues.length;
-  $("attention-summary").textContent = issues.length === 1 ? "1 issue" : issues.length + " issues";
-  const list = $("attention-list");
-  const focused = list.contains(document.activeElement) ? document.activeElement : null;
-  const rows = issues.map(issue => {
-    const row = panelElement("li", "", "attention-item");
-    const link = panelElement("a", "Open " + pages[issue.page][0], "text-link attention-link");
-    link.href = "#" + issue.page;
-    row.append(panelElement("strong", issue.text), panelElement("span", issue.severity === "crit" ? "Critical" : "Warning", "badge " + issue.severity), link);
-    return row;
-  });
-  list.replaceChildren(...rows);
-  if (focused) {
-    rows.find(row => row.textContent === focused.parentElement.textContent)?.querySelector("a").focus({preventScroll: true});
-  }
+  drawLivePaths(nodes, tunnels, rates);
+  $("network-flow").dataset.flow = total > 0 ? "active" : "idle";
+  return rates.size ? total / 1e6 : null;
 }
 function renderOverview(nodes = [], jobs = [], tunnels = [], groups = [], hasData = false) {
   const engines = $("engine-health"); engines.replaceChildren();
@@ -777,8 +732,9 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   $("instances").textContent = instances; $("pools").textContent = telemetry ? `${healthy}/${total}` : "—";
   $("pending").textContent = jobs.filter(j => j.state === "pending").length;
   updateMetricTargets(nodes);
-  renderLivePaths(nodes, tunnels);
-  renderAttention(nodes, jobs, tunnels, groups, services, removals);
+  const throughput = renderLivePaths(nodes, tunnels);
+  updateAttention(nodes, jobs, tunnels, groups, services, removals);
+  overviewWidgets.update(nodes, jobs, tunnels, throughput);
   renderOverview(nodes, jobs, tunnels, groups, true);
   decorateTables();
   restoreRowFocus(focus);
@@ -831,11 +787,14 @@ function disconnect(message = true) {
   generation++; rankingRevision++; token = ""; connected = false; refreshTask = null; tunnelInventory = []; availableNodes = []; removalPlans=[];
   pendingRequests.clear(); $("top-progress").removeAttribute("data-busy");
   trafficSamples.clear(); trafficLedger.clear();
+  renderTrafficTotals([]);
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close("cancel");
   $("server-edit").hidden = true;
   clearStandbyPreview();
   closeStandbyCutover();
-  renderLivePaths([], []); renderAttention([], [], [], [], [], []);
+  renderLivePaths([], []);
+  updateAttention([], [], [], [], [], [], false);
+  overviewWidgets.clear();
   renderTrafficTotals([]);
   setConnection("disconnected", "Disconnected", "Connect to start");
   installerAvailable = false; installerRunning = false; installerPoll = null; installerJobsSignature = "";
@@ -1778,6 +1737,7 @@ async function refreshMetrics() {
 
 function drawMetrics(samples) {
   metricSamples = samples;
+  overviewWidgets.clearTrafficChart();
   const last = samples.at(-1);
   const speed = value => Number.isFinite(value) ? `${(value / 1e6).toFixed(2)} MB/s` : "—";
   $("metric-tx").textContent = `TX ${speed(last?.tx_bytes_per_second)}`;
@@ -1823,10 +1783,1069 @@ function drawMetrics(samples) {
     ctx.stroke();
   }
   ctx.setLineDash([]);
+  overviewWidgets.decorateTrafficChart(samples, canvas, ctx);
 }
 
 $("metric-target").addEventListener("change", () => { drawMetrics([]); refreshMetrics(); });
 window.addEventListener("resize", () => { if (activePage === "monitoring") drawMetrics(metricSamples); });
+
+/* ---- Liquid Glass UI enhancements: progress bars and activity indicator.
+   Purely presentational; observes panel-rendered DOM and never touches API logic. ---- */
+(() => {
+  const $id = id => document.getElementById(id);
+  const levelFor = (pct, invert = false) => {
+    const v = invert ? 100 - pct : pct;
+    return v >= 90 ? "crit" : v >= 75 ? "warn" : "ok";
+  };
+  function meter(pct, level, indeterminate = false) {
+    const bar = document.createElement("span"), fill = document.createElement("i");
+    bar.className = "meter"; bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-valuemin", "0"); bar.setAttribute("aria-valuemax", "100");
+    if (indeterminate) bar.dataset.indeterminate = "";
+    else { bar.setAttribute("aria-valuenow", String(Math.round(pct))); bar.style.setProperty("--v", "0%"); requestAnimationFrame(() => bar.style.setProperty("--v", `${Math.max(0, Math.min(100, pct))}%`)); }
+    bar.dataset.level = level || "ok";
+    bar.append(fill);
+    return bar;
+  }
+  const watch = (el, fn, opts = {childList: true}) => { if (!el) return; fn(); new MutationObserver(() => fn()).observe(el, opts); };
+  const parseFraction = text => { const m = /^\s*(\d+)\s*\/\s*(\d+)/.exec(text || ""); return m ? [Number(m[1]), Number(m[2])] : null; };
+  const fractionLevel = (a, b) => b === 0 ? "idle" : a === b ? "ok" : a / b >= .5 ? "warn" : "crit";
+
+  // Percent cells (CPU, memory) in the node resources table.
+  function enhancePercentCell(td) {
+    if (!td || td.querySelector(".meter-cell")) return;
+    const m = /^(\d+(?:\.\d+)?)%$/.exec(td.textContent.trim());
+    if (!m) return;
+    const pct = Number(m[1]), wrap = document.createElement("div"), value = document.createElement("span");
+    wrap.className = "meter-cell"; wrap.dataset.kind = "pct"; value.className = "meter-value"; value.textContent = `${m[1]}%`;
+    wrap.append(meter(pct, levelFor(pct)), value);
+    td.replaceChildren(wrap);
+  }
+  watch($id("resources"), () => { for (const row of $id("resources").rows) { enhancePercentCell(row.cells[4]); enhancePercentCell(row.cells[5]); } });
+
+  // Native pool health in the instance inventory (column "Pool health": "h/t healthy").
+  watch($id("inventory"), () => {
+    for (const row of $id("inventory").rows) {
+      const td = row.cells[5];
+      if (!td || td.querySelector(".meter-cell") || row.cells.length < 8) continue;
+      const f = parseFraction(td.textContent); if (!f || !f[1]) continue;
+      const wrap = document.createElement("div"), value = document.createElement("span");
+      wrap.className = "meter-cell"; wrap.dataset.kind = "frac"; value.className = "meter-value"; value.textContent = td.textContent.trim();
+      wrap.append(meter(f[0] / f[1] * 100, fractionLevel(f[0], f[1])), value);
+      td.replaceChildren(wrap);
+    }
+  });
+
+  // Engine health rows: instances active / total.
+  watch($id("engine-health"), () => {
+    for (const row of $id("engine-health").children) {
+      if (row.querySelector(".meter")) continue;
+      const f = parseFraction(row.querySelector(".engine-state")?.textContent);
+      row.append(meter(f && f[1] ? f[0] / f[1] * 100 : 0, f ? fractionLevel(f[0], f[1]) : "idle"));
+    }
+  });
+
+  // Overview cards and activity rows showing "a/b".
+  function attachFraction(id, host, anchor) {
+    const el = $id(id); if (!el || !host) return;
+    const sync = () => {
+      const f = parseFraction(el.textContent), pct = f && f[1] ? f[0] / f[1] * 100 : 0, level = f ? fractionLevel(f[0], f[1]) : "idle";
+      let bar = host.querySelector(":scope > .meter");
+      if (!bar) { bar = meter(pct, level); anchor ? anchor.after(bar) : host.append(bar); return; }
+      bar.style.setProperty("--v", `${Math.max(0, Math.min(100, pct))}%`); bar.dataset.level = level; bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+    };
+    watch(el, sync, {childList: true, characterData: true, subtree: true});
+  }
+  for (const id of ["nodes", "pools"]) attachFraction(id, $id(id)?.closest(".card"), $id(id));
+  for (const id of ["active-tunnels", "ready-routes", "ready-groups"]) attachFraction(id, $id(id)?.closest("a"));
+
+  // In-flight operations in the Operations table get an indeterminate bar.
+  const RUNNING = /^(pending|running|queued|installing|removing|downloading|upgrading|in progress)$/i;
+  watch($id("jobs"), () => {
+    for (const row of $id("jobs").rows) {
+      const td = row.cells[3];
+      if (!td || td.querySelector(".meter") || row.cells.length < 5) continue;
+      if (RUNNING.test(td.textContent.trim())) td.append(meter(0, "ok", true));
+    }
+  });
+  watch($id("installer-jobs"), () => {
+    for (const line of $id("installer-jobs").children) {
+      if (line.querySelector(".meter")) continue;
+      if (RUNNING.test(line.dataset.state || "")) line.append(meter(0, "ok", true));
+    }
+  });
+
+  // Fleet update progress: queued -> downloading -> upgrading.
+  const updateJob = $id("update-job");
+  if (updateJob) {
+    const steps = {queued: 12, downloading: 45, upgrading: 82, succeeded: 100};
+    const sync = () => {
+      updateJob.nextElementSibling?.classList.contains("meter") && updateJob.nextElementSibling.remove();
+      if (updateJob.hidden) return;
+      const state = (updateJob.textContent.split("·")[1] || "").trim().toLowerCase();
+      if (!(state in steps)) return;
+      const bar = meter(steps[state], "ok");
+      bar.classList.add("meter-inline");
+      updateJob.after(bar);
+    };
+    watch(updateJob, sync, {childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden"]});
+  }
+
+})();
+
+const overviewWidgets = (() => {
+  const $id = id => document.getElementById(id);
+  const NS = "http://www.w3.org/2000/svg";
+  const MAX = 60;
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const sv = (tag, attrs = {}, cls) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (cls) e.setAttribute("class", cls); return e; };
+  const push = (arr, v) => { arr.push(v); if (arr.length > MAX) arr.shift(); };
+  const fmtTime = t => new Date(t).toLocaleTimeString();
+  const levelFor = pct => pct >= 90 ? "crit" : pct >= 75 ? "warn" : "ok";
+
+  // Graph samples live in memory. The byte totals use the shared traffic ledger.
+  const hist = {t: [], online: [], total: [], instances: [], lanes: [], lanesTotal: [], pending: [], throughput: [], status: [], nodes: new Map()};
+  function resetHistory() { for (const k of ["t", "online", "total", "instances", "lanes", "lanesTotal", "pending", "throughput", "status"]) hist[k].length = 0; hist.nodes.clear(); }
+  function record(nodes, jobs, throughput) {
+    const now = Date.now(), online = nodes.filter(n => n.online).length;
+    let inst = 0, lanes = 0, lanesTotal = 0;
+    for (const n of nodes) for (const i of n.instances || []) { inst++; if (n.online && i.engine !== "wildback" && i.telemetry) { lanes += i.telemetry.healthy_pool || 0; lanesTotal += i.telemetry.total_pool || 0; } }
+    const failed = jobs.filter(j => j.state === "failed").length, pending = jobs.filter(j => j.state === "pending").length;
+    push(hist.t, now); push(hist.online, online); push(hist.total, nodes.length); push(hist.instances, inst);
+    push(hist.lanes, lanes); push(hist.lanesTotal, lanesTotal); push(hist.pending, pending); push(hist.throughput, throughput);
+    push(hist.status, nodes.length && !online ? "crit" : (online < nodes.length || failed) ? "warn" : "ok");
+    for (const n of nodes) {
+      let h = hist.nodes.get(n.id); if (!h) hist.nodes.set(n.id, h = {cpu: [], mem: []});
+      const r = n.online ? n.resources : null;
+      push(h.cpu, r?.cpu_percent ?? null);
+      push(h.mem, r?.memory_total ? 100 * (1 - r.memory_available / r.memory_total) : null);
+    }
+  }
+
+  /* ---------- tooltip (delegated, one shared element) ---------- */
+  const tip = el("div", "chart-tip"); tip.setAttribute("role", "tooltip"); tip.hidden = true; document.body.append(tip);
+  const guide = el("div", "chart-guide"); guide.hidden = true; document.body.append(guide);
+  function showTip(text, x, y) {
+    tip.textContent = text; tip.hidden = false;
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.setProperty("left", `${Math.max(8, Math.min(innerWidth - w - 8, x + 14))}px`);
+    tip.style.setProperty("top", `${Math.max(8, y - h - 12)}px`);
+  }
+  const hideTip = () => { tip.hidden = true; guide.hidden = true; };
+  document.addEventListener("pointermove", e => {
+    const spark = e.target.closest?.("svg.spark");
+    if (spark && spark.__tip) { const r = spark.getBoundingClientRect(); const t = spark.__tip(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width))); if (t) { showTip(t, e.clientX, r.top); return; } }
+    const d = e.target.closest?.("[data-tip]");
+    if (d) { showTip(d.dataset.tip, e.clientX, e.clientY); return; }
+    if (!e.target.closest?.("#traffic-chart")) hideTip();
+  });
+  document.addEventListener("pointerleave", hideTip);
+  document.addEventListener("scroll", hideTip, {passive: true});
+
+  /* ---------- sparkline (updated in place) ---------- */
+  let gid = 0;
+  function sparkline(color, unit = "") {
+    const id = `sg${++gid}`;
+    const svg = sv("svg", {viewBox: "0 0 120 36", preserveAspectRatio: "none", role: "img", "aria-hidden": "true"}, "spark");
+    svg.style.setProperty("color", color);
+    const defs = sv("defs"), g = sv("linearGradient", {id, x1: 0, y1: 0, x2: 0, y2: 1});
+    g.append(sv("stop", {offset: "0%", "stop-color": "currentColor", "stop-opacity": ".35"}), sv("stop", {offset: "100%", "stop-color": "currentColor", "stop-opacity": "0"}));
+    defs.append(g);
+    const area = sv("path", {fill: `url(#${id})`}, "spark-area"), line = sv("path", {fill: "none", "vector-effect": "non-scaling-stroke"}, "spark-line");
+    const dot = sv("circle", {r: 2.6}, "spark-dot");
+    svg.append(defs, area, line, dot);
+    let current = [];
+    svg.__update = (values, times) => {
+      current = values.map((v, i) => ({v, t: times?.[i]}));
+      const pts = current.map((p, i) => [i, p.v]).filter(p => Number.isFinite(p[1]));
+      if (pts.length < 2) { area.setAttribute("d", ""); line.setAttribute("d", ""); dot.setAttribute("visibility", "hidden"); return; }
+      const lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1])), span = hi - lo || 1;
+      const x = i => i / Math.max(1, values.length - 1) * 120, y = v => 31 - (v - lo) / span * 26;
+      let d = `M${x(pts[0][0]).toFixed(1)} ${y(pts[0][1]).toFixed(1)}`;
+      for (let i = 1; i < pts.length; i++) { const [ax, ay] = [x(pts[i - 1][0]), y(pts[i - 1][1])], [bx, by] = [x(pts[i][0]), y(pts[i][1])], mx = (ax + bx) / 2; d += `C${mx.toFixed(1)} ${ay.toFixed(1)} ${mx.toFixed(1)} ${by.toFixed(1)} ${bx.toFixed(1)} ${by.toFixed(1)}`; }
+      line.setAttribute("d", d);
+      const last = pts.at(-1);
+      area.setAttribute("d", `${d}L${x(last[0]).toFixed(1)} 36L${x(pts[0][0]).toFixed(1)} 36Z`);
+      dot.setAttribute("visibility", "visible"); dot.setAttribute("cx", x(last[0]).toFixed(1)); dot.setAttribute("cy", y(last[1]).toFixed(1));
+    };
+    svg.__tip = frac => {
+      const i = Math.round(frac * Math.max(0, current.length - 1)), p = current[i];
+      return p && Number.isFinite(p.v) ? `${p.t ? fmtTime(p.t) + " · " : ""}${Number.isInteger(p.v) ? p.v : p.v.toFixed(1)}${unit}` : "";
+    };
+    return svg;
+  }
+
+  /* ---------- labelled bar gauge (updated in place) ---------- */
+  function ring(label) {
+    const wrap = el("div", "gauge"), bar = el("span", "meter"), fill = el("i"), text = el("span", "gauge-value", "—");
+    bar.setAttribute("aria-hidden", "true"); bar.append(fill);
+    wrap.append(el("span", "gauge-label", label), text, bar);
+    wrap.__set = (pct, tipText) => {
+      const ok = Number.isFinite(pct);
+      bar.style.setProperty("--v", `${ok ? Math.max(0, Math.min(100, pct)) : 0}%`);
+      wrap.dataset.level = bar.dataset.level = ok ? levelFor(pct) : "idle";
+      text.textContent = ok ? `${Math.round(pct)}%` : "—";
+      wrap.dataset.tip = tipText || `${label}: ${ok ? pct.toFixed(1) + "%" : "no data"}`;
+    };
+    return wrap;
+  }
+
+  /* ---------- build overview widgets once ---------- */
+  const overview = $id("view-overview");
+  const grid = overview?.querySelector(".overview-grid");
+  let fleetBody, timelineStrip, distTunnels, distJobs, timelineLabel;
+  if (overview && grid) {
+    const fleet = el("section", "panel fleet-panel");
+    const head = el("div", "panel-heading"), hd = el("div"); hd.append(el("h2", "", "Fleet resources"), el("p", "", "Live CPU and memory per server, with recent history."));
+    head.append(hd, Object.assign(el("a", "text-link", "Server details →"), {href: "#servers"}));
+    fleetBody = el("div", "gauge-grid"); fleetBody.id = "fleet-gauges";
+    fleet.append(head, fleetBody);
+    const status = el("section", "panel status-panel");
+    const h2 = el("div", "panel-heading"), hd2 = el("div"); timelineLabel = el("p", "", "Waiting for data…");
+    hd2.append(el("h2", "", "Fleet status timeline"), timelineLabel); h2.append(hd2);
+    timelineStrip = el("div", "timeline"); timelineStrip.setAttribute("role", "img"); timelineStrip.setAttribute("aria-label", "Recent fleet status samples");
+    for (let i = 0; i < MAX; i++) timelineStrip.append(el("i"));
+    const dists = el("div", "dist-grid");
+    const mk = title => { const box = el("div", "dist"); const bar = el("div", "stack"); const legend = el("ul", "legend"); box.append(el("h3", "", title), bar, legend); box.__bar = bar; box.__legend = legend; return box; };
+    distTunnels = mk("Tunnels by state"); distJobs = mk("Operations by state");
+    dists.append(distTunnels, distJobs);
+    status.append(h2, timelineStrip, dists);
+    grid.before(fleet, status);
+  }
+
+  // card sparklines
+  const sparks = {};
+  for (const [id, color, unit] of [["throughput", "var(--tx)", " MB/s"], ["nodes", "var(--spark)", " online"], ["instances", "var(--spark)", " instances"], ["pools", "var(--spark)", " healthy lanes"], ["pending", "var(--spark)", " pending"]]) {
+    const card = $id(id)?.closest(".card"); if (!card) continue;
+    const s = sparkline(color, unit); card.append(s); sparks[id] = s;
+  }
+
+  const STATE_CLASS = s => /^(active|ok|ready|online|succeeded|done|healthy)$/i.test(s) ? "ok" : /^(failed|error|offline|unhealthy)$/i.test(s) ? "crit" : "warn";
+  function renderDist(box, items) {
+    const counts = new Map(); for (const s of items) counts.set(s || "unknown", (counts.get(s || "unknown") || 0) + 1);
+    const total = items.length, entries = [...counts].sort((a, b) => a[0].localeCompare(b[0]));
+    const bar = box.__bar, legend = box.__legend;
+    const keys = entries.map(e => e[0]).join("|");
+    if (bar.dataset.keys !== keys) {
+      bar.dataset.keys = keys; bar.replaceChildren(); legend.replaceChildren();
+      for (const [name] of entries) { const seg = el("i"); seg.dataset.k = name; seg.className = STATE_CLASS(name); bar.append(seg); const li = el("li"); li.dataset.k = name; li.className = STATE_CLASS(name); li.append(el("span", "dot"), el("span", "name", name), el("b")); legend.append(li); }
+    }
+    bar.classList.toggle("empty", !total);
+    for (const [name, n] of entries) {
+      const seg = bar.querySelector(`[data-k="${CSS.escape(name)}"]`); if (!seg) continue;
+      seg.style.setProperty("--w", String(n)); seg.dataset.tip = `${name}: ${n} of ${total}`;
+      const b = legend.querySelector(`[data-k="${CSS.escape(name)}"] b`); if (b) b.textContent = String(n);
+    }
+    if (!total && !legend.children.length) legend.append(Object.assign(el("li", "muted"), {textContent: "No records yet"}));
+    else if (total) legend.querySelector(".muted")?.remove();
+  }
+
+  const tiles = new Map();
+  function updateWidgets(nodes, jobs, tunnels) {
+    // sparklines on cards
+    sparks.throughput?.__update(hist.throughput, hist.t);
+    sparks.nodes?.__update(hist.online, hist.t); sparks.instances?.__update(hist.instances, hist.t);
+    sparks.pools?.__update(hist.lanes, hist.t); sparks.pending?.__update(hist.pending, hist.t);
+    if (!fleetBody) return;
+    // fleet tiles (keyed, reused)
+    const seen = new Set();
+    for (const n of nodes) {
+      seen.add(n.id);
+      let t = tiles.get(n.id);
+      if (!t) {
+        const root = el("article", "node-tile"), top = el("div", "tile-top"), name = el("strong"), badge = el("span", "badge");
+        const rings = el("div", "rings"), cpu = ring("CPU"), mem = ring("Memory"), info = el("div", "tile-info"), load = el("span", "muted"), seenAt = el("span", "muted");
+        info.append(load, seenAt); rings.append(cpu, mem, info);
+        const sp = sparkline("var(--spark)", "% CPU");
+        const traffic = el("div", "tile-traffic");
+        top.append(name, badge); root.append(top, rings, traffic, sp);
+        root.dataset.node = n.id; t = {root, name, badge, cpu, mem, load, seenAt, traffic, sp}; tiles.set(n.id, t); fleetBody.append(root);
+      }
+      const r = n.online ? n.resources : null, h = hist.nodes.get(n.id);
+      t.name.textContent = n.display_name ? `${n.display_name} (${n.id})` : n.id;
+      t.badge.textContent = n.online ? "online" : "offline"; t.badge.className = `badge ${n.online ? "ok" : "idle"}`;
+      t.cpu.__set(r?.cpu_percent ?? NaN); t.mem.__set(r?.memory_total ? 100 * (1 - r.memory_available / r.memory_total) : NaN);
+      t.load.textContent = Number.isFinite(r?.load_1) ? `Load ${r.load_1.toFixed(2)}` : "No resource data";
+      t.seenAt.textContent = n.last_seen && new Date(n.last_seen).getFullYear() > 2000 ? `Seen ${fmtTime(n.last_seen)}` : "";
+      t.sp.__update(h?.cpu || [], hist.t);
+    }
+    for (const [id, t] of tiles) if (!seen.has(id)) { t.root.remove(); tiles.delete(id); }
+    // timeline
+    const cells = timelineStrip.children, offset = MAX - hist.status.length;
+    for (let i = 0; i < MAX; i++) {
+      const c = cells[i], k = i - offset;
+      if (k < 0) { c.className = ""; c.removeAttribute("data-tip"); continue; }
+      if (c.className !== hist.status[k]) c.className = hist.status[k]; c.dataset.tip = `${fmtTime(hist.t[k])} · ${hist.status[k] === "ok" ? "All healthy" : hist.status[k] === "warn" ? "Degraded" : "Down"} (${hist.online[k]}/${hist.total[k]} servers online)`;
+    }
+    const last = hist.status.at(-1);
+    timelineLabel.textContent = `${hist.status.length} samples this session · currently ${last === "ok" ? "healthy" : last === "warn" ? "degraded" : last ? "down" : "unknown"}`;
+    renderDist(distTunnels, tunnels.map(t => t.state));
+    renderDist(distJobs, jobs.map(j => j.state));
+  }
+
+  /* ---------- traffic chart: area fill, hover readout, skip identical redraws ---------- */
+  let geom = null;
+  function decorateTrafficChart(samples, canvas, ctx) {
+    geom = null;
+    const width = canvas.clientWidth, height = canvas.clientHeight;
+    const points = samples.map(s => ({time: Date.parse(s.at), tx: s.tx_bytes_per_second, rx: s.rx_bytes_per_second, pool: s.telemetry}));
+    if (!width || !height || points.length < 2) return;
+    const left = width < 400 ? 44 : 64, top = 14, right = width - 12, bottom = height - 30;
+    if (right <= left || bottom <= top) return;
+    const first = points[0].time, end = points.at(-1).time;
+    const peak = Math.max(125000, ...points.flatMap(p => [p.tx, p.rx]).filter(Number.isFinite));
+    const x = t => left + (t - first) / Math.max(1, end - first) * (right - left), y = v => bottom - v / peak * (bottom - top);
+    const css = getComputedStyle(document.documentElement);
+    ctx.save(); ctx.globalCompositeOperation = "destination-over";
+    for (const [key, color] of [["rx", "--rx"], ["tx", "--tx"]]) {
+      const c = css.getPropertyValue(color).trim(), grad = ctx.createLinearGradient(0, top, 0, bottom);
+      grad.addColorStop(0, c + (key === "rx" ? "2b" : "4d")); grad.addColorStop(1, c + "00");
+      ctx.fillStyle = grad; let prev = null, start = null;
+      const close = () => { if (start != null) { ctx.lineTo(x(prev), bottom); ctx.lineTo(x(start), bottom); ctx.closePath(); ctx.fill(); } start = null; };
+      for (const p of points) {
+        if (!Number.isFinite(p[key])) { close(); prev = null; continue; }
+        if (prev === null || p.time - prev > 120000) { close(); ctx.beginPath(); ctx.moveTo(x(p.time), y(p[key])); start = p.time; }
+        else ctx.lineTo(x(p.time), y(p[key]));
+        prev = p.time;
+      }
+      close();
+    }
+    ctx.restore();
+    geom = {points, x, left, right, top, bottom};
+  }
+  const chart = $id("traffic-chart");
+  if (chart) {
+    const speed = v => Number.isFinite(v) ? `${(v / 1e6).toFixed(2)} MB/s` : "—";
+    chart.addEventListener("pointermove", e => {
+      if (!geom) return;
+      const r = chart.getBoundingClientRect(), px = e.clientX - r.left;
+      let best = null, dist = Infinity;
+      for (const p of geom.points) { const d = Math.abs(geom.x(p.time) - px); if (d < dist) { dist = d; best = p; } }
+      if (!best || px < geom.left - 4 || px > geom.right + 4) { hideTip(); return; }
+      guide.hidden = false; guide.style.setProperty("left", `${r.left + geom.x(best.time)}px`); guide.style.setProperty("top", `${r.top + geom.top}px`); guide.style.setProperty("height", `${geom.bottom - geom.top}px`);
+      showTip(`${fmtTime(best.time)}\nTX ${speed(best.tx)}\nRX ${speed(best.rx)}`, e.clientX, r.top + geom.top + 30);
+    });
+    chart.addEventListener("pointerleave", hideTip);
+    chart.setAttribute("role", "img"); chart.setAttribute("aria-label", "Traffic history chart: transmit and receive rate over time");
+  }
+  function updateTraffic() {
+    for (const [id, tile] of tiles) {
+      const totals = trafficLedger.get(id);
+      tile.traffic.textContent = totals ? `Total traffic · ↑ ${formatBytes(totals.tx)}   ↓ ${formatBytes(totals.rx)}` : "Waiting for traffic totals";
+    }
+  }
+  return {
+    update(nodes, jobs, tunnels, throughput) {
+      record(nodes, jobs, throughput);
+      const enrolled = new Set(nodes.map(node => node.id));
+      for (const id of hist.nodes.keys()) if (!enrolled.has(id)) hist.nodes.delete(id);
+      updateWidgets(nodes, jobs, tunnels);
+      updateTraffic();
+    },
+    clear() {
+      resetHistory();
+      updateWidgets([], [], []);
+      hideTip();
+    },
+    decorateTrafficChart,
+    clearTrafficChart() { geom = null; },
+    updateTraffic,
+  };
+})();
+
+
+/* ---- Liquid Glass UI v3: state badges, route-health bars, per-page summaries (presentation only) ---- */
+(() => {
+  const $id = id => document.getElementById(id);
+  const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const watch = (target, fn) => { if (!target) return; fn(); new MutationObserver(() => fn()).observe(target, {childList: true}); };
+  const kind = s => /^(active|ok|ready|online|succeeded|done|healthy|installed|running)/i.test(s) ? "ok"
+    : /(fail|error|offline|unhealthy|rollback_failed|cleanup_failed|revoked|conflict)/i.test(s) ? "crit"
+    : /^(pending|queued|installing|removing|downloading|upgrading|deleting|provisioning|unfinished|cleanup_pending|waiting)/i.test(s) ? "warn" : "idle";
+  function badgeify(body, index) {
+    if (!body) return;
+    for (const row of body.rows) {
+      const td = row.cells[index];
+      if (!td || td.colSpan > 1 || td.querySelector(".badge") || row.cells.length <= index + 1) continue;
+      const node = td.firstChild;
+      if (!node || node.nodeType !== Node.TEXT_NODE) continue;
+      const text = node.textContent.trim(); if (!text || text === "—" || text.length > 28) continue;
+      const b = mk("span", `badge ${kind(text)}`, text); td.className = ""; node.replaceWith(b);
+    }
+  }
+  const bar = (pct, level) => {
+    const m = mk("span", "meter"), i = document.createElement("i"); m.setAttribute("role", "progressbar");
+    m.setAttribute("aria-valuemin", "0"); m.setAttribute("aria-valuemax", "100"); m.setAttribute("aria-valuenow", String(Math.round(pct)));
+    m.dataset.level = level; m.style.setProperty("--v", `${Math.max(0, Math.min(100, pct))}%`); m.append(i); return m;
+  };
+  function meterCell(td, pct, level, kind) {
+    if (!td || td.querySelector(".meter-cell")) return;
+    const wrap = mk("div", "meter-cell"), value = mk("span", "meter-value", td.textContent.trim());
+    wrap.dataset.kind = kind || "pct";
+    wrap.append(bar(pct, level), value); td.replaceChildren(wrap);
+  }
+  const num = t => { const m = /-?\d+(?:\.\d+)?/.exec(t || ""); return m ? Number(m[0]) : NaN; };
+
+  watch($id("tunnels"), () => badgeify($id("tunnels"), 8));
+  watch($id("jobs"), () => badgeify($id("jobs"), 3));
+  watch($id("inventory"), () => badgeify($id("inventory"), 3));
+  watch($id("route-health"), () => {
+    const body = $id("route-health"); badgeify(body, 3);
+    const rows = [...body.rows].filter(r => r.cells.length >= 9 && !r.cells[4].querySelector(".meter-cell"));
+    if (!rows.length) return;
+    const maxSpeed = Math.max(1, ...[...body.rows].filter(r => r.cells.length >= 9).flatMap(r => [num(r.cells[7].textContent), num(r.cells[8].textContent)]).filter(Number.isFinite));
+    for (const r of rows) {
+      const rtt = num(r.cells[4].textContent), loss = num(r.cells[6].textContent);
+      if (Number.isFinite(rtt)) meterCell(r.cells[4], rtt / 400 * 100, rtt < 150 ? "ok" : rtt < 300 ? "warn" : "crit", "rtt");
+      if (Number.isFinite(loss)) meterCell(r.cells[6], loss * 10, loss < 1 ? "ok" : loss < 3 ? "warn" : "crit", "loss");
+      for (const i of [7, 8]) { const v = num(r.cells[i].textContent); if (Number.isFinite(v)) { meterCell(r.cells[i], v / maxSpeed * 100, "ok", "speed"); r.cells[i].querySelector(".meter-cell").dataset.max = String(maxSpeed); } }
+    }
+  });
+  watch($id("entry-groups"), () => {
+    for (const row of $id("entry-groups").rows) {
+      const td = row.cells[2]; if (!td || td.querySelector(".meter-cell") || row.cells.length < 5) continue;
+      const m = /^(\d+)\s*\/\s*(\d+)/.exec(td.textContent.trim()); if (!m || !Number(m[2])) continue;
+      const a = Number(m[1]), b = Number(m[2]);
+      meterCell(td, a / b * 100, td.classList.contains("failed") ? "crit" : a >= 2 ? "ok" : a ? "warn" : "crit", "group");
+    }
+  });
+  watch($id("services"), () => {
+    const body = $id("services");
+    for (const row of body.rows) {
+      const td = row.cells[5]; if (!td || row.cells.length < 7 || td.querySelector(".badge")) continue;
+      const text = td.textContent.trim(); if (!text || text === "—") continue;
+      const cls = td.classList.contains("online") ? "ok" : td.classList.contains("failed") ? "crit" : kind(text) === "idle" ? "warn" : kind(text);
+      const b = mk("span", `badge ${cls}`, text); b.title = text; td.className = ""; td.replaceChildren(b);
+    }
+  });
+  watch($id("removals"), () => {
+    for (const row of $id("removals").rows) { const td = row.cells[3]; if (td && row.cells.length >= 5 && !td.querySelector(".meter") && /waiting/i.test(td.textContent) && !td.classList.contains("failed")) { const b = bar(0, "ok"); b.dataset.indeterminate = ""; b.removeAttribute("aria-valuenow"); td.append(b); } }
+  });
+})();
+
+
+/* ---- "Needs attention": problems derived from the data already fetched (no extra API calls) ---- */
+const updateAttention = (() => {
+  const $id = id => document.getElementById(id);
+  const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const overview = $id("view-overview"), cards = overview?.querySelector(".cards"); if (!overview || !cards) return;
+  const setText = (n, t) => { if (n.textContent !== t) n.textContent = t; };
+  const time = t => new Date(t).toLocaleTimeString();
+  const noticed = new Map();   // item key -> first time this panel saw the problem
+
+  // ---- panel (built once) ----
+  const panel = mk("section", "panel attention-panel"); panel.id = "attention"; panel.setAttribute("aria-labelledby", "attention-title");
+  const head = mk("div", "panel-heading"), hd = mk("div"), title = mk("h2", "", "Needs attention"); title.id = "attention-title";
+  const sub = mk("p", "", "Waiting for data…"); hd.append(title, sub);
+  const chips = mk("div", "attention-chips"), cCrit = mk("span", "badge crit", "0 critical"), cWarn = mk("span", "badge warn", "0 warnings");
+  chips.append(cCrit, cWarn); head.append(hd, chips);
+  const list = mk("ul", "attention-list"); list.id = "attention-list"; list.setAttribute("aria-live", "polite");
+  const ok = mk("div", "attention-ok"); ok.hidden = true;
+  const okIcon = mk("span", "ok-icon", "✓"); okIcon.setAttribute("aria-hidden", "true");
+  const okText = mk("div"); okText.append(mk("strong", "", "All systems healthy"), mk("span", "", "No offline servers, failed operations or degraded paths right now."));
+  ok.append(okIcon, okText);
+  panel.append(head, list, ok); panel.hidden = true; $id("attention-slot").append(panel);
+
+  // nav badge on the Overview entry
+  const navLink = document.querySelector('[data-nav="overview"]');
+  const navBadge = mk("span", "nav-count nav-attention"); navBadge.hidden = true; navBadge.setAttribute("aria-label", "Items needing attention");
+  navLink?.append(navBadge);
+
+  // ---- derive problems ----
+  function derive(nodes, jobs, tunnels, groups, services, removals) {
+    const items = [];
+    const add = (key, sev, what, where, page, since) => items.push({key, sev, what, where, page, since});
+    const nodeName = n => n.display_name ? `${n.display_name} (${n.id})` : n.id;
+    for (const n of nodes) {
+      const seen = n.last_seen && new Date(n.last_seen).getFullYear() > 2000 ? n.last_seen : null;
+      if (!n.online) { add(`node-offline:${n.id}`, "crit", `${nodeName(n)} is offline`, "Server offline", "servers", seen ? `Last seen ${time(seen)}` : "Never reported"); continue; }
+      const r = n.resources;
+      if (r?.cpu_percent >= 90) add(`cpu:${n.id}`, "warn", `High CPU ${r.cpu_percent.toFixed(0)}%`, nodeName(n), "servers");
+      if (r?.memory_total) { const m = 100 * (1 - r.memory_available / r.memory_total); if (m >= 90) add(`mem:${n.id}`, "warn", `High memory ${m.toFixed(0)}%`, nodeName(n), "servers"); }
+      for (const i of n.instances || []) {
+        const where = `${nodeName(n)} · ${i.id} (${i.engine})`, st = String(i.state || "");
+        if (i.error) add(`inst-err:${n.id}:${i.id}`, "crit", `Instance error: ${i.error}`, where, "monitoring");
+        else if (/fail|error|crash|dead/i.test(st)) add(`inst-state:${n.id}:${i.id}`, "crit", `Instance ${st}`, where, "monitoring");
+        else if (st && !/^(active|running|stopped|inactive|installed|ready)$/i.test(st)) add(`inst-state:${n.id}:${i.id}`, "warn", `Instance ${st}`, where, "monitoring");
+        const t = i.telemetry;
+        if (i.engine !== "wildback" && t && Number.isFinite(t.total_pool) && t.total_pool > 0 && t.healthy_pool < t.total_pool)
+          add(`pool:${n.id}:${i.id}`, t.healthy_pool === 0 ? "crit" : "warn", `Degraded lanes ${t.healthy_pool}/${t.total_pool}`, where, "monitoring");
+      }
+      for (const route of n.routes || []) {
+        if (route.ready === false) add(`route-notready:${n.id}:${route.id}`, "warn", "Route not ready", `${nodeName(n)} · ${route.id}`, "services");
+        for (const m of route.measurements || []) {
+          const where = `${route.id} → ${m.candidate_id} (${m.destination})`;
+          const loss = m.sent ? 100 * (1 - m.received / m.sent) : 0;
+          if (loss >= 1) add(`loss:${n.id}:${route.id}:${m.candidate_id}`, loss >= 3 ? "crit" : "warn", `Packet loss ${loss.toFixed(1)}%`, where, "failover");
+          if (Number.isFinite(m.p95_rtt_ms) && m.p95_rtt_ms >= 150) add(`rtt:${n.id}:${route.id}:${m.candidate_id}`, m.p95_rtt_ms >= 400 ? "crit" : "warn", `High latency p95 ${m.p95_rtt_ms.toFixed(0)} ms`, where, "failover");
+        }
+        for (const [candidate, healthy] of Object.entries(route.health || {})) {
+          if (healthy === false) {
+            const where = `${nodeName(n)} · ${route.id} → ${candidate}`;
+            add(`unhealthy:${n.id}:${route.id}:${candidate}`, "warn", "Candidate unhealthy", where, "failover");
+          }
+        }
+      }
+    }
+    for (const t of tunnels) {
+      const st = String(t.state || ""), where = `${t.id} (${t.entry} → ${t.exit})`;
+      if (t.deleting) continue;
+      if (t.error || /fail/i.test(st)) add(`tunnel:${t.id}`, "crit", `Tunnel ${st || "error"}${t.error ? `: ${t.error}` : ""}`, where, "tunnels");
+      else if (/^stopped$/i.test(st)) add(`tunnel:${t.id}`, "warn", "Tunnel stopped", where, "tunnels");
+      else if (st && !/^(active|pending|provisioning|unmanaged)$/i.test(st)) add(`tunnel:${t.id}`, "warn", `Tunnel ${st.replaceAll("_", " ")}`, where, "tunnels");
+    }
+    for (const s of services) for (const p of s.ports || []) {
+      const where = `${s.id} · ${p.route?.listen || ""}`;
+      if (p.error) add(`svc:${s.id}:${p.route?.id}`, "crit", `Service error: ${p.error}`, where, "services");
+    }
+    for (const g of groups) {
+      if (g.vip_conflict) add(`grp-vip:${g.id}`, "crit", "Virtual IP conflict", g.id, "failover");
+      else if (!g.removing && g.members?.length >= 2 && g.ready < 2) add(`grp-ready:${g.id}`, "warn", `Only ${g.ready}/${g.members.length} entries ready`, g.id, "failover");
+      for (const m of g.status || []) if (m.error) add(`grp-err:${g.id}:${m.node}`, "crit", `Entry error: ${m.error}`, `${g.id} · ${m.node}`, "failover");
+    }
+    for (const j of jobs) if (j.state === "failed") add(`job:${j.id}`, "crit", `Operation failed: ${j.action}${j.error ? ` — ${j.error}` : ""}`, `${j.node} · ${j.instance}`, "operations");
+    for (const r of removals) if (r.state === "failed") add(`removal:${r.id}`, "crit", `Deletion failed${r.error ? `: ${r.error}` : ""}`, `${r.kind} · ${r.target}`, "operations");
+    return items;
+  }
+
+  // ---- keyed in-place list ----
+  const els = new Map();
+  function node(item) {
+    let e = els.get(item.key);
+    if (e && e.li.isConnected) return e;
+    const li = mk("li", "attention-item enter"), badge = mk("span", "badge"), body = mk("div", "attention-body"), what = mk("strong"), meta = mk("span", "attention-meta");
+    const link = mk("a", "attention-link", "View"); body.append(what, meta); li.append(badge, body, link);
+    li.addEventListener("animationend", () => li.classList.remove("enter"), {once: true});
+    e = {li, badge, what, meta, link}; els.set(item.key, e); return e;
+  }
+  const LABEL = {servers: "Servers", monitoring: "Monitoring", services: "Services", failover: "Failover", tunnels: "Tunnels", operations: "Operations"};
+  function paint(items) {
+    const rank = {crit: 0, warn: 1};
+    items.sort((a, b) => rank[a.sev] - rank[b.sev] || a.what.localeCompare(b.what) || a.where.localeCompare(b.where));
+    const keys = new Set(items.map(i => i.key));
+    for (const [k, e] of els) if (!keys.has(k)) { e.li.remove(); els.delete(k); noticed.delete(k); }
+    items.forEach((it, idx) => {
+      if (!noticed.has(it.key)) noticed.set(it.key, Date.now());
+      const e = node(it);
+      const sevText = it.sev === "crit" ? "Critical" : "Warning", cls = `badge ${it.sev}`;
+      if (e.badge.className !== cls) e.badge.className = cls; setText(e.badge, sevText);
+      if (e.li.dataset.sev !== it.sev) e.li.dataset.sev = it.sev;
+      setText(e.what, it.what);
+      setText(e.meta, `${it.where} · ${it.since || `noticed ${time(noticed.get(it.key))}`}`);
+      const href = `#${it.page}`; if (e.link.getAttribute("href") !== href) e.link.setAttribute("href", href);
+      setText(e.link, `Open ${LABEL[it.page] || "page"} →`);
+      if (list.children[idx] !== e.li) list.insertBefore(e.li, list.children[idx] || null);
+    });
+    const crit = items.filter(i => i.sev === "crit").length, warn = items.length - crit;
+    setText(cCrit, `${crit} critical`); setText(cWarn, `${warn} ${warn === 1 ? "warning" : "warnings"}`);
+    cCrit.hidden = !crit; cWarn.hidden = !warn; chips.hidden = !items.length;
+    ok.hidden = items.length > 0; list.hidden = !items.length;
+    setText(sub, items.length ? `${items.length} ${items.length === 1 ? "item needs" : "items need"} a look, most severe first.` : "Everything the controller reports looks fine.");
+    panel.dataset.state = crit ? "crit" : warn ? "warn" : "ok";
+    navBadge.hidden = !items.length; setText(navBadge, String(items.length)); navBadge.dataset.sev = crit ? "crit" : "warn";
+  }
+
+  return (nodes, jobs, tunnels, groups, services, removals, hasData = true) => {
+    const items = hasData ? derive(nodes, jobs, tunnels, groups, services, removals) : [];
+    panel.hidden = !hasData || (!nodes.length && !items.length);
+    paint(items);
+  };
+})();
+
+
+const drawLivePaths = (() => {
+  const $id = id => document.getElementById(id);
+  const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const setText = (n, t) => { if (n.textContent !== t) n.textContent = t; };
+  const map = $id("path-map"), svg = $id("path-lines"), entries = $id("path-entries"), middle = $id("path-tunnels"), exits = $id("path-exits"), empty = $id("path-empty");
+  if (!map) return;
+  const LIMIT = 10;
+  const rate = value => formatBytes(value) + "/s";
+  const kind = t => t.deleting || /^(pending|provisioning|editing)/i.test(t.state) ? "warn" : t.error || /fail/i.test(t.state) ? "crit" : t.state === "active" ? "ok" : "idle";
+
+  let rates = new Map();
+  // ---- map ----
+  let signature = null, rows = [], nodeEls = new Map();
+  function server(n, id, side) {
+    const a = mk("a", "path-node"); a.href = "#servers"; a.dataset.state = n?.online ? "ok" : "crit";
+    a.append(mk("strong", "", n?.display_name || id), mk("small", "", n?.display_name ? id : n?.online ? "online" : "offline"));
+    if (n && !n.online && n.display_name) a.lastChild.textContent = `${id}, offline`;
+    nodeEls.set(`${side}:${id}`, a); return a;
+  }
+  function build(nodes, tunnels, shown) {
+    const byId = new Map(nodes.map(n => [n.id, n])); nodeEls = new Map(); rows = [];
+    const order = side => [...new Set(shown.map(t => t[side]))];
+    const left = order("entry"), right = order("exit");
+    // order exits by the average position of their tunnels, which keeps crossings low
+    const mean = id => { const at = shown.map((t, i) => t.exit === id ? i : -1).filter(i => i >= 0); return at.reduce((s, i) => s + i, 0) / at.length; };
+    right.sort((a, b) => mean(a) - mean(b));
+    entries.replaceChildren(...left.map(id => server(byId.get(id), id, "in")));
+    exits.replaceChildren(...right.map(id => server(byId.get(id), id, "out")));
+    const used = new Set(tunnels.flatMap(t => [t.entry, t.exit])), idle = nodes.filter(n => !used.has(n.id));
+    middle.replaceChildren(...shown.map(t => {
+      const a = mk("a", "path-tunnel"), text = mk("span", "path-name"), value = mk("span", "path-rate"); a.href = "#tunnels"; a.dataset.state = kind(t);
+      text.append(mk("strong", "", t.id), mk("small", "", `${engineNames[t.engine] || t.engine} · ${t.carrier}`), mk("small", "path-ends", `${t.entry} → ${t.exit}`));
+      a.append(text, value); rows.push({t, a, value}); return a;
+    }));
+    if (tunnels.length > shown.length) middle.append(Object.assign(mk("a", "path-more", `${tunnels.length - shown.length} more tunnels`), {href: "#tunnels"}));
+    empty.hidden = shown.length > 0 && !idle.length;
+    setText(empty, !nodes.length ? "No servers enrolled yet. Install one from Servers to begin." : !shown.length ? "No tunnels yet. Create one to connect an entry server to an exit server." : idle.length ? `Not used by any tunnel: ${idle.map(n => n.display_name || n.id).join(", ")}` : "");
+    map.hidden = !shown.length;
+  }
+  const NS = "http://www.w3.org/2000/svg";
+  function draw() {
+    svg.replaceChildren();
+    if (!map.clientWidth || getComputedStyle(svg).display === "none") return;
+    const w = map.clientWidth, h = map.clientHeight; svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    const peak = Math.max(1, ...rates.values());
+    const ports = new Map();
+    const port = (el, key) => { const list = rows.filter(r => `${key.startsWith("in") ? "in:" + r.t.entry : "out:" + r.t.exit}` === key), i = ports.get(key) || 0; ports.set(key, i + 1); return el.offsetTop + el.offsetHeight * (i + 1) / (list.length + 1); };
+    for (const r of rows) {
+      const from = nodeEls.get(`in:${r.t.entry}`), to = nodeEls.get(`out:${r.t.exit}`), y = r.a.offsetTop + r.a.offsetHeight / 2, sum = rates.get(r.t.id) || 0;
+      const ends = [[from.offsetLeft + from.offsetWidth, port(from, `in:${r.t.entry}`), r.a.offsetLeft, y], [r.a.offsetLeft + r.a.offsetWidth, y, to.offsetLeft, port(to, `out:${r.t.exit}`)]];
+      for (const [x1, y1, x2, y2] of ends) {
+        const mid = (x1 + x2) / 2, d = `M${x1} ${y1}C${mid} ${y1} ${mid} ${y2} ${x2} ${y2}`;
+        const line = document.createElementNS(NS, "path"); line.setAttribute("d", d); line.setAttribute("class", `path-line ${kind(r.t)}`);
+        line.style.setProperty("stroke-width", String(1.5 + (sum ? 3 * Math.sqrt(sum / peak) : 0))); svg.append(line);
+        if (kind(r.t) === "ok" && sum > 0) { const f = line.cloneNode(); f.setAttribute("class", "path-pulse"); svg.append(f); }
+      }
+    }
+  }
+  function paint(nodes, tunnels, currentRates) {
+    rates = currentRates;
+    const rank = {crit: 0, warn: 1, ok: 2, idle: 3};
+    const shown = [...tunnels].sort((a, b) => rank[kind(a)] - rank[kind(b)] || (rates.get(b.id) || 0) - (rates.get(a.id) || 0)).slice(0, tunnels.length > LIMIT ? LIMIT : tunnels.length)
+      .sort((a, b) => a.entry.localeCompare(b.entry) || a.exit.localeCompare(b.exit) || a.id.localeCompare(b.id));
+    // with many tunnels the busiest ones are listed; keep the current selection while it is still valid so rows do not jump
+    const structure = list => JSON.stringify([list.map(t => [t.id, t.entry, t.exit, t.engine, t.carrier, kind(t)]), nodes.map(n => [n.id, n.display_name, n.online]), tunnels.length]);
+    const same = rows.map(r => tunnels.find(t => t.id === r.t.id)).filter(Boolean);
+    const list = same.length === shown.length && structure(same) === signature ? same : shown, next = structure(list);
+    if (next !== signature) { signature = next; build(nodes, tunnels, list); }
+    for (const r of rows) {
+      const measured = rates.get(r.t.id);
+      const status = r.t.deleting ? "deleting" : r.t.state.replaceAll("_", " ");
+      setText(r.value, kind(r.t) === "ok" ? measured == null ? "measuring" : rate(measured) : status);
+      r.a.dataset.tip = r.t.error || `${r.t.id} · ${status}`;
+    }
+    draw();
+  }
+  new ResizeObserver(() => draw()).observe(map);
+
+  return paint;
+})();
+
+
+/* ---- Symbiote theme toggle ----
+ * Ported from https://github.com/vishalx0707/symbiote. The ink geometry is unchanged.
+ *
+ * Colour model (changed from upstream): upstream fakes the other theme by inverting the page with
+ * mix-blend-mode: difference, which only works for near black-and-white pages. Here the View Transitions API
+ * holds the two REAL renderings (old theme and new theme) and the moving outline only decides which one shows
+ * where. No pixel is inverted or blended, so there is nothing to drift or jump at the start or the end.
+ * The outline is always the dark side: it grows from the button to go dark and shrinks into it to go light.
+ *
+ * MIT License
+ * Copyright (c) 2026 Vishal Kaithoju
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+(function () {
+'use strict'
+
+const root = document.documentElement
+const button = document.getElementById('theme-toggle')
+const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+let running = null
+
+function apply(dark) {
+  root.dataset.theme = dark ? 'dark' : 'light'
+  button.setAttribute('aria-pressed', String(dark))
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue('--bg').trim()
+}
+
+// Persistence stays with the panel's own preference (wildcontrol-theme + select#theme).
+function remember(dark) {
+  const select = document.getElementById('theme')
+  select.value = dark ? 'dark' : 'light'
+  savePreference('wildcontrol-theme', select.value)
+}
+
+function toggle() {
+  const dark = running ? !running.dark : root.dataset.theme !== 'dark'
+  button.setAttribute('aria-pressed', String(dark))
+  remember(dark)
+  // A second click only turns the outline around; both renderings already exist.
+  if (running) {
+    running.dark = dark
+    running.resetTimeout()
+  } else if (!document.startViewTransition || !window.Path2D || reduced.matches || document.hidden) {
+    apply(dark)
+  } else {
+    sweep(dark)
+  }
+}
+
+function sweep(target) {
+  const mobile = matchMedia('(max-width: 767px), (pointer: coarse)').matches
+  const ms = mobile ? (target ? 1280 : 1140) : target ? 1780 : 1620
+  const rect = button.getBoundingClientRect()
+  const ink = layer()
+  const events = new AbortController()
+  const state = { dark: target, resetTimeout }
+  let transition, clip, frame, timeout
+  running = state
+  root.dataset.symTarget = target ? 'dark' : 'light'
+  button.style.viewTransitionName = 'sym-toggle'
+
+  function resetTimeout() {
+    clearTimeout(timeout)
+    timeout = setTimeout(finish, ms + 1000)
+  }
+
+  function finish() {
+    if (running !== state) return
+    events.abort()
+    clearTimeout(timeout)
+    cancelAnimationFrame(frame)
+    // The page already wears `target`; only a reversed sweep has to switch back.
+    if ((root.dataset.theme === 'dark') !== state.dark) apply(state.dark)
+    transition.skipTransition()
+  }
+
+  function cleanup() {
+    if (running !== state) return
+    running = null
+    events.abort()
+    clearTimeout(timeout)
+    cancelAnimationFrame(frame)
+    clip?.cancel()
+    ink.remove()
+    ink.width = 0
+    button.style.viewTransitionName = ''
+    delete root.dataset.symTarget
+  }
+
+  transition = document.startViewTransition(() => {
+    // The NEW rendering is always `target`, also if the button was hit again before this ran.
+    root.dataset.theme = target ? 'dark' : 'light'
+    button.setAttribute('aria-pressed', String(state.dark))
+    document.body.append(ink)
+  })
+  transition.finished.then(cleanup, cleanup)
+
+  transition.ready.then(() => {
+    const w = root.clientWidth, h = root.clientHeight
+    const empty = 'path("M0 0Z")', full = `path("M0 0H${w}V${h}H0Z")`
+    const frames = (value) => [{ clipPath: value }, { clipPath: value }]
+    // Long-lived animation on the dark rendering; its keyframes are replaced on every frame.
+    clip = root.animate(frames(target ? empty : full), {
+      duration: 60000,
+      fill: 'both',
+      pseudoElement: target ? '::view-transition-new(root)' : '::view-transition-old(root)',
+    })
+    const render = makeField(
+      ink,
+      (outline) => clip.effect.setKeyframes(frames(`path("${outline}Z")`)),
+      rect.left + rect.width / 2,
+      rect.top + rect.height / 2,
+      target,
+      mobile,
+    )
+    if (!render) return finish()
+
+    const settle = () => finish()
+    const passive = { signal: events.signal, passive: true }
+    for (const event of ['resize', 'scroll', 'pagehide']) window.addEventListener(event, settle, passive)
+    document.addEventListener('visibilitychange', settle, passive)
+    reduced.addEventListener('change', settle, passive)
+    window.visualViewport?.addEventListener('resize', settle, passive)
+    // While a transition runs, clicks land on <html>; map the ones over the button back to it.
+    document.addEventListener('click', (event) => {
+      if (event.target !== root) return
+      const r = button.getBoundingClientRect()
+      if (event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom) toggle()
+    }, { signal: events.signal })
+
+    let previous = performance.now()
+    let progress = target ? 0 : 1
+    function paint(now) {
+      if (running !== state) return
+      const elapsed = now - previous
+      if (elapsed > 250) return finish()
+      if (elapsed >= 15) {
+        previous = now
+        progress = clamp(progress + (state.dark ? elapsed : -elapsed) / ms)
+        if (progress === 0 || progress === 1) return finish()
+        try {
+          render(progress)
+        } catch {
+          return finish()
+        }
+      }
+      frame = requestAnimationFrame(paint)
+    }
+    resetTimeout()
+    frame = requestAnimationFrame(paint)
+  }).catch(() => finish())
+}
+
+function layer() {
+  const canvas = document.createElement('canvas')
+  canvas.dataset.symbiote = 'ink'
+  canvas.setAttribute('aria-hidden', 'true')
+  return canvas
+}
+
+const { min, max, hypot, sin, cos, PI } = Math
+const tau = 2 * PI
+const clamp = (u) => max(0, min(1, u))
+function smooth(u) {
+  const s = clamp(u)
+  return s * s * (3 - 2 * s)
+}
+
+// Draw contours with a changing cross section instead of constant-width strokes.
+// Highlights follow the normals of the strand and break up around each bend.
+function ribbon(c, points, color, offset, thickness, closed = false) {
+  const count = points.length
+  const path = new Path2D()
+  for (const side of [1, -1]) {
+    for (let j = 0; j <= count; j++) {
+      const n = closed ? j % count : min(j, count - 1)
+      const p = points[side === 1 ? n : count - 1 - n]
+      const half = typeof thickness === 'number' ? thickness : thickness(p)
+      const d = p.r * (offset + side * half)
+      path.lineTo(p.x + p.nx * d, p.y + p.ny * d)
+    }
+  }
+  c.fillStyle = color
+  c.fill(path)
+}
+
+function coat(c, points, closed = false) {
+  // Round tight turns before offsetting the spine into two edges.
+  if (!closed) {
+    for (let pass = 0; pass < 2; pass++) {
+      let prev = points[0]
+      for (let i = 1; i < points.length - 1; i++) {
+        const p = points[i],
+          next = points[i + 1]
+        const x = (prev.x + 2 * p.x + next.x) / 4,
+          y = (prev.y + 2 * p.y + next.y) / 4
+        prev = p
+        points[i] = { ...p, x, y }
+      }
+    }
+  }
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]
+    const prev = points[i - 1] || (closed ? points.at(-1) : p)
+    const next = points[i + 1] || (closed ? points[0] : p)
+    const dx = next.x - prev.x,
+      dy = next.y - prev.y
+    const length = hypot(dx, dy) || 1
+    p.nx = -dy / length
+    p.ny = dx / length
+    const facing = 0.55 * p.nx + 0.83 * p.ny
+    p.light = smooth(0.57 + 0.48 * facing + 0.34 * sin(p.phase))
+    p.glint = smooth(2.8 * (p.light - 0.67) + 0.27 * cos(1.7 * p.phase))
+  }
+  // Paint a narrow contact shadow along the body, avoiding a full-screen blur.
+  c.save()
+  c.translate(0, 2)
+  ribbon(c, points, '#00091a14', 0, 1.2, closed)
+  ribbon(c, points, '#00091a1a', 0, 1.07, closed)
+  c.restore()
+  ribbon(c, points, '#040508', 0, 1, closed)
+  ribbon(c, points, '#11151d', -0.29, (p) => 0.31 * p.light, closed)
+  ribbon(c, points, '#28313e', -0.44, (p) => 0.16 * p.light, closed)
+  ribbon(c, points, '#627589', -0.49, (p) => 0.07 * p.glint, closed)
+  ribbon(c, points, '#c1d4e5', -0.51, (p) => 0.026 * p.glint * p.glint, closed)
+  ribbon(c, points, '#1b232e', 0.69, (p) => 0.14 * (1 - 0.8 * p.light), closed)
+  ribbon(c, points, '#8e9bae', 0.7, (p) => 0.032 * smooth(0.75 - p.light + 0.32 * cos(p.phase)), closed)
+}
+
+function makeField(canvas, shade, x, y, spreading, mobile) {
+  const root = document.documentElement
+  const w = root.clientWidth,
+    h = root.clientHeight
+  if (!w || !h) return null
+  const far = hypot(max(x, w - x), max(y, h - y))
+  const scale = min(mobile ? min(w, h) / 530 : 1.55, far / 1110)
+  // A bounded, CPU-backed drawing surface keeps ribbon tessellation off the GPU.
+  const dpr = min(1.25, devicePixelRatio, Math.sqrt((mobile ? 540000 : 1250000) / (w * h)))
+  canvas.width = Math.ceil(w * dpr)
+  canvas.height = Math.ceil(h * dpr)
+  const c = canvas.getContext('2d', { willReadFrequently: true })
+  if (!c) return null
+  c.scale(canvas.width / w, canvas.height / h)
+  const count = mobile ? 36 : 54
+  const arms = Array.from({ length: count }, (_, i) => {
+    const angle = (tau * (i + 0.31 * sin(i * 31))) / count
+    const seed = 3.71 * i
+    return {
+      angle,
+      seed,
+      dx: cos(angle),
+      dy: sin(angle),
+      length: 153 + 80 * sin(8.6 * i) + 46 * cos(i * 17),
+      size: 20 + 8 * cos(i * 5.6) + 5 * sin(i * 7.8),
+      speed: 17 + 4 * sin(i * 7),
+      side: i % 2 ? 1 : -1,
+    }
+  })
+  const segments = mobile ? 160 : 352
+  const trunkSteps = mobile ? 26 : 48,
+    forkSteps = mobile ? 12 : 22
+  const rootSteps = mobile ? 6 : 12
+  const angles = Array.from({ length: segments }, (_, i) => {
+    const a = (i * tau) / segments
+    return { a, dx: cos(a), dy: sin(a) }
+  })
+  return (t) => {
+    c.clearRect(0, 0, w, h)
+    const pulse = sin(PI * t)
+    const strength = scale * smooth(t * 3.8) * smooth((1 - t) * 4.4)
+    const radius = (far + 8) * (0.62 * t + 0.38 * smooth(t))
+    const wave = t * 7.5
+    function boundary(a) {
+      const folds =
+        44 * sin(5 * a + wave * 0.4) +
+        33 * cos(9 * a - wave * 0.36) +
+        20 * sin(16 * a + wave * 0.7) +
+        8 * cos(29 * a - wave) +
+        4 * sin(43 * a + wave)
+      return radius + folds * strength
+    }
+    const rim = []
+    let outline = ''
+    for (const { a, dx, dy } of angles) {
+      const r = boundary(a)
+      const px = x + dx * r,
+        py = y + dy * r
+      const phase = 23 * a + wave
+      rim.push({ x: px, y: py, r: strength * (11 + 4 * sin(phase) + 3 * cos(7 * a - wave)), phase })
+      outline += (outline ? 'L' : 'M') + px.toFixed(1) + ' ' + py.toFixed(1)
+    }
+    shade(outline)
+    if (strength < 0.01) return
+    coat(c, rim, true)
+
+    for (const { angle, seed, dx, dy, length, size, speed, side } of arms) {
+      const base = boundary(angle)
+      const bx = x + dx * base,
+        by = y + dy * base
+      if (bx < -90 * scale || bx > w + 90 * scale || by < -90 * scale || by > h + 90 * scale) continue
+      // The tip finds purchase, stretches out and waits while the root catches up.
+      // On release, adhesion holds each tip a little longer before it lets go.
+      const cycle = t * speed + seed
+      const grip = smooth(0.5 + 0.5 * sin(cycle))
+      const pull = spreading ? 1 : 0.88 + 0.34 * smooth(0.45 + 0.65 * sin(cycle - 1))
+      const reach = strength * (length * (0.74 + 0.32 * grip) + 14 * sin(cycle * 0.63)) * pull
+      const thickness = (size * strength * (0.91 - 0.24 * grip)) / Math.sqrt(pull)
+      const bend = 0.55 + 0.45 * pulse
+      // Sample along a trail fixed in page coordinates. As the root advances,
+      // the same bends travel down the body rather than sliding over the page.
+      function trail(distance) {
+        const k = distance / scale
+        return (
+          (25 * sin(k * 0.025 + seed) + 10 * cos(k * 0.049 + seed * 3) + 22 * sin(k * 0.014 - seed)) *
+          strength *
+          bend
+        )
+      }
+      const start = trail(base)
+      function center(u) {
+        const distance = base + reach * u
+        const offset =
+          trail(distance) -
+          start * (1 - smooth(u * 1.4)) +
+          strength * u * (11 * sin(cycle - 5 * u) + 18 * side * cos(cycle * 0.52 - 6 * u))
+        return { x: x + dx * distance - dy * offset, y: y + dy * distance + dx * offset }
+      }
+      const points = []
+      // A submerged root narrows into the dark surface behind the advancing rim.
+      for (let i = rootSteps; i > 0; i--) {
+        const v = i / rootSteps
+        const distance = base - 58 * strength * v
+        const offset = (trail(distance) - start) * 0.56
+        points.push({
+          x: x + distance * dx - offset * dy,
+          y: y + distance * dy + offset * dx,
+          r: thickness * (1 - smooth(v)),
+          phase: (distance / scale) * 0.064 - wave + seed,
+        })
+      }
+      for (let i = 0; i <= trunkSteps; i++) {
+        const u = i / trunkSteps
+        const phase = ((base + reach * u) / scale) * 0.064 - wave + seed
+        const taper = 0.72 * (1 - u) ** 2 + 0.28 * (1 - u) + 0.08
+        const bulge = (0.15 * sin(phase) + 0.09 * cos(phase * 1.86)) * smooth(u * 6)
+        const tip = 0.11 * grip * smooth((u - 0.84) * 9)
+        const r = thickness * (taper * (1 + bulge) + tip) * Math.sqrt(clamp((1 - u) * 18))
+        points.push({ ...center(u), r, phase })
+      }
+      // Smaller filaments split away from the trunk on their own rhythm.
+      const forks = length > (mobile ? 205 : 140) ? 2 : 1
+      for (let j = 0; j < forks; j++) {
+        const fork = []
+        const origin = j ? 0.53 : 0.25
+        const sign = j ? -side : side
+        const split = seed + j * 2 + wave * 1.43
+        const span = 0.53 + 0.2 * sin(split)
+        for (let i = 0; i <= forkSteps; i++) {
+          const u = i / forkSteps
+          const p = center(origin + u * span)
+          const spread = sign * strength * u * (49 + 22 * sin(split + 4 * u) + 13 * sin(seed - u * 9))
+          fork.push({
+            x: p.x - dy * spread,
+            y: p.y + dx * spread,
+            r: thickness * (j ? 0.16 : 0.25) * (1 - u) ** 1.25,
+            phase: split + u * 9,
+          })
+        }
+        coat(c, fork)
+      }
+      coat(c, points)
+    }
+  }
+}
+
+
+button.setAttribute('aria-pressed', String(root.dataset.theme === 'dark'))
+button.addEventListener('click', toggle)
+// Keep aria-pressed and the charts in step when the theme changes any other way (Settings select, system, load).
+new MutationObserver(() => {
+  if (activePage === 'monitoring') drawMetrics(metricSamples)
+  if (!running) button.setAttribute('aria-pressed', String(root.dataset.theme === 'dark'))
+}).observe(root, { attributes: true, attributeFilter: ['data-theme'] })
+})();
+
+
+/* Overview cards: mark placeholder values so CSS can dim them while data is loading. */
+(function () {
+  const cards = document.querySelector("#view-overview .cards");
+  if (!cards) return;
+  const mark = () => cards.querySelectorAll(":scope > .card > strong").forEach((s) => s.toggleAttribute("data-empty", /^[—-]?$/.test(s.textContent.trim())));
+  mark();
+  new MutationObserver(mark).observe(cards, { subtree: true, childList: true, characterData: true });
+})();
 
 initTables(); initChoices();
 $("reset-traffic").disabled = true;

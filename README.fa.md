@@ -4,7 +4,7 @@
 
 **مدیریت چهار هسته تونل، مانیتورینگ و Failover مبتنی بر اندازه‌گیری در V4**
 
-[![Release](https://img.shields.io/badge/release-4.0.0--rc.20-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/releases/tag/core-v4.0.0-rc.21)
+[![Release](https://img.shields.io/badge/release-4.0.0--rc.22-0B6E4F?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/releases/tag/core-v4.0.0-rc.22)
 [![License](https://img.shields.io/badge/license-MIT-1B4332?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel)
 [![Shell](https://img.shields.io/badge/shell-bash-081C15?style=for-the-badge)](https://github.com/infowild/WildPaqet-Tunnel/blob/wild-paqet-v3/wildpaqet.sh)
 
@@ -17,7 +17,7 @@
 نصب آسان و کانفیگ از طریق وب‌پنل. روی سیستم مدیریت لینوکسی اجرا کن:
 
 ```bash
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.21/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.22/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 نصب‌کننده ابتدا Controller، Agent و سرویس تست همان سرور را همراه چهار هسته و گواهی اختیاری پنل آماده می‌کند. برای نصب سرور بعدی، در پنل مدیریت اصلی **Servers → Install a server via SSH** را باز کنید و اثر انگشت SSH میزبان را تأیید کنید. برای ثبت دستی، در **Servers → Manual enrollment code** کد یک‌بارمصرف بگیرید و روی سرور مدیریت، اسکریپت همان نسخه را با `--add-server` اجرا کنید. تانل‌ها، سرورهای خروجی و پورت‌های عمومی را در **Tunnels** و **Services** تنظیم کنید. برای ارتقای نصب موجود V4 با فایل‌های خصوصی همان نصب، از `--upgrade` استفاده کنید. [راهنمای نصب آسان](docs/V4-AUTOMATION.md#easy-installation-and-panel-first-configuration)

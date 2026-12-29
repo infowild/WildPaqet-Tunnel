@@ -52,7 +52,7 @@
           <div class="connection" id="connection-indicator" data-state="disconnected"><span class="status-dot" aria-hidden="true"></span><div><strong id="connection-state">Disconnected</strong><span id="last-sync">Connect to start</span></div></div>
           <button type="button" id="refresh" class="quiet" disabled><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Refresh</button>
           <button type="button" id="view-search" class="search-button" aria-label="Find a page" aria-keyshortcuts="Control+K Meta+K" title="Find a page (Ctrl K)"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg><span>Find a page</span><kbd aria-hidden="true">Ctrl K</kbd></button>
-          <button type="button" id="theme-toggle" aria-label="Dark mode" aria-pressed="true">Theme</button>
+          <button type="button" id="theme-toggle" aria-label="Dark mode" aria-pressed="true" title="Switch light or dark theme"><svg class="ring" aria-hidden="true" viewBox="0 0 76 76"><circle cx="38" cy="38" r="36.5"/></svg><svg class="moon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg><svg class="sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></button>
           <button type="button" id="logout" class="quiet" disabled>Disconnect</button>
         </div>
       </header>
@@ -60,22 +60,18 @@
 
 <section class="workspace-page" id="view-overview" data-page="overview" aria-label="Overview">
   <div class="cards">
-    <div class="card card-lead"><span>Tunnel throughput</span><strong id="throughput">—</strong><span class="card-detail" id="throughput-detail">Waiting for consecutive server reports</span></div>
+    <div class="card card-lead"><span>Tunnel throughput</span><strong id="throughput">—</strong><span class="card-detail" id="throughput-detail">Measured after two updates</span></div>
     <div class="card"><span>Online servers</span><strong id="nodes">—</strong><span class="card-detail">Connected / enrolled</span></div>
     <div class="card"><span>Healthy native lanes</span><strong id="pools">—</strong><span class="card-detail">Reported healthy / total</span></div>
     <div class="card"><span>Managed instances</span><strong id="instances">—</strong><span class="card-detail">Across all engines</span></div>
     <div class="card"><span>Pending operations</span><strong id="pending">—</strong><span class="card-detail">Awaiting completion</span></div>
   </div>
   <div class="overview-main">
-    <section class="panel network-flow" id="network-flow"><div class="panel-heading"><div><h2>Live paths</h2><p><span id="flow-nodes">—</span> servers online, <span id="flow-lanes">—</span> healthy lanes. <span id="flow-state">Awaiting data</span>.</p></div><div class="heading-actions"><a href="#services" data-open-form="service-form" class="button">New service</a><a href="#tunnels" data-open-form="quick-tunnel-form" class="button primary">New tunnel</a></div></div>
-      <ul class="path-map" id="path-map" aria-label="Tunnel paths" hidden></ul>
-      <p class="path-empty" id="path-empty">No tunnel paths to display.</p>
-      <a href="#tunnels" class="text-link" id="path-more" hidden></a>
+    <section class="panel network-flow" id="network-flow" data-flow="idle"><div class="panel-heading"><div><h2>Live paths</h2><p><span id="flow-nodes">—</span> servers online, <span id="flow-lanes">—</span> healthy lanes. <span id="flow-state">Awaiting data</span>.</p></div><div class="heading-actions"><a href="#services" data-open-form="service-form" class="button">New service</a><a href="#tunnels" data-open-form="quick-tunnel-form" class="button primary">New tunnel</a></div></div>
+      <div class="path-map" id="path-map" aria-label="Tunnel paths" hidden><svg id="path-lines" aria-hidden="true"></svg><div class="path-col" id="path-entries"></div><div class="path-tunnels" id="path-tunnels"></div><div class="path-col path-exits" id="path-exits"></div></div>
+      <p class="path-empty" id="path-empty">Connect to see how traffic moves between your servers.</p>
     </section>
-    <section class="panel attention-panel" id="attention" aria-labelledby="attention-title" hidden>
-      <div class="panel-heading"><div><h2 id="attention-title">Needs attention</h2><p id="attention-summary"></p></div></div>
-      <ul class="attention-list" id="attention-list" tabindex="0" aria-labelledby="attention-title"></ul>
-    </section>
+    <div class="attention-slot" id="attention-slot"></div>
   </div>
   <div class="overview-grid">
     <section class="panel"><div class="panel-heading"><div><h2>Engine health</h2><p>Current reports from enrolled servers.</p></div><a href="#monitoring" class="text-link">View monitoring →</a></div><div class="engine-list" id="engine-health"></div></section>
@@ -89,7 +85,7 @@
 </section>
 <section class="workspace-page" id="view-servers" data-page="servers" aria-label="Servers" hidden>
 <section class="panel"><h2>Node resources</h2>
-<div class="form-row"><details class="form-panel" open><summary>Install a server via SSH</summary>
+<div class="form-row"><details class="form-panel" id="install-panel"><summary>Install a server via SSH</summary>
 <p id="installer-availability" class="notice" aria-live="polite">Connect to check installer availability.</p>
 <form class="editor" id="installer-form" autocomplete="off">
   <label>Server name<input name="id" required maxlength="64" pattern="[A-Za-z0-9_\-]+" placeholder="iran-2"></label>
@@ -117,7 +113,7 @@
 <table><thead><tr><th>Node</th><th>Tunnel address</th><th>State</th><th>WildPaqet core</th><th>CPU</th><th>Memory used</th><th>Load (1 min)</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id="resources"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-tunnels" data-page="tunnels" aria-label="Tunnels" hidden>
-<section class="panel"><h2>Tunnel deployments</h2><div class="form-row"><details class="form-panel" open><summary>Create tunnel using installed servers</summary><form class="editor" id="quick-tunnel-form">
+<section class="panel"><h2>Tunnel deployments</h2><div class="form-row"><details class="form-panel"><summary>Create tunnel using installed servers</summary><form class="editor" id="quick-tunnel-form">
       <label>Tunnel ID<input name="id" required maxlength="64" pattern="[A-Za-z0-9_\-]+" placeholder="my-tunnel"></label><label>Entry server<select name="entry" id="quick-entry" required></select></label><label>Exit server<select name="exit" id="quick-exit" required></select></label>
       <label>Engine<select name="engine" id="quick-engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="quick-carrier"></select></label><label>Pool<input name="pool" id="quick-pool" type="number" min="1" max="256" value="2" required></label>
       <label>Tunnel connection port<input name="tunnel_port" type="number" min="1" max="65535" value="7000" required></label><label>Destination service (host:port)<input name="target" placeholder="127.0.0.1:443" required></label><label>Protocol<select name="protocol"><option>tcp</option><option>udp</option><option>both</option></select></label>
@@ -152,7 +148,7 @@
       <table><thead><tr><th>ID</th><th>Entry</th><th>Exit</th><th>Engine</th><th>Carrier</th><th>Direction</th><th>Native port</th><th>Forward</th><th>State</th><th>Result</th><th>Actions</th></tr></thead><tbody id="tunnels"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-services" data-page="services" aria-label="Services" hidden>
-<section class="panel"><div class="panel-heading"><h2>Multi-location and multi-port services</h2><button type="button" class="primary" data-open-standby>Set up automatic failover</button></div><details class="form-panel" open><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
+<section class="panel"><div class="panel-heading"><h2>Multi-location and multi-port services</h2><button type="button" class="primary" data-open-standby>Set up automatic failover</button></div><details class="form-panel"><summary>Create a service with multiple exits and ports</summary><form class="editor" id="service-form">
       <label>Service ID<input name="id" maxlength="40" required pattern="[A-Za-z0-9_\-]+" placeholder="my-service"></label><label>Entry server<select name="entry" id="service-entry" required></select></label><fieldset class="wide choice-field"><legend>Exit locations</legend><select name="exits" id="service-exits" multiple size="5" required></select></fieldset>
       <label>Engine<select name="engine" id="service-engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="service-carrier"></select></label><label>Pool per candidate<input name="pool" id="service-pool" type="number" min="1" max="256" value="2" required></label>
       <p class="notice wide" id="service-security" hidden></p>
@@ -228,8 +224,13 @@
       <table><thead><tr><th>Group</th><th>Listener</th><th>Ready entries</th><th>Members and operations</th><th>Actions</th></tr></thead><tbody id="entry-groups"></tbody></table></section>
 </section>
 <section class="workspace-page" id="view-monitoring" data-page="monitoring" aria-label="Monitoring" hidden>
-<section class="panel"><div class="panel-heading"><div><h2>Observed server traffic</h2><p>Totals are saved in this browser. Traffic can appear at both ends of a tunnel.</p><p id="traffic-storage-unavailable" hidden>Browser storage is unavailable. Totals last until this tab closes.</p></div><button type="button" id="reset-traffic">Reset totals</button></div>
-<table><thead><tr><th>Server</th><th>Transmitted</th><th>Received</th></tr></thead><tbody id="observed-traffic"></tbody></table></section>
+<section class="panel"><div class="panel-heading"><div><h2>Traffic per server</h2><p>Totals are saved in this browser. Traffic can appear at both ends of a tunnel.</p><p id="traffic-storage-unavailable" hidden>Browser storage is unavailable. Totals last until this tab closes.</p></div><button type="button" id="reset-traffic">Reset totals</button></div>
+<div class="traffic-totals">
+  <div class="traffic-stat up"><span>Upload (TX)</span><strong id="fleet-traffic-tx">—</strong></div>
+  <div class="traffic-stat down"><span>Download (RX)</span><strong id="fleet-traffic-rx">—</strong></div>
+  <div class="traffic-stat all"><span>Combined</span><strong id="fleet-traffic-sum">—</strong></div>
+</div>
+<table><thead><tr><th>Server</th><th>Upload (TX)</th><th>Download (RX)</th><th>Combined</th><th>Share of fleet</th></tr></thead><tbody id="observed-traffic"></tbody></table></section>
 <section class="panel"><h2>Traffic history</h2><div class="chart-toolbar"><select id="metric-target" aria-label="Traffic history instance"><option value="">Select a tunnel instance</option></select><div class="chart-legend"><span class="tx" id="metric-tx">TX —</span><span class="rx" id="metric-rx">RX —</span></div></div><canvas id="traffic-chart" class="traffic-chart" width="1000" height="230" role="img" aria-label="Tunnel traffic rates over time"></canvas><p class="chart-caption" id="metric-caption" aria-live="polite">Select an instance to view its recent telemetry.</p></section>
 <section class="panel"><h2>Native engine instances</h2><table><thead><tr><th>Node</th><th>Instance</th><th>Engine</th><th>State</th><th>Configured pool</th><th>Live pool</th><th>Carrier</th><th>Streams / TX / RX bytes</th><th>Actions</th></tr></thead><tbody id="inventory"></tbody></table></section>
 <section class="panel"><h2>Path recommendations</h2><form id="rank"><select id="path" aria-label="Directed path" required><option value="">Select a measured path</option></select><select id="policy" aria-label="Ranking policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select><button class="primary">Compare</button></form><table><thead><tr><th>Candidate</th><th>Eligible</th><th>Score</th><th>Reliability</th><th>Latency</th><th>Throughput</th><th>Reason</th></tr></thead><tbody id="ranking"></tbody></table></section>

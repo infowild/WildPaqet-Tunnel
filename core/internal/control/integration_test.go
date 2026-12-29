@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -85,14 +86,28 @@ func TestControllerAgent(t *testing.T) {
 	server := httptest.NewTLSServer(controller.Handler())
 	defer server.Close()
 	client := server.Client()
-	for _, path := range []string{"/", "/panel.js", "/panel.css"} {
-		res, err := client.Get(server.URL + path)
+	panelAssets := []struct {
+		path    string
+		markers []string
+	}{
+		{"/", []string{`id="attention-slot"`, `id="path-lines"`, `id="fleet-traffic-sum"`, "Prepare a standby entry"}},
+		{"/panel.js", []string{"Needs attention", "Fleet status timeline", "Retry route check"}},
+		{"/panel.css", []string{".nav-attention", ".path-line", ".fleet-panel"}},
+	}
+	for _, asset := range panelAssets {
+		res, err := client.Get(server.URL + asset.path)
 		if err != nil {
 			t.Fatal(err)
 		}
+		body, err := io.ReadAll(res.Body)
 		res.Body.Close()
-		if res.StatusCode != 200 || res.Header.Get("Content-Security-Policy") == "" {
-			t.Fatalf("panel asset failed: %s %d", path, res.StatusCode)
+		if err != nil || res.StatusCode != http.StatusOK || res.Header.Get("Content-Security-Policy") == "" {
+			t.Fatalf("panel asset failed: %s %d (%v)", asset.path, res.StatusCode, err)
+		}
+		for _, marker := range asset.markers {
+			if !bytes.Contains(body, []byte(marker)) {
+				t.Errorf("panel asset %s is missing %q", asset.path, marker)
+			}
 		}
 	}
 	request := func(method, path, credential, body string, status int) []byte {
