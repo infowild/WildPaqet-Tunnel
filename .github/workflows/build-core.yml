@@ -305,16 +305,18 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           case "$ARCH" in
-            amd64) checksum=dfc3a55e4103ee18b93b51151003273206f26d99d84dfe777eb42f999b0f0e25 ;;
-            arm64) checksum=ba3ab7ea0c219fa68df45b5245f6a286d984b7f4a7a8c398a82d4d047dbf4310 ;;
+            amd64) checksum=9b42a173165965a137fdecf0b0723e01f1d8f876436e27cadc405d79524eefa7 ;;
+            arm64) checksum=c0689d5998506afb4f437b59bc38d54489d812c71c355bb17aa0c8afd5f83b6a ;;
             *) exit 2 ;;
           esac
-          previous="$RUNNER_TEMP/wildpaqet-rc18-$ARCH.tar.gz"
+          previous="$RUNNER_TEMP/wildpaqet-rc19-$ARCH.tar.gz"
           curl --fail --silent --show-error --location --retry 3 --max-time 180 \
-            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.18/wildpaqet-v4-linux-$ARCH.tar.gz"
+            --output "$previous" "https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.0.0-rc.19/wildpaqet-v4-linux-$ARCH.tar.gz"
           printf '%s  %s\n' "$checksum" "$previous" | sha256sum --check
           sudo unshare --mount --propagation private bash .github/tests/v4-fresh-agent-install.sh \
             "dist-v4/wildpaqet-v4-linux-$ARCH.tar.gz" "$previous"
+          sudo unshare --net bash -c 'ip link set lo up && exec python3 .github/tests/v4-panel-overlay.py "$@"' _ \
+            "dist-v4/wildpaqet-v4" "$previous"
       - name: Test four native engines and WildBack carriers
         run: sudo unshare --net python3 .github/tests/v4-wildback.py "$PWD/dist-v4/wildpaqet-v4/bin"
 

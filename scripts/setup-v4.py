@@ -15,6 +15,7 @@ import os
 import pathlib
 import platform
 import re
+import runpy
 import secrets
 import shlex
 import shutil
@@ -1646,7 +1647,7 @@ def transfer_profile(node, profile, archive, digest, dependencies, upload_record
 
 
 def upgrade_local():
-    """Replace verified binaries only; roll this host back if activation fails."""
+    """Activate the verified release and retain the previous host on failure."""
     if os.geteuid() != 0:
         raise ValueError("upgrade requires root")
     expected = "linux/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), "unsupported")
@@ -1660,6 +1661,15 @@ def upgrade_local():
     services = ["wildcontrol-" + role for role in roles]
     for service in services:
         run("systemctl", "is-active", "--quiet", service)
+    overlay = contextlib.nullcontext()
+    if "controller" in roles:
+        prepare = runpy.run_path(str(ROOT / "scripts/panel_overlay.py"))["prepare"]
+        overlay = prepare(ROOT / "deploy/panel-ui", ETC)
+    with overlay as activate_ui:
+        upgrade_binaries(services, activate_ui)
+
+
+def upgrade_binaries(services, activate_ui):
     installed = pathlib.Path(BIN)
     binaries = ("wildcontrol", *ENGINES)
     for name in binaries:
@@ -1667,6 +1677,8 @@ def upgrade_local():
         if not path.is_file() or path.is_symlink() or path.stat().st_uid != 0:
             raise RuntimeError("unexpected installed binary: " + name)
     if all(filecmp.cmp(ROOT / "bin" / name, installed / name, shallow=False) for name in binaries):
+        if activate_ui:
+            activate_ui()
         print("Host already has this release.")
         return
 
@@ -1691,6 +1703,8 @@ def upgrade_local():
     try:
         run("systemctl", "stop", *reversed(services))
         activate(ROOT / "bin")
+        if activate_ui:
+            activate_ui()
     except BaseException as failure:
         try:
             run("systemctl", "stop", *reversed(services))

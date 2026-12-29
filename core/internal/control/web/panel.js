@@ -422,6 +422,24 @@ function parseTrafficLedger(raw) {
       Number.isFinite(record.rx) && record.rx >= 0 && record.counters && typeof record.counters === "object";
   }));
 }
+function loadLegacyTrafficLedger() {
+  let legacy;
+  try {
+    legacy = JSON.parse(localStorage.getItem("wildcontrol-traffic:" + location.origin));
+  } catch {
+    return new Map();
+  }
+  if (legacy?.v !== 1 || !legacy.totals || typeof legacy.totals !== "object" || Array.isArray(legacy.totals)) {
+    return new Map();
+  }
+  const migrated = new Map();
+  for (const [id, totals] of Object.entries(legacy.totals)) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || !validByteCount(totals?.tx) || !validByteCount(totals?.rx)) continue;
+    // The old overlay stored totals without report times or engine IDs.
+    migrated.set(id, {at: 0, tx: totals.tx, rx: totals.rx, counters: {}});
+  }
+  return migrated;
+}
 function recordTrafficTotals(ledger, reports) {
   for (const {id, at, counters} of reports) {
     const previous = ledger.get(id);
@@ -452,7 +470,7 @@ async function saveTrafficTotals(nodes, reports, reset = false) {
     if (trafficStorageAvailable) {
       try {
         stored = localStorage.getItem(trafficStorageKey);
-        trafficLedger = parseTrafficLedger(stored);
+        trafficLedger = stored === null ? loadLegacyTrafficLedger() : parseTrafficLedger(stored);
       } catch { trafficStorageAvailable = false; }
     }
     recordTrafficTotals(trafficLedger, reports);
