@@ -154,7 +154,7 @@ overview, servers and their last heartbeats, tunnels and individual service
 ports, and open or recently recovered incidents. Refresh updates the current
 message. The `/servers`, `/tunnels` and `/incidents` commands open their views
 directly. Each alert links to the observed cause, start time, duration and
-recovery status. Use **بررسی شد** in the alert details to remove that notice.
+recovery status. Use **Mark as reviewed** in the alert details to remove that notice.
 The bot preserves the other notices in a grouped message and keeps the incident
 in **Incidents**. Telegram allows bots to delete messages for up to 48 hours.
 For older messages, the bot replaces the notice with a link to **Incidents**.
@@ -183,6 +183,10 @@ schedule again.
 Automatic failover is off by default for newly prepared standby tunnels and
 standby servers. Use **Automatic failover** next to the standby tunnel in
 **Tunnels**, or next to the standby plan in **Servers** or **Failover & HA**.
+The per-server tables in **Services** and **Failover & HA** show **Standby
+serving** when a listener selects a standby tunnel or a ready standby entry
+reports ownership of the shared VIP. With an external load balancer, the tables
+show backend readiness while the balancer reports which backend serves traffic.
 Previously published standby paths keep their existing automatic eligibility
 until you change the setting. The Entry Agent must support the new controls
 and acknowledge the route update before it takes effect.

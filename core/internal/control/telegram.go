@@ -154,12 +154,24 @@ func (a telegramAPI) request(ctx context.Context, token, method, contentType str
 	return nil
 }
 
+func telegramHeadingEntities(text string, headings []string) []map[string]any {
+	var entities []map[string]any
+	offset := 0
+	for i, line := range strings.Split(text, "\n") {
+		length := len(utf16.Encode([]rune(line)))
+		if length > 0 && (i == 0 || slices.Contains(headings, line)) {
+			entities = append(entities, map[string]any{"type": "bold", "offset": offset, "length": length})
+		}
+		offset += length + 1
+	}
+	return entities
+}
+
 func (a telegramAPI) showPage(ctx context.Context, token string, chat, message int64, page telegramPage) error {
 	text := boundedDiagnostic(page.Text, telegramTextLimit)
-	heading, _, _ := strings.Cut(text, "\n")
 	payload := map[string]any{
 		"chat_id": chat, "text": text,
-		"entities":             []map[string]any{{"type": "bold", "offset": 0, "length": len(utf16.Encode([]rune(heading)))}},
+		"entities":             telegramHeadingEntities(text, page.Headings),
 		"link_preview_options": map[string]bool{"is_disabled": true},
 	}
 	if len(page.Buttons) != 0 {

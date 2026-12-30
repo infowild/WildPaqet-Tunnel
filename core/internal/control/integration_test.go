@@ -1013,6 +1013,10 @@ func TestTelegramReviewDismissesOnlyTheSelectedNotice(t *testing.T) {
 		!strings.Contains(edits[0].Text, "Listener second") {
 		t.Fatal("opening details removed an unreviewed notice")
 	}
+	rows := edits[0].Markup.Rows
+	if rows[len(rows)-1][0].Text != "Mark as reviewed" {
+		t.Fatal("the alert review button must use the English label")
+	}
 	firstDetail := fromEdit(edits[0], time.Hour)
 	click(42, firstDetail, telegramReviewAction+firstID)
 	if len(edits) != 2 || len(deleted) != 0 || strings.Contains(edits[1].Text, "Listener first") ||

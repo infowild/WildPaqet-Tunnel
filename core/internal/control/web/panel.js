@@ -206,6 +206,7 @@ document.addEventListener("visibilitychange", () => { if (Number($("polling").va
 
 const tableSearch = new Map();
 const tablePresentations = new Map();
+const serverTables = new Map();
 const renderedCellContent = new WeakMap();
 
 function tableRow(body, ...key) {
@@ -216,8 +217,17 @@ function tableRow(body, ...key) {
 function tableRows() {
   return document.createElement("tbody");
 }
+function serverTableRow(body, server, ...key) {
+  const row = tableRow(body, ...key);
+  row.dataset.server = server;
+  return row;
+}
 function applyTableRows(id, stage) {
-  const body = $(id);
+  const groups = serverTables.get(id);
+  if (groups) applyServerTableRows(groups, stage);
+  else reconcileTableRows($(id), stage);
+}
+function reconcileTableRows(body, stage) {
   const remaining = new Map([...stage.rows].map(row => [row.dataset.key, row]));
   for (const current of [...body.rows]) {
     const next = remaining.get(current.dataset.key);
@@ -247,6 +257,66 @@ function applyTableRows(id, stage) {
     body.append(row);
   }
 }
+function makeServerTableGroup(groups, server) {
+  const section = panelElement("section", "", "server-table");
+  section.dataset.table = groups.body.id;
+  const heading = panelElement("h3", "");
+  const identifier = panelElement("span", "", "server-table-id");
+  const status = panelElement("span", "", "badge");
+  const header = panelElement("header", "", "server-table-heading");
+  const identity = panelElement("div", "", "server-table-identity");
+  identity.append(heading, identifier);
+  header.append(identity, status);
+  const table = document.createElement("table");
+  table.setAttribute("role", "table");
+  table.append(groups.body.closest("table").tHead.cloneNode(true));
+  const body = table.createTBody();
+  body.setAttribute("role", "rowgroup");
+  const wrapper = panelElement("div", "", "table-wrap");
+  wrapper.setAttribute("role", "region");
+  wrapper.tabIndex = 0;
+  wrapper.append(table);
+  section.append(header, wrapper);
+  groups.entries.set(server, {section, heading, identifier, status, wrapper, body});
+  return groups.entries.get(server);
+}
+function applyServerTableRows(groups, stage) {
+  const buckets = new Map(), fallback = tableRows();
+  for (const row of [...stage.rows]) {
+    const server = row.dataset.server;
+    if (!server) {
+      fallback.append(row);
+      continue;
+    }
+    if (!buckets.has(server)) buckets.set(server, tableRows());
+    buckets.get(server).append(row);
+  }
+  reconcileTableRows(groups.body, fallback);
+  for (const [server, entry] of groups.entries) {
+    if (buckets.has(server)) continue;
+    entry.section.remove();
+    groups.entries.delete(server);
+  }
+  const nodes = new Map(availableNodes.map(node => [node.id, node]));
+  const name = id => nodes.get(id)?.display_name || id;
+  const servers = [...buckets.keys()].sort((a, b) => name(a).localeCompare(name(b)) || a.localeCompare(b));
+  let preceding = null;
+  for (const server of servers) {
+    const entry = groups.entries.get(server) || makeServerTableGroup(groups, server);
+    const node = nodes.get(server), label = name(server);
+    updatePanelText(entry.heading, label);
+    updatePanelText(entry.identifier, server);
+    entry.identifier.hidden = label === server;
+    updatePanelText(entry.status, node ? (node.online ? "Online" : "Offline") : "Unreported");
+    entry.status.classList.toggle("ok", Boolean(node?.online));
+    entry.status.classList.toggle("warn", Boolean(node && !node.online));
+    entry.wrapper.setAttribute("aria-label", `${label} · ${groups.title}`);
+    const next = preceding ? preceding.nextElementSibling : groups.container.firstElementChild;
+    if (next !== entry.section) groups.container.insertBefore(entry.section, next);
+    preceding = entry.section;
+    reconcileTableRows(entry.body, buckets.get(server));
+  }
+}
 function observeTablePresentation(body, draw) {
   if (!tablePresentations.has(body.id)) tablePresentations.set(body.id, []);
   tablePresentations.get(body.id).push(draw);
@@ -273,14 +343,19 @@ function initTables() {
     const count = document.createElement("span"); count.className = "table-count";
     tools.append(search, count); wrapper.before(tools);
     tableSearch.set(body.id, {search, count});
-    search.addEventListener("input", () => decorateTable(body));
+    if (table.hasAttribute("data-by-server")) {
+      const container = panelElement("div", "", "server-tables");
+      const noMatches = panelElement("p", "No matching records.", "muted server-table-empty");
+      noMatches.hidden = true;
+      wrapper.after(container, noMatches);
+      serverTables.set(body.id, {title, body, wrapper, container, noMatches, entries: new Map()});
+    }
+    search.addEventListener("input", () => decorateTableSet(body));
   }
 }
-function decorateTable(body) {
+function decorateTable(body, query = tableSearch.get(body.id)?.search.value.trim().toLocaleLowerCase() || "", serverMatches = false) {
   for (const draw of tablePresentations.get(body.id) || []) draw();
   const headers = [...body.closest("table").tHead.rows[0].cells].map(cell => cell.textContent);
-  const filter = tableSearch.get(body.id);
-  const query = filter?.search.value.trim().toLocaleLowerCase() || "";
   let visible = 0, total = 0;
   for (const row of body.rows) {
     row.setAttribute("role", "row");
@@ -295,21 +370,43 @@ function decorateTable(body) {
       }
     }
     const empty = row.cells.length === 1 && row.cells[0].colSpan > 1;
-    const match = empty || !query || row.textContent.toLocaleLowerCase().includes(query);
+    const match = serverMatches || !query || (!empty && row.textContent.toLocaleLowerCase().includes(query)) ||
+      (empty && !body.closest(".server-table"));
     row.hidden = !match;
     if (!empty) { total++; if (match) visible++; }
   }
+  return {visible, total};
+}
+function decorateTableSet(body) {
+  const filter = tableSearch.get(body.id);
+  const query = filter?.search.value.trim().toLocaleLowerCase() || "";
+  let {visible, total} = decorateTable(body, query);
+  const groups = serverTables.get(body.id);
+  if (groups) {
+    let shown = 0;
+    for (const [server, entry] of groups.entries) {
+      const match = server.toLocaleLowerCase().includes(query) ||
+        entry.heading.textContent.toLocaleLowerCase().includes(query);
+      const result = decorateTable(entry.body, query, match);
+      entry.section.hidden = Boolean(query && !match && !result.visible);
+      if (!entry.section.hidden) shown++;
+      visible += result.visible;
+      total += result.total;
+    }
+    groups.wrapper.hidden = groups.entries.size > 0;
+    groups.noMatches.hidden = !groups.entries.size || shown > 0;
+  }
   if (filter) filter.count.textContent = query ? `${visible} of ${total}` : `${total} ${total === 1 ? "record" : "records"}`;
 }
-function decorateTables() { for (const table of document.querySelectorAll("tbody")) decorateTable(table); }
+function decorateTables() { for (const body of document.querySelectorAll("tbody[id]")) decorateTableSet(body); }
 function currentRowFocus() {
   const button = document.activeElement?.closest("tbody button");
   if (!button) return null;
-  return {body: button.closest("tbody").id, row: button.closest("tr").dataset.key, label: button.textContent};
+  return {body: button.closest("tbody"), row: button.closest("tr").dataset.key, label: button.textContent};
 }
 function restoreRowFocus(focus) {
-  if (!focus) return;
-  const row = [...$(focus.body).rows].find(row => row.dataset.key === focus.row && !row.hidden);
+  if (!focus?.body.isConnected) return;
+  const row = [...focus.body.rows].find(row => row.dataset.key === focus.row && !row.hidden);
   [...(row?.querySelectorAll("button") || [])].find(button => button.textContent === focus.label && !button.disabled)?.focus({preventScroll: true});
 }
 
@@ -713,7 +810,7 @@ function renderTrafficTotals(nodes) {
   $("reset-traffic").disabled = !hasTotals || !controllerTrafficAvailable || trafficResetBusy;
   if (!hasTotals) emptyRow(table, 5, "Waiting for server reports with traffic counters.");
   applyTableRows("observed-traffic", table);
-  decorateTable($("observed-traffic"));
+  decorateTableSet($("observed-traffic"));
   overviewWidgets.updateTraffic();
 }
 $("reset-traffic").addEventListener("click", async () => {
@@ -823,7 +920,7 @@ function renderOperationIssues() {
   }
   if (!rows.rows.length) emptyRow(rows, 4, "No current issues reported.");
   applyTableRows("operation-issues", rows);
-  decorateTable($("operation-issues"));
+  decorateTableSet($("operation-issues"));
 }
 
 function collectOperationIssues(nodes, jobs, tunnels, groups, services, removals) {
@@ -905,7 +1002,7 @@ function renderRouteIncidents(events) {
   }
   if (!rows.rows.length) emptyRow(rows, 6, "No public port incidents recorded.");
   applyTableRows("route-incidents", rows);
-  decorateTable($("route-incidents"));
+  decorateTableSet($("route-incidents"));
 }
 
 async function refreshOperationDetails() {
@@ -1007,19 +1104,33 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   const pendingNodes = new Set(jobs.filter(j => j.state === "pending").map(j => j.node));
   const resources = tableRows();
   for (const node of nodes) {
-    const resourceRow=tableRow(resources, node.id),resource=node.online?node.resources:null;cell(resourceRow,node.display_name?`${node.display_name} (${node.id})`:node.id);cell(resourceRow,node.tunnel_host||"—");cell(resourceRow,node.online?"online":"offline",node.online?"online":"muted");cell(resourceRow,node.core_version||"—");cell(resourceRow,resource?.cpu_percent!=null?`${resource.cpu_percent.toFixed(1)}%`:"—");cell(resourceRow,resource?.memory_total?`${(100*(1-resource.memory_available/resource.memory_total)).toFixed(1)}%`:"—");cell(resourceRow,resource?resource.load_1.toFixed(2):"—");cell(resourceRow,node.last_seen&&new Date(node.last_seen).getFullYear()>2000?new Date(node.last_seen).toLocaleTimeString():"—");const controls=resourceRow.insertCell();controls.className="actions";if(node.tunnel_host&&node.online)actionButton(controls,"Edit",()=>editServer(node));actionButton(controls,"Delete server",()=>removeManagedServer(node.id),true);if(node.panel_enrolled)actionButton(controls,"Emergency revoke",()=>perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`,{},`Revoke ${node.id} management credentials? Existing engines may continue running.`),true);
+    const resourceRow = serverTableRow(resources, node.id, node.id);
+    const resource = node.online ? node.resources : null;
+    cell(resourceRow, node.tunnel_host || "—");
+    cell(resourceRow, node.core_version || "—");
+    cell(resourceRow, resource?.cpu_percent != null ? `${resource.cpu_percent.toFixed(1)}%` : "—");
+    cell(resourceRow, resource?.memory_total ? `${(100 * (1 - resource.memory_available / resource.memory_total)).toFixed(1)}%` : "—");
+    cell(resourceRow, resource ? resource.load_1.toFixed(2) : "—");
+    cell(resourceRow, node.last_seen && new Date(node.last_seen).getFullYear() > 2000 ? new Date(node.last_seen).toLocaleTimeString() : "—");
+    const controls = resourceRow.insertCell();
+    controls.className = "actions";
+    if (node.tunnel_host && node.online) actionButton(controls, "Edit", () => editServer(node));
+    actionButton(controls, "Delete server", () => removeManagedServer(node.id), true);
+    if (node.panel_enrolled) actionButton(controls, "Emergency revoke", () =>
+      perform(`/v1/nodes/${encodeURIComponent(node.id)}/revoke`, {}, `Revoke ${node.id} management credentials? Existing engines may continue running.`), true);
     actionButton(controls, "Retry connection", () => reconnectServer(node.id));
     for (const plan of services) {
       if (plan.primary && plan.entry === node.id) serverAutoFailoverCheckbox(controls, plan, node, jobs, `Auto failover · ${plan.id}`);
     }
     if (!node.instances?.length) {
-      const row = tableRow(inventory, node.id, null); cell(row, node.id, node.online ? "online" : "muted"); cell(row, node.online ? "No instances" : "Offline").colSpan = 8;
+      const row = serverTableRow(inventory, node.id, null);
+      cell(row, node.online ? "No native instances reported." : "This server is offline.").colSpan = 8;
     }
     for (const instance of node.instances || []) {
       instances++; const live = node.online ? instance.telemetry : null;
       const poolReported = hasPoolTelemetry(instance.engine, live);
       if (poolReported && instance.engine !== "wildback") { telemetry++; healthy += live.healthy_pool; total += live.total_pool; }
-      const row = tableRow(inventory, node.id, instance.id); cell(row, node.id, node.online ? "online" : "muted"); cell(row, instance.id); cell(row, instance.engine);
+      const row = serverTableRow(inventory, node.id, instance.id); cell(row, instance.id); cell(row, instance.engine);
       cell(row, node.online ? (instance.error || instance.state) : "offline", instance.error ? "failed" : "");
       cell(row, instance.pool || "engine default"); const poolCell=cell(row, poolReported ? `${live.healthy_pool}/${live.total_pool} ${instance.engine === "wildback" ? "native" : "healthy"}` : "—");if(live&&!poolReported)poolCell.title="Native engine does not report a pool for this role";cell(row, live?.carrier || "—");
       const usage = trafficLedger.get(node.id)?.instances.get(instance.id);
@@ -1042,12 +1153,29 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
       }
     }
   }
-  if (!nodes.length) emptyRow(inventory, 9, "No nodes enrolled.");
-  if (!nodes.length) emptyRow(resources, 9, "No servers enrolled.");
+  if (!nodes.length) emptyRow(inventory, 8, "No servers enrolled.");
+  if (!nodes.length) emptyRow(resources, 7, "No servers enrolled.");
   tunnelInventory=tunnels;
   const standbyPaths = new Map(services.flatMap(service => service.ports.flatMap(mapping =>
     mapping.route.candidates.filter(candidate => candidate.standby).map(candidate => [candidate.instance, {mapping, candidate}]))));
-  const rows=tableRows();for(const t of tunnels){const row=tableRow(rows, t.id);for(const value of [t.id,t.entry,t.exit,t.engine,t.carrier,t.settings?.direction||(t.engine==="wildback"?"reverse":"direct"),t.settings?.tunnel_port||"—",t.forward,t.deleting?"Deleting":standbyPaths.has(t.id)?`Standby · ${t.state}`:t.state,t.error||"—"])cell(row,value);
+  const failover = serviceFailoverStatus(nodes, services);
+  const rows = tableRows();
+  for (const t of tunnels) {
+    const row = serverTableRow(rows, t.entry, t.id);
+    cell(row, t.id);
+    cell(row, t.exit);
+    const direction = t.settings?.direction || (t.engine === "wildback" ? "reverse" : "direct");
+    const transport = row.insertCell();
+    transport.append(panelElement("div", `${t.engine} · ${t.carrier}`), panelElement("div", direction, "muted"));
+    const ports = row.insertCell();
+    ports.append(panelElement("div", `Native ${t.settings?.tunnel_port || "—"}`), panelElement("div", t.forward || "—", "muted"));
+    const state = cell(row, t.deleting ? "Deleting" : t.state, t.state === "failed" ? "failed" : "");
+    const activeStandby = failover.tunnels.get(t.id);
+    if (activeStandby && !t.deleting) showTrafficRole(state, activeStandby);
+    else if (standbyPaths.has(t.id) && !t.deleting) {
+      state.append(panelElement("div", "Standby path", "muted"));
+    }
+    if (t.error) state.append(panelElement("div", t.error, "failed"));
     const total = trafficLedger.get(t.entry)?.instances.get(t.id);
     cell(row, total ? `TX ${formatBytes(total.tx)} · RX ${formatBytes(total.rx)}` : "—");
     const actions=row.insertCell();actions.className="actions";
@@ -1084,8 +1212,8 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
       actionButton(actions,"Server cleanup",()=>{navigate("servers");notice(`Retry cleanup for the revoked server associated with ${t.id}. The surviving peer must report that the tunnel and its listeners are gone.`);});
     }
   }
-  if(!tunnels.length)emptyRow(rows,12,"No managed deployments.");
-  renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals);
+  if (!tunnels.length) emptyRow(rows, 7, "No managed deployments.");
+  renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals, failover);
   for (const id of ["entry", "exit", "route-node"]) {
     replaceOptions($(id), [["", "Select node"], ...nodes.filter(n => n.online && n.engines?.length).map(n => [n.id, n.id])]);
   }
@@ -1099,9 +1227,9 @@ function render(nodes, jobs, tunnels, groups, services, removals) {
   updateServiceExits();
   updateRouteCandidates();
   renderEntryGroups(nodes, groups);
-  renderServices(services, nodes, jobs, tunnels);
+  renderServices(services, nodes, jobs, tunnels, failover);
   setBackupServices(services);
-  renderStandbyPlans(services, nodes, tunnels, jobs);
+  renderStandbyPlans(services, nodes, tunnels, jobs, failover);
   renderRemovals(removals);
   for (const job of jobs) {
     const row = tableRow(operations, job.id); cell(row, job.node);
@@ -1241,6 +1369,11 @@ function disconnect(message = true) {
   $("update-availability").textContent = "Connect to check update availability.";
   for (const id of ["update-release", "update-job"]) { $(id).textContent = ""; $(id).hidden = true; }
   updateButtons();
+  for (const group of serverTables.values()) {
+    group.entries.clear();
+    group.container.replaceChildren();
+    group.body.replaceChildren();
+  }
   for (const id of ["inventory","jobs","removals","ranking","resources","tunnels","services","routes","route-health","entry-groups","entry-group-candidates","enrollment","quick-entry","quick-exit","service-entry","service-exits","entry","exit","route-node","route-candidates"]) $(id).replaceChildren();
   for (const form of document.querySelectorAll(".workspace-page form")) { form.reset(); formFeedback(form, ""); }
   updateInstallerAuth();
@@ -1261,7 +1394,7 @@ $("logout").addEventListener("click", () => disconnect());
 function resetRanking() {
   rankingRevision++;
   const table = $("ranking"); table.replaceChildren();
-  emptyRow(table, 7, "Select a measured path and run a comparison."); decorateTable(table);
+  emptyRow(table, 7, "Select a measured path and run a comparison."); decorateTableSet(table);
   $("rank").querySelector("button").disabled = false;
 }
 $("path").addEventListener("change", resetRanking);
@@ -1280,7 +1413,7 @@ $("rank").addEventListener("submit", async event => {
       cell(row, item.score.toFixed(1)); cell(row, `${(item.reliability * 100).toFixed(1)}%`); cell(row, `${(item.latency * 100).toFixed(1)}%`); cell(row, `${(item.throughput * 100).toFixed(1)}%`); cell(row, item.reason || "—");
     }
     if (!rankings.length) emptyRow(table, 7, "No measurements for this path.");
-    decorateTable(table);
+    decorateTableSet(table);
   } catch (error) { if (current === generation && revision === rankingRevision) notice(error.message, "error"); }
   finally { if (current === generation && revision === rankingRevision) button.disabled = false; }
 });
@@ -1632,18 +1765,74 @@ function pendingRouteOperation(jobs, node, id) {
   return jobs.find(job => job.node === node && job.instance === id &&
     job.state === "pending" && (job.action === "route" || job.action === "route-remove"));
 }
-function publishedRouteStatus(row, node, route, pending) {
-  if (!node.online) {
-    cell(row, "Entry Agent offline", "muted");
-  } else if (route.reason?.startsWith("TCP forwarding failed: ")) {
-    cell(row, route.reason, "failed");
-  } else if (route.ready) {
-    cell(row, `Ready · ${route.active}`, "online").title = route.reason || "";
-  } else if (pending) {
-    cell(row, "Checking route…", "muted");
-  } else {
-    cell(row, route.reason ? `Not ready · ${route.reason}` : "Route not ready", "failed");
+function routeTrafficReady(node, route) {
+  return Boolean(node?.online && route?.ready && route.active && !route.reason?.startsWith("TCP forwarding failed: "));
+}
+function activeStandbyCandidate(node, route) {
+  return routeTrafficReady(node, route) && route.spec?.candidates?.find(candidate =>
+    candidate.standby && candidate.instance === route.active);
+}
+function listenerKey(node, route) { return JSON.stringify([node, route]); }
+function serviceFailoverStatus(nodes, services) {
+  const byNode = new Map(nodes.map(node => [node.id, node]));
+  const listeners = new Map(), tunnels = new Map();
+  for (const node of nodes) for (const route of node.routes || []) {
+    if (activeStandbyCandidate(node, route)) {
+      tunnels.set(route.active, {label: "Standby serving", detail: `Selected for ${route.id}`});
+    }
   }
+  for (const plan of services) {
+    if (!plan.primary) continue;
+    const primary = byNode.get(plan.primary), standby = byNode.get(plan.entry);
+    for (const port of plan.ports) {
+      const primaryRoute = primary?.routes?.find(route => route.id === port.source_route);
+      const standbyRoute = standby?.routes?.find(route => route.id === port.route.id);
+      const primaryOwns = Boolean(primary?.online && primaryRoute?.virtual_ip && primaryRoute.owns_virtual_ip);
+      const standbyOwns = Boolean(standby?.online && standbyRoute?.virtual_ip && standbyRoute.owns_virtual_ip);
+      let role = null;
+      if (primaryOwns && standbyOwns && primaryRoute.virtual_ip === standbyRoute.virtual_ip) {
+        role = {label: "VIP ownership conflict", detail: primaryRoute.virtual_ip, tone: "crit"};
+      } else if (standbyOwns && primaryRoute?.virtual_ip && primaryRoute.virtual_ip !== standbyRoute.virtual_ip) {
+        role = {label: "VIP mismatch", detail: `${primaryRoute.virtual_ip} / ${standbyRoute.virtual_ip}`, tone: "crit"};
+      } else if (standbyOwns && routeTrafficReady(standby, standbyRoute)) {
+        role = {label: "Standby serving", detail: `${plan.entry} replaces ${plan.primary} · VIP ${standbyRoute.virtual_ip}`};
+        tunnels.set(standbyRoute.active, role);
+      } else if (standbyOwns) {
+        role = {label: "Standby owns VIP · route unready", detail: standbyRoute.virtual_ip, tone: "crit"};
+      }
+      const relation = {role, primaryOwns};
+      listeners.set(listenerKey(plan.primary, port.source_route), relation);
+      listeners.set(listenerKey(plan.entry, port.route.id), relation);
+    }
+  }
+  return {listeners, tunnels};
+}
+function showTrafficRole(target, role) {
+  const local = panelElement("div", "", target.className || "muted");
+  local.append(...target.childNodes);
+  target.className = "traffic-role";
+  target.append(panelElement("span", role.label, `badge ${role.tone || "warn"}`),
+    panelElement("div", role.detail, "traffic-role-detail"), local);
+}
+function publishedRouteStatus(row, node, route, pending, relation) {
+  let status;
+  if (!node.online) {
+    status = cell(row, "Entry Agent offline", "muted");
+  } else if (route.reason?.startsWith("TCP forwarding failed: ")) {
+    status = cell(row, route.reason, "failed");
+  } else if (route.ready) {
+    status = cell(row, `Ready · ${route.active || "no path reported"}`, "online");
+    status.title = route.reason || "";
+  } else if (pending) {
+    status = cell(row, "Checking route…", "muted");
+  } else {
+    status = cell(row, route.reason ? `Not ready · ${route.reason}` : "Route not ready", "failed");
+  }
+  const role = relation?.role || (activeStandbyCandidate(node, route)
+    ? {label: "Standby serving", detail: route.previous ? `${route.active} replaces ${route.previous}` : route.active}
+    : null);
+  if (role) showTrafficRole(status, role);
+  return status;
 }
 function routeCheckAction(controls, node, route, pending) {
   const button = actionButton(controls, "Retry route check", () =>
@@ -1653,13 +1842,13 @@ function routeCheckAction(controls, node, route, pending) {
   button.title = !node.online ? "Entry Agent offline" : !node.route_check ? "Update the entry Agent to enable this check" :
     pending ? "A route operation is pending" : "Check this listener and its tunnel candidates";
 }
-function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals) {
+function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals, failover) {
   const routes = tableRows(), health = tableRows();
   for (const node of nodes) for (const route of node.routes || []) {
-    const row = tableRow(routes, node.id, route.id);
-    for (const value of [node.id, route.id, route.spec?.listen, route.active, route.previous]) cell(row, value);
+    const row = serverTableRow(routes, node.id, route.id);
+    for (const value of [route.id, route.spec?.listen, route.active, route.previous]) cell(row, value);
     const pending = pendingRouteOperation(jobs, node.id, route.id);
-    publishedRouteStatus(row, node, route, pending);
+    publishedRouteStatus(row, node, route, pending, failover.listeners.get(listenerKey(node.id, route.id)));
     const controls = row.insertCell();
     controls.className = "actions";
     const removing = removals.some(plan => plan.routes.some(item => item.node === node.id && item.id === route.id));
@@ -1688,7 +1877,7 @@ function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals)
       }
     }
     for (const measurement of route.measurements || []) {
-      const sample = tableRow(health, node.id, route.id, measurement.candidate_id);
+      const sample = serverTableRow(health, node.id, route.id, measurement.candidate_id);
       const loss = measurement.sent ? `${(100 * (1 - measurement.received / measurement.sent)).toFixed(1)}%` : "—";
       const pathState = !route.health?.[measurement.candidate_id] ? "unhealthy" :
         measurement.verified ? "healthy" : "reachable · quality check unverified";
@@ -1698,31 +1887,38 @@ function renderPublishedRoutes(nodes, jobs, tunnels, groups, services, removals)
         formatProbeSpeed(measurement.download_mbps)]) cell(sample, value);
     }
   }
-  if (!routes.rows.length) emptyRow(routes, 7, "No service routes.");
+  if (!routes.rows.length) emptyRow(routes, 6, "No service routes.");
   if (!health.rows.length) emptyRow(health, 9, "No route measurements yet.");
   applyTableRows("routes", routes);
   applyTableRows("route-health", health);
 }
-function renderServices(services, nodes, jobs, tunnels) {
+function renderServices(services, nodes, jobs, tunnels, failover) {
   const table = tableRows();
   const byID = new Map(tunnels.map(tunnel => [tunnel.id, tunnel]));
   const byJob = new Map(jobs.map(job => [job.id, job]));
   for (const service of services) for (const mapping of service.ports) {
-    const row = tableRow(table, service.id, mapping.route.id); cell(row,service.id); cell(row,service.entry); cell(row,`${mapping.route.listen} · ${mapping.route.protocol}`); cell(row,mapping.target);
+    const row = serverTableRow(table, service.entry, service.id, mapping.route.id);
+    cell(row, service.id); cell(row, `${mapping.route.listen} · ${mapping.route.protocol}`); cell(row, mapping.target || "—");
     const locations = row.insertCell();
     const candidates = mapping.route.candidates.map(candidate => byID.get(candidate.instance)).filter(Boolean);
-    for (const tunnel of candidates) {
-      const standby = mapping.route.candidates.some(candidate => candidate.instance === tunnel.id && candidate.standby);
-      const line = document.createElement("div"); line.textContent = `${tunnel.exit} · ${tunnel.engine} · ${tunnel.carrier} · ${standby ? "Standby · " : ""}${tunnel.state}`;
-      if (tunnel.state === "failed") line.className = "failed";
-      locations.append(line);
-    }
     const entry = nodes.find(n => n.id === service.entry);
     const route = entry?.routes?.find(r => r.id === mapping.route.id);
+    const selected = routeTrafficReady(entry, route) ? route.active : "";
+    const liveStandby = activeStandbyCandidate(entry, route)?.instance;
+    const relation = failover.listeners.get(listenerKey(service.entry, mapping.route.id));
+    for (const tunnel of candidates) {
+      const standby = mapping.route.candidates.some(candidate => candidate.instance === tunnel.id && candidate.standby);
+      const line = panelElement("div", "", "service-path");
+      line.append(panelElement("div", `${tunnel.exit} · ${tunnel.engine} / ${tunnel.carrier}`));
+      const label = tunnel.id === liveStandby ? "Selected standby" :
+        tunnel.id === selected ? "Selected path" : standby ? "Standby path" : tunnel.state;
+      line.append(panelElement("div", `${tunnel.id} · ${label}`, tunnel.state === "failed" ? "failed" : "muted"));
+      locations.append(line);
+    }
     const pending = pendingRouteOperation(jobs, service.entry, mapping.route.id);
     const job = byJob.get(mapping.route_job);
     if (route) {
-      publishedRouteStatus(row, entry, route, pending);
+      publishedRouteStatus(row, entry, route, pending, relation);
       if (mapping.error || job?.state === "failed") {
         row.lastElementChild.append(panelElement("div", mapping.error || job.error || "Route update failed", "failed"));
       }
@@ -1730,7 +1926,8 @@ function renderServices(services, nodes, jobs, tunnels) {
     else {
       const status = !entry?.online ? "Entry Agent offline" : mapping.error || job?.error ||
         (job?.state === "succeeded" ? "Waiting for route report" : job?.state || mapping.state);
-      cell(row, status, mapping.error || job?.state === "failed" ? "failed" : "muted");
+      const statusCell = cell(row, status, mapping.error || job?.state === "failed" ? "failed" : "muted");
+      if (relation?.role) showTrafficRole(statusCell, relation.role);
     }
     const controls = row.insertCell(); controls.className = "actions";
     const deleting=removalPlans.some(plan=>plan.mappings.some(m=>m.service===service.id&&m.route===mapping.route.id));
@@ -1755,7 +1952,7 @@ function renderServices(services, nodes, jobs, tunnels) {
     actionButton(controls,"Delete port",()=>perform(`/v1/services/${encodeURIComponent(service.id)}/remove`,{port},`Delete public port ${port} and all of its dedicated tunnel pairs?${cutoverWarning}`),true);
     actionButton(controls,"Delete service",()=>perform(`/v1/services/${encodeURIComponent(service.id)}/remove`,{},`Delete service ${service.id}, all its public ports and its dedicated native tunnel pairs?${cutoverWarning}`),true);
   }
-  if (!table.rows.length) emptyRow(table, 7, "No multi-location services yet.");
+  if (!table.rows.length) emptyRow(table, 6, "No multi-location services yet.");
   applyTableRows("services", table);
 }
 function renderRemovals(removals) {
@@ -1888,7 +2085,7 @@ $("standby-form").addEventListener("submit", async event => {
         `${path.listener}:${path.native_port} · ${path.direction}`, `${path.engine} · ${path.carrier}`]) cell(row, value);
     }
     applyTableRows("standby-preview-ports", rows);
-    decorateTable($("standby-preview-ports"));
+    decorateTableSet($("standby-preview-ports"));
     $("standby-preview").hidden = false;
     formFeedback(form, "Review the original locations and the automatically selected native ports.");
   } catch (error) {
@@ -1999,7 +2196,7 @@ $("standby-vrrp").addEventListener("submit", async event => {
     button.disabled = false;
   }
 });
-function renderStandbyPlans(services, nodes, tunnels, jobs) {
+function renderStandbyPlans(services, nodes, tunnels, jobs, failover) {
   updateStandbyChoices();
   const plans = services.filter(service => service.primary);
   if (standbyCutoverID && !plans.some(plan => plan.id === standbyCutoverID &&
@@ -2011,15 +2208,18 @@ function renderStandbyPlans(services, nodes, tunnels, jobs) {
     const primary = nodes.find(node => node.id === plan.primary), standby = nodes.find(node => node.id === plan.entry);
     const ready = plan.ports.every(mapping => reportedReady(primary, mapping.source_route) && reportedReady(standby, mapping.route.id));
     for (const mapping of plan.ports) {
-      const row = tableRow(table, plan.id, mapping.route.id);
+      const row = serverTableRow(table, plan.entry, plan.id, mapping.route.id);
       cell(row, plan.id);
       cell(row, `${mapping.route.listen} · ${mapping.route.protocol}`);
       const primaryReady = reportedReady(primary, mapping.source_route), standbyReady = reportedReady(standby, mapping.route.id);
       cell(row, `${plan.primary} · ${primaryReady ? "ready" : "unready"}`, primaryReady ? "online" : "muted");
       const job = byJob.get(mapping.route_job);
       const error = mapping.error || (job?.state === "failed" && (job.error || "Publication failed"));
-      const standbyState = standbyReady ? "ready" : error || (job?.state === "succeeded" || mapping.state === "published" ? "unready" : mapping.state);
-      cell(row, `${plan.entry} · ${standbyState}`, standbyReady ? "online" : error ? "failed" : "muted");
+      const relation = failover.listeners.get(listenerKey(plan.entry, mapping.route.id));
+      const standbyState = standbyReady ? (relation?.primaryOwns ? "Ready · primary owns VIP" : "Ready · cutover unconfirmed") :
+        error || (job?.state === "succeeded" || mapping.state === "published" ? "Unready" : mapping.state);
+      const status = cell(row, standbyState, standbyReady ? "online" : error ? "failed" : "muted");
+      if (relation?.role) showTrafficRole(status, relation.role);
       cell(row, mapping.route.candidates.map(candidate => byID.get(candidate.instance)?.exit).filter(Boolean).join(", ") || "—");
       const controls = row.insertCell(); controls.className = "actions";
       serverAutoFailoverCheckbox(controls, plan, standby, jobs, "Automatic failover");

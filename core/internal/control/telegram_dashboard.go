@@ -12,8 +12,9 @@ import (
 const telegramPageSize = 5
 
 type telegramPage struct {
-	Text    string
-	Buttons [][]telegramButton
+	Text     string
+	Headings []string
+	Buttons  [][]telegramButton
 }
 
 type telegramButton struct {
@@ -53,9 +54,10 @@ func (m telegramMonitor) dashboard(action string, state *telegramState) telegram
 			return page
 		}
 		page = telegramPage{
-			Text: fmt.Sprintf("WildPaqet · Overview\n\nController: responding\nServers online: %d/%d · %d offline\nTunnels: %d active · %d affected · %d total\nPublic listeners reported: %d\nListeners on standby: %d\nOpen issues: %d",
+			Text: fmt.Sprintf("WildPaqet · Overview\nController online\n\nFleet health\nServers online: %d/%d · %d offline\nTunnels: %d active · %d affected · %d total\n\nTraffic and incidents\nPublic listeners: %d\nListeners on standby: %d\nOpen issues: %d",
 				m.online, m.nodes, m.nodes-m.online, m.active, m.disrupted, m.tunnels, m.routes, m.standbyActive, len(m.issues)),
-			Buttons: telegramNavigation("wp:overview"),
+			Headings: []string{"Fleet health", "Traffic and incidents"},
+			Buttons:  telegramNavigation("wp:overview"),
 		}
 	case "servers":
 		page = telegramListPage(screen, value, "Servers", "No servers are registered.", m.servers, nil)
@@ -144,7 +146,7 @@ func (m telegramMonitor) incidentPage(screen, value string, state *telegramState
 		if !incident.ResolvedAt.IsZero() {
 			status = "Recovered"
 		}
-		lines = append(lines, fmt.Sprintf("%s · %s\n%s · %s\n%s", label, status,
+		lines = append(lines, fmt.Sprintf("%s · %s\nStarted %s · %s\n%s", label, status,
 			telegramTime(incident.StartedAt), incident.duration(m.observedAt), boundedDiagnostic(cause, 180)))
 		actions = append(actions, telegramButton{Text: "Details · " + boundedDiagnostic(label, 64), Data: "wp:detail:" + incident.id()})
 	}
@@ -175,7 +177,8 @@ func (m telegramMonitor) incidentDetail(incident telegramIncident) telegramPage 
 	return telegramPage{
 		Text: fmt.Sprintf("WildPaqet · Incident details\n\n%s\nStarted: %s\nDuration: %s\nStatus: %s\n\nObserved cause\n%s",
 			label, telegramTime(incident.StartedAt), incident.duration(m.observedAt), recovery, cause),
-		Buttons: telegramNavigation("wp:detail:" + incident.id()),
+		Headings: []string{"Observed cause"},
+		Buttons:  telegramNavigation("wp:detail:" + incident.id()),
 	}
 }
 

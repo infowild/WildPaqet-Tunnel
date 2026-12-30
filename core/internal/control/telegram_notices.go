@@ -98,11 +98,13 @@ func (a telegramAPI) handleNotice(ctx context.Context, state *telegramState, mon
 		page := telegramNoticePage(notices)
 		detail := "Recorded alert\n" + notices[index].Text
 		if incident, found := monitor.findIncident(id, state); found {
-			detail = monitor.incidentDetail(incident).Text
+			view := monitor.incidentDetail(incident)
+			detail = view.Text
+			page.Headings = append([]string{"WildPaqet · Incident details"}, view.Headings...)
 		}
 		page.Text += "\n\n" + boundedDiagnostic(detail, 1000)
 		page.Buttons = append(page.Buttons, []telegramButton{
-			{Text: "بررسی شد", Data: telegramReviewAction + id},
+			{Text: "Mark as reviewed", Data: telegramReviewAction + id},
 			{Text: "Back to alerts", Data: "wp:alerts"},
 		})
 		return true, "", a.showPage(ctx, state.Token, state.Chat, message.ID, page)
