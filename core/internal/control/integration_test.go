@@ -152,10 +152,14 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 	queue := func(chat int64, kind, text string) {
 		enqueue(map[string]any{"message": map[string]any{"text": text, "chat": map[string]any{"type": kind, "id": chat}}})
 	}
-	callback := func(id string, sender, chat, message int64, kind, action string) {
+	callback := func(id string, sender, chat, message int64, kind, action string, origin ...delivery) {
+		info := map[string]any{"message_id": message, "date": time.Now().Unix(), "chat": map[string]any{"type": kind, "id": chat}}
+		if len(origin) > 0 {
+			info["text"], info["reply_markup"] = origin[0].Message, origin[0].Markup
+		}
 		enqueue(map[string]any{"callback_query": map[string]any{
 			"id": id, "from": map[string]any{"id": sender}, "data": action,
-			"message": map[string]any{"message_id": message, "date": time.Now().Unix(), "chat": map[string]any{"type": kind, "id": chat}},
+			"message": info,
 		}})
 	}
 	button := func(message delivery, label string) string {
@@ -202,13 +206,13 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 	c.services["multi"] = ServicePlan{ID: "multi", Entry: "entry", Ports: []ServicePortPlan{{Route: *spec}, {Route: otherPort}}}
 	queue(99, "private", "/incidents")
 	queue(42, "private", "/start")
-	queue(42, "private", "/menu")
 	cycle()
 	if len(sent) != 3 || !strings.Contains(sent[1].Message, "Servers online: 2/2") ||
 		!strings.Contains(sent[1].Message, "Listeners on standby: 1") || !strings.Contains(sent[2].Message, "Standby backup") ||
 		!strings.Contains(sent[2].Message, "dial timeout token=[redacted]") || strings.Contains(sent[2].Message, admin) {
 		t.Fatalf("monitoring or alert delivery mismatch: %+v", sent)
 	}
+	button(sent[1], "Overview")
 	if slices.ContainsFunc(sent, func(message delivery) bool { return message.Chat != 42 }) {
 		t.Fatal("monitoring data was sent outside the paired chat")
 	}
@@ -229,7 +233,7 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 	callback("other-chat", 42, 99, 11, "private", serversButton)
 	callback("servers", 42, 42, 11, "private", serversButton)
 	callback("tunnels", 42, 42, 11, "private", tunnelsButton)
-	callback("incident", 42, 42, 12, "private", detailButton)
+	callback("incident", 42, 42, 12, "private", detailButton, sent[2])
 	cycle()
 	if len(sent) != 3 || len(edited) != 3 || len(answered) != 6 ||
 		edited[0].MessageID != 11 || !strings.Contains(edited[0].Message, "Last heartbeat") ||
@@ -263,7 +267,7 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 	if err != nil || len(reloaded.telegram.Recovered) != 1 || reloaded.telegram.Recovered[0].ResolvedAt.IsZero() {
 		t.Fatalf("recovery history did not survive reload: %v", err)
 	}
-	callback("recovered", 42, 42, 12, "private", detailButton)
+	callback("recovered", 42, 42, 12, "private", detailButton, sent[2])
 	cycle()
 	detail := edited[len(edited)-1]
 	if detail.MessageID != 12 || !strings.Contains(detail.Message, "Status: Recovered") ||
@@ -870,7 +874,7 @@ func TestTelegramIncidentRetainsLatestCauseAndFirstObservation(t *testing.T) {
 	}
 	state := &telegramState{}
 	state.observeTelegramIssues(monitor)
-	_, initial := monitor.notifications(state.Alerts, monitor.observedAt)
+	_, initial := monitor.notifications(state, monitor.observedAt)
 	if len(initial) != 1 || !initial[0].StartedAt.Equal(start) {
 		t.Fatalf("initial incident has the wrong start time: %+v", initial)
 	}
@@ -878,12 +882,13 @@ func TestTelegramIncidentRetainsLatestCauseAndFirstObservation(t *testing.T) {
 	monitor.observedAt = start.Add(time.Minute)
 	monitor.issues[key] = "Listener web\nConfirmed backend timeout"
 	state.observeTelegramIssues(monitor)
-	if _, changes := monitor.notifications(state.Alerts, monitor.observedAt); len(changes) != 0 {
+	if _, changes := monitor.notifications(state, monitor.observedAt); len(changes) != 0 {
 		t.Fatal("a changed cause ignored the notification throttling window")
 	}
 	monitor.observedAt = start.Add(80 * time.Second)
 	delete(monitor.issues, key)
-	_, recovered := monitor.notifications(state.Alerts, monitor.observedAt)
+	state.observeTelegramIssues(monitor)
+	_, recovered := monitor.notifications(state, monitor.observedAt)
 	if len(recovered) != 1 || recovered[0].id() != initial[0].id() ||
 		!recovered[0].ResolvedAt.Equal(monitor.observedAt) || recovered[0].duration(monitor.observedAt) != "1m20s" ||
 		!strings.Contains(recovered[0].Text, "Confirmed backend timeout") {
@@ -893,5 +898,161 @@ func TestTelegramIncidentRetainsLatestCauseAndFirstObservation(t *testing.T) {
 	detail := monitor.dashboard("detail:"+initial[0].id(), state)
 	if !strings.Contains(detail.Text, "Confirmed backend timeout") || !strings.Contains(detail.Text, "Status: Recovered") {
 		t.Fatal("the alert's detail page no longer opens the recovered incident")
+	}
+}
+
+func TestTelegramSendsNewAlertWhenTheSameIncidentReturns(t *testing.T) {
+	for _, recordedBetweenPolls := range []bool{false, true} {
+		t.Run(fmt.Sprintf("history_between_polls_%t", recordedBetweenPolls), func(t *testing.T) {
+			const key = "route/entry/web"
+			const issue = "Listener web\nBackend timeout"
+			start := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+			recoveredAt, reopenedAt := start.Add(time.Minute), start.Add(2*time.Minute)
+			monitor := telegramMonitor{observedAt: start, issues: map[string]string{key: issue}}
+			state := &telegramState{}
+			state.observeTelegramIssues(monitor)
+			_, original := monitor.notifications(state, monitor.observedAt)
+			state.recordTelegramDelivery(original, monitor.observedAt)
+			monitor.observedAt = start.Add(30 * time.Second)
+			state.observeTelegramIssues(monitor)
+			if _, changes := monitor.notifications(state, monitor.observedAt); len(changes) != 0 {
+				t.Fatal("the continuous outage was announced again")
+			}
+
+			if recordedBetweenPolls {
+				monitor.starts = map[string]time.Time{key: reopenedAt}
+				monitor.ends = map[string]time.Time{key: recoveredAt}
+			} else {
+				monitor.observedAt = recoveredAt
+				delete(monitor.issues, key)
+				state.observeTelegramIssues(monitor)
+				// Leave the recovery pending, as it would be after a failed send.
+				monitor.issues[key] = issue
+			}
+			monitor.observedAt = reopenedAt
+			state.observeTelegramIssues(monitor)
+			page, changes := monitor.notifications(state, monitor.observedAt)
+			if len(changes) != 2 || changes[0].id() == original[0].id() ||
+				!changes[0].StartedAt.Equal(reopenedAt) || changes[1].id() != original[0].id() ||
+				!changes[1].ResolvedAt.Equal(recoveredAt) || !strings.Contains(page.Text, "New · Listener web") ||
+				!strings.Contains(page.Text, "Cleared · Listener web") {
+				t.Fatalf("the repeated outage or pending recovery was lost: %+v", changes)
+			}
+			state.recordTelegramDelivery(changes, monitor.observedAt)
+			if state.Alerts[key].SentAt.IsZero() || state.Recovered[0].Pending {
+				t.Fatal("sending the earlier recovery must keep the newly open incident")
+			}
+			if _, changes := monitor.notifications(state, monitor.observedAt); len(changes) != 0 {
+				t.Fatal("a delivered alert was repeated")
+			}
+		})
+	}
+}
+
+func TestTelegramReviewDismissesOnlyTheSelectedNotice(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	first := telegramIncident{Key: "route/entry/first", Text: "Listener first\nFirst cause", StartedAt: now.Add(-time.Hour), ResolvedAt: now}
+	second := telegramIncident{Key: "route/entry/second", Text: "Listener second\nSecond cause", StartedAt: now.Add(-2 * time.Hour), ResolvedAt: now}
+	firstID, secondID := first.id(), second.id()
+	monitor := telegramMonitor{observedAt: now}
+	state := &telegramState{Chat: 42, Recovered: []telegramIncident{first, second}}
+	type edit struct {
+		Chat   int64            `json:"chat_id"`
+		ID     int64            `json:"message_id"`
+		Text   string           `json:"text"`
+		Markup telegramKeyboard `json:"reply_markup"`
+	}
+	var edits []edit
+	var deleted []int64
+	api := telegramAPI{client: &http.Client{Transport: telegramTestTransport(func(r *http.Request) (*http.Response, error) {
+		_, method, _ := strings.Cut(r.URL.Path[1:], "/")
+		switch method {
+		case "editMessageText", "deleteMessage":
+			var message edit
+			if err := json.NewDecoder(r.Body).Decode(&message); err != nil || message.Chat != 42 {
+				t.Fatal("unexpected Telegram message operation")
+			}
+			if method == "editMessageText" {
+				edits = append(edits, message)
+			} else {
+				deleted = append(deleted, message.ID)
+			}
+		case "answerCallbackQuery":
+		default:
+			t.Fatalf("unexpected Telegram method %q", method)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":true}`))}, nil
+	})}}
+	message := func(id int64, age time.Duration, page telegramPage) *telegramMessage {
+		msg := &telegramMessage{ID: id, Date: now.Add(-age).Unix(), Text: page.Text, Markup: &telegramKeyboard{Rows: page.Buttons}}
+		msg.Chat.ID, msg.Chat.Type = 42, "private"
+		return msg
+	}
+	fromEdit := func(e edit, age time.Duration) *telegramMessage {
+		return message(e.ID, age, telegramPage{Text: e.Text, Buttons: e.Markup.Rows})
+	}
+	click := func(sender int64, msg *telegramMessage, data string) {
+		t.Helper()
+		q := telegramCallback{ID: "mock-callback", Data: data, Message: msg}
+		q.From.ID = sender
+		if err := api.handleCallback(t.Context(), state, monitor, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	group := telegramNoticePage([]telegramNotice{{firstID, "New · " + first.Text}, {secondID, "New · " + second.Text}})
+	group.Buttons[0][0].Data = "wp:detail:" + firstID // RC2's existing alert button.
+	original := message(11, time.Hour, group)
+	click(42, original, telegramReviewAction+firstID)
+	click(99, original, group.Buttons[0][0].Data)
+	if len(edits) != 0 || len(deleted) != 0 {
+		t.Fatal("an unauthorized or unoffered action edited the message")
+	}
+	click(42, original, group.Buttons[0][0].Data)
+	if len(edits) != 1 || !strings.Contains(edits[0].Text, "Observed cause") ||
+		!strings.Contains(edits[0].Text, "Listener second") {
+		t.Fatal("opening details removed an unreviewed notice")
+	}
+	firstDetail := fromEdit(edits[0], time.Hour)
+	click(42, firstDetail, telegramReviewAction+firstID)
+	if len(edits) != 2 || len(deleted) != 0 || strings.Contains(edits[1].Text, "Listener first") ||
+		!strings.Contains(edits[1].Text, "Listener second") || len(state.Recovered) != 2 {
+		t.Fatal("reviewing one notice did not leave the other notice and incident history intact")
+	}
+	saved, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state = &telegramState{}
+	if err := json.Unmarshal(saved, state); err != nil {
+		t.Fatal(err)
+	}
+	click(42, firstDetail, "wp:alerts")
+	if len(edits) != 3 || strings.Contains(edits[2].Text, "Listener first") {
+		t.Fatal("a stale callback restored the reviewed notice after reload")
+	}
+	click(42, fromEdit(edits[2], time.Hour), telegramNoticeAction+secondID)
+	if len(edits) != 4 {
+		t.Fatal("the remaining notice could not be reviewed")
+	}
+	secondDetail := fromEdit(edits[3], time.Hour)
+	click(42, secondDetail, telegramReviewAction+secondID)
+	click(42, secondDetail, telegramReviewAction+secondID)
+	if !slices.Equal(deleted, []int64{11}) || len(edits) != 4 {
+		t.Fatalf("the final notice should delete its message exactly once: %v", deleted)
+	}
+	if page := monitor.dashboard("detail:"+firstID, state); !strings.Contains(page.Text, "First cause") {
+		t.Fatal("reviewing the message removed an incident from the dashboard")
+	}
+
+	old := message(12, 72*time.Hour, telegramNoticePage([]telegramNotice{{firstID, "New · " + first.Text}}))
+	click(42, old, telegramNoticeAction+firstID)
+	if len(edits) != 5 {
+		t.Fatal("details for an old message did not open")
+	}
+	click(42, fromEdit(edits[4], 72*time.Hour), telegramReviewAction+firstID)
+	if len(deleted) != 1 || len(edits) != 6 || edits[5].ID != 12 ||
+		edits[5].Text != "WildPaqet · Reviewed" || edits[5].Markup.Rows[0][0].Data != "wp:incidents" {
+		t.Fatal("an old notification should be cleared in place with an incident history button")
 	}
 }

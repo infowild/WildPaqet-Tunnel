@@ -28,6 +28,7 @@ type telegramState struct {
 	Offset        int64                    `json:"offset,omitempty"`
 	Alerts        map[string]telegramAlert `json:"alerts,omitempty"`
 	Recovered     []telegramIncident       `json:"recovered,omitempty"`
+	Reviewed      map[int64][]string       `json:"reviewed,omitempty"`
 	Error         string                   `json:"error,omitempty"`
 	BackupEnabled bool                     `json:"backup_enabled,omitempty"`
 	BackupDue     time.Time                `json:"backup_due,omitempty"`
@@ -71,8 +72,9 @@ var telegramService = telegramAPI{client: &http.Client{
 }}
 
 type telegramAPIError struct {
-	code, retry int
-	staleEdit   bool
+	code, retry  int
+	staleEdit    bool
+	cannotDelete bool
 }
 
 func (e *telegramAPIError) Error() string {
@@ -136,6 +138,14 @@ func (a telegramAPI) request(ctx context.Context, token, method, contentType str
 				failure.staleEdit = true
 			}
 		}
+		if method == "deleteMessage" && code == http.StatusBadRequest {
+			switch {
+			case strings.HasPrefix(envelope.Description, "Bad Request: message to delete not found"):
+				return nil
+			case strings.HasPrefix(envelope.Description, "Bad Request: message can't be deleted"):
+				failure.cannotDelete = true
+			}
+		}
 		return failure
 	}
 	if result != nil && json.Unmarshal(envelope.Result, result) != nil {
@@ -153,7 +163,7 @@ func (a telegramAPI) showPage(ctx context.Context, token string, chat, message i
 		"link_preview_options": map[string]bool{"is_disabled": true},
 	}
 	if len(page.Buttons) != 0 {
-		payload["reply_markup"] = map[string]any{"inline_keyboard": page.Buttons}
+		payload["reply_markup"] = telegramKeyboard{Rows: page.Buttons}
 	}
 	if message > 0 {
 		payload["message_id"] = message
@@ -316,10 +326,11 @@ type telegramUpdate struct {
 }
 
 type telegramMessage struct {
-	ID   int64  `json:"message_id"`
-	Date int64  `json:"date"`
-	Text string `json:"text"`
-	Chat struct {
+	ID     int64             `json:"message_id"`
+	Date   int64             `json:"date"`
+	Text   string            `json:"text"`
+	Markup *telegramKeyboard `json:"reply_markup"`
+	Chat   struct {
 		ID   int64  `json:"id"`
 		Type string `json:"type"`
 	} `json:"chat"`
@@ -417,7 +428,7 @@ func telegramCycle(ctx context.Context, api telegramAPI, visit telegramVisit, st
 	}
 	if deliveryErr == nil && next.Chat != 0 && next.Chat == state.Chat {
 		now := monitor.observedAt
-		if page, incidents := monitor.notifications(next.Alerts, now); len(incidents) != 0 {
+		if page, incidents := monitor.notifications(&next, now); len(incidents) != 0 {
 			deliveryErr = api.showPage(ctx, next.Token, next.Chat, 0, page)
 			if deliveryErr == nil {
 				next.recordTelegramDelivery(incidents, now)
@@ -447,7 +458,7 @@ func telegramCycle(ctx context.Context, api telegramAPI, visit telegramVisit, st
 		next.Error = deliveryErr.Error()
 	}
 	if next.Offset != state.Offset || next.Chat != state.Chat || next.Error != state.Error ||
-		next.BackupDue != state.BackupDue || !maps.Equal(next.Alerts, state.Alerts) {
+		next.BackupDue != state.BackupDue || !maps.Equal(next.Alerts, state.Alerts) || !slices.Equal(next.Recovered, state.Recovered) {
 		if err := visit(ctx, true, func(c *Controller) bool {
 			if c.telegram == nil || c.telegram.Revision != state.Revision {
 				return false
@@ -498,7 +509,7 @@ func telegramHandleUpdates(ctx context.Context, api telegramAPI, state *telegram
 				} else if state.Chat == message.Chat.ID {
 					var screen string
 					switch command {
-					case "/menu", "/status", "/help":
+					case "/start", "/menu", "/status", "/help":
 						screen = "overview"
 					case "/incidents":
 						screen = "incidents"
@@ -521,7 +532,46 @@ func telegramHandleUpdates(ctx context.Context, api telegramAPI, state *telegram
 }
 
 func (s *telegramState) observeTelegramIssues(monitor telegramMonitor) {
-	cloned := false
+	var recovered []telegramIncident
+	for key, old := range s.Alerts {
+		start := old.StartedAt
+		if start.IsZero() {
+			start = old.SentAt
+		}
+		currentStart := monitor.starts[key]
+		_, stillOpen := monitor.issues[key]
+		reopened := !start.IsZero() && currentStart.After(start)
+		if stillOpen && !reopened {
+			continue
+		}
+		end := monitor.observedAt
+		if recorded := monitor.ends[key]; recorded.After(start) && !recorded.After(end) &&
+			(!reopened || !recorded.After(currentStart)) {
+			end = recorded
+		} else if reopened {
+			end = currentStart
+		}
+		if start.IsZero() {
+			start = end
+		}
+		recovered = append(recovered, telegramIncident{
+			Key: key, Text: old.Text, StartedAt: start.UTC(), ResolvedAt: end.UTC(), Pending: true,
+		})
+	}
+	if len(recovered) > 0 {
+		slices.SortFunc(recovered, func(a, b telegramIncident) int {
+			if order := a.ResolvedAt.Compare(b.ResolvedAt); order != 0 {
+				return order
+			}
+			return strings.Compare(a.Key, b.Key)
+		})
+		s.Alerts = maps.Clone(s.Alerts)
+		s.Recovered = append(slices.Clone(s.Recovered), recovered...)
+		for _, incident := range recovered {
+			delete(s.Alerts, incident.Key)
+		}
+	}
+	cloned := len(recovered) > 0
 	for key, issue := range monitor.issues {
 		old := s.Alerts[key]
 		observed := old
@@ -557,11 +607,25 @@ func (s *telegramState) recordTelegramDelivery(incidents []telegramIncident, now
 		if incident.ResolvedAt.IsZero() {
 			s.Alerts[incident.Key] = telegramAlert{Text: incident.Text, StartedAt: incident.StartedAt, SentAt: now.UTC()}
 		} else {
-			delete(s.Alerts, incident.Key)
-			s.Recovered = append(s.Recovered, incident)
+			for i, recovered := range s.Recovered {
+				if recovered.Pending && recovered.Key == incident.Key && recovered.StartedAt.Equal(incident.StartedAt) {
+					s.Recovered[i].Pending = false
+					break
+				}
+			}
 		}
 	}
-	if excess := len(s.Recovered) - telegramRecoveryLimit; excess > 0 {
-		s.Recovered = slices.Delete(s.Recovered, 0, excess)
+	delivered := 0
+	for _, incident := range s.Recovered {
+		if !incident.Pending {
+			delivered++
+		}
 	}
+	s.Recovered = slices.DeleteFunc(s.Recovered, func(incident telegramIncident) bool {
+		if incident.Pending || delivered <= telegramRecoveryLimit {
+			return false
+		}
+		delivered--
+		return true
+	})
 }

@@ -21,6 +21,10 @@ type telegramButton struct {
 	Data string `json:"callback_data"`
 }
 
+type telegramKeyboard struct {
+	Rows [][]telegramButton `json:"inline_keyboard"`
+}
+
 func telegramTime(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05 UTC")
 }
@@ -112,6 +116,13 @@ func telegramListPage(screen, value, heading, empty string, lines []string, acti
 }
 
 func (m telegramMonitor) incidentPage(screen, value string, state *telegramState) telegramPage {
+	if screen == "detail" {
+		if incident, found := m.findIncident(value, state); found {
+			return m.incidentDetail(incident)
+		}
+		return telegramPage{Text: "WildPaqet · Incident unavailable\n\nOpen Incidents to view current and recent records.",
+			Buttons: telegramNavigation("wp:incidents")}
+	}
 	incidents := make([]telegramIncident, 0, len(m.issues)+len(state.Recovered))
 	for key, issue := range m.issues {
 		incidents = append(incidents, m.incident(key, issue, state.Alerts[key], m.observedAt))
@@ -124,15 +135,6 @@ func (m telegramMonitor) incidentPage(screen, value string, state *telegramState
 	})
 	for i := len(state.Recovered) - 1; i >= 0; i-- {
 		incidents = append(incidents, state.Recovered[i])
-	}
-	if screen == "detail" {
-		for _, incident := range incidents {
-			if incident.id() == value {
-				return m.incidentDetail(incident)
-			}
-		}
-		return telegramPage{Text: "WildPaqet · Incident unavailable\n\nOpen Incidents to view current and recent records.",
-			Buttons: telegramNavigation("wp:incidents")}
 	}
 	lines := make([]string, 0, len(incidents))
 	actions := make([]telegramButton, 0, len(incidents))
@@ -147,6 +149,21 @@ func (m telegramMonitor) incidentPage(screen, value string, state *telegramState
 		actions = append(actions, telegramButton{Text: "Details · " + boundedDiagnostic(label, 64), Data: "wp:detail:" + incident.id()})
 	}
 	return telegramListPage(screen, value, fmt.Sprintf("Incidents · %d open", len(m.issues)), "No open or recently recovered incidents.", lines, actions)
+}
+
+func (m telegramMonitor) findIncident(id string, state *telegramState) (telegramIncident, bool) {
+	for key, text := range m.issues {
+		incident := m.incident(key, text, state.Alerts[key], m.observedAt)
+		if incident.id() == id {
+			return incident, true
+		}
+	}
+	for _, incident := range state.Recovered {
+		if incident.id() == id {
+			return incident, true
+		}
+	}
+	return telegramIncident{}, false
 }
 
 func (m telegramMonitor) incidentDetail(incident telegramIncident) telegramPage {
@@ -172,11 +189,15 @@ func (a telegramAPI) handleCallback(ctx context.Context, state *telegramState, m
 		query.Message.Chat.Type == "private" && query.Message.Chat.ID == state.Chat &&
 		query.Message.ID > 0 && query.Message.Date > 0 {
 		if action, ok := strings.CutPrefix(query.Data, "wp:"); ok && len(query.Data) <= 64 {
-			page := monitor.dashboard(action, state)
-			if page.Text != "" {
-				err = a.showPage(ctx, state.Token, state.Chat, query.Message.ID, page)
+			if handled, answer, noticeErr := a.handleNotice(ctx, state, monitor, query.Message, action); handled {
+				note, err = answer, noticeErr
 			} else {
-				note = "Send /menu to open the dashboard."
+				page := monitor.dashboard(action, state)
+				if page.Text != "" {
+					err = a.showPage(ctx, state.Token, state.Chat, query.Message.ID, page)
+				} else {
+					note = "Send /menu to open the dashboard."
+				}
 			}
 		}
 	}

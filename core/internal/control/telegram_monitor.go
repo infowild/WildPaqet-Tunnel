@@ -28,6 +28,7 @@ type telegramIncident struct {
 	Text       string    `json:"text"`
 	StartedAt  time.Time `json:"started_at"`
 	ResolvedAt time.Time `json:"resolved_at,omitzero"`
+	Pending    bool      `json:"pending,omitempty"`
 }
 
 type telegramMonitor struct {
@@ -35,6 +36,7 @@ type telegramMonitor struct {
 	observedAt                                                       time.Time
 	issues                                                           map[string]string
 	starts                                                           map[string]time.Time
+	ends                                                             map[string]time.Time
 	servers, paths, ports                                            []string
 }
 
@@ -43,7 +45,7 @@ var telegramSensitiveValue = regexp.MustCompile(`(?i)(bearer[ \t]+|(?:token|pass
 func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor {
 	result := telegramMonitor{
 		nodes: len(c.nodes), tunnels: len(c.tunnels), observedAt: now,
-		issues: make(map[string]string), starts: make(map[string]time.Time),
+		issues: make(map[string]string), starts: make(map[string]time.Time), ends: make(map[string]time.Time),
 	}
 	credentials := make([]string, 0, 2+len(c.tokens)+len(c.profiles))
 	credentials = append(credentials, c.admin)
@@ -68,8 +70,11 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 		result.issues[key] = boundedDiagnostic(safe(resource), 180) + "\n" + boundedDiagnostic(safe(cause), 460)
 	}
 	for _, incident := range c.routeIncidents {
+		key := "route/" + incident.Node + "/" + incident.Route
 		if incident.EndedAt == nil {
-			result.starts["route/"+incident.Node+"/"+incident.Route] = incident.StartedAt
+			result.starts[key] = incident.StartedAt
+		} else if incident.EndedAt.After(result.ends[key]) {
+			result.ends[key] = *incident.EndedAt
 		}
 	}
 	online := make(map[string]bool, len(c.nodes))
@@ -90,6 +95,10 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 		}
 	}
 	for id, node := range c.nodes {
+		key := "agent/" + id
+		if !node.LastSeen.IsZero() {
+			result.ends[key] = node.LastSeen
+		}
 		online[id] = !node.LastSeen.IsZero() && now.Sub(node.LastSeen) < time.Minute
 		state := "offline"
 		if online[id] {
@@ -99,8 +108,9 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 			reason := "No Agent heartbeat has been received. The server's underlying failure is unknown."
 			if !node.LastSeen.IsZero() {
 				reason = "No heartbeat in 60 seconds. Last report " + node.LastSeen.UTC().Format(time.RFC3339) + "."
+				result.starts[key] = node.LastSeen.Add(time.Minute)
 			}
-			addIssue("agent/"+id, "Agent "+id, reason)
+			addIssue(key, "Agent "+id, reason)
 		}
 		name := safe(id)
 		if node.DisplayName != "" && node.DisplayName != id {
@@ -334,30 +344,22 @@ func (m telegramMonitor) incident(key, text string, alert telegramAlert, now tim
 	return telegramIncident{Key: key, Text: text, StartedAt: start.UTC()}
 }
 
-func (m telegramMonitor) notifications(sent map[string]telegramAlert, now time.Time) (telegramPage, []telegramIncident) {
+func (m telegramMonitor) notifications(state *telegramState, now time.Time) (telegramPage, []telegramIncident) {
 	var changes []telegramIncident
-	page := telegramPage{Text: "WildPaqet alerts"}
-	keys := make([]string, 0, len(m.issues)+len(sent))
+	var notices []telegramNotice
+	keys := make([]string, 0, len(m.issues))
 	for key := range m.issues {
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
-	var recovered []string
-	for key := range sent {
-		if _, exists := m.issues[key]; !exists {
-			recovered = append(recovered, key)
-		}
-	}
-	slices.Sort(recovered)
-	keys = append(keys, recovered...)
 	for _, key := range keys {
-		issue, exists := m.issues[key]
-		old := sent[key]
+		if len(notices) == telegramAlertsPerMessage {
+			break
+		}
+		issue := m.issues[key]
+		old := state.Alerts[key]
 		prefix := "New · "
 		switch {
-		case !exists:
-			issue = old.Text
-			prefix = "Cleared · "
 		case old.SentAt.IsZero():
 		case old.NotifiedText != "" && now.Sub(old.SentAt) >= 2*time.Minute:
 			prefix = "Updated · "
@@ -365,23 +367,25 @@ func (m telegramMonitor) notifications(sent map[string]telegramAlert, now time.T
 			continue
 		}
 		incident := m.incident(key, issue, old, now)
-		label, _, _ := strings.Cut(issue, "\n")
-		line := prefix + issue
-		if !exists {
-			incident.ResolvedAt = now.UTC()
-			line = prefix + label + "\nDuration: " + incident.duration(now)
-		}
-		if len(page.Text)+len(line)+2 > telegramTextLimit || len(changes) >= telegramAlertsPerMessage {
+		label, cause, _ := strings.Cut(issue, "\n")
+		line := prefix + label + "\nStarted: " + telegramTime(incident.StartedAt) + "\n" + cause
+		notices = append(notices, telegramNotice{ID: incident.id(), Text: line})
+		changes = append(changes, incident)
+	}
+	for _, incident := range state.Recovered {
+		if len(notices) == telegramAlertsPerMessage {
 			break
 		}
-		page.Text += "\n\n" + line
-		page.Buttons = append(page.Buttons, []telegramButton{
-			{Text: "Details · " + boundedDiagnostic(label, 64), Data: "wp:detail:" + incident.id()},
-		})
+		if !incident.Pending {
+			continue
+		}
+		label, _, _ := strings.Cut(incident.Text, "\n")
+		line := "Cleared · " + label + "\nRecovered: " + telegramTime(incident.ResolvedAt) + "\nDuration: " + incident.duration(now)
+		notices = append(notices, telegramNotice{ID: incident.id(), Text: line})
 		changes = append(changes, incident)
 	}
 	if len(changes) == 0 {
 		return telegramPage{}, nil
 	}
-	return page, changes
+	return telegramNoticePage(notices), changes
 }
