@@ -8,13 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 type telegramState struct {
@@ -26,6 +27,7 @@ type telegramState struct {
 	CodeExpires   time.Time                `json:"code_expires,omitempty"`
 	Offset        int64                    `json:"offset,omitempty"`
 	Alerts        map[string]telegramAlert `json:"alerts,omitempty"`
+	Recovered     []telegramIncident       `json:"recovered,omitempty"`
 	Error         string                   `json:"error,omitempty"`
 	BackupEnabled bool                     `json:"backup_enabled,omitempty"`
 	BackupDue     time.Time                `json:"backup_due,omitempty"`
@@ -68,7 +70,10 @@ var telegramService = telegramAPI{client: &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }}
 
-type telegramAPIError struct{ code, retry int }
+type telegramAPIError struct {
+	code, retry int
+	staleEdit   bool
+}
 
 func (e *telegramAPIError) Error() string {
 	switch e.code {
@@ -107,10 +112,11 @@ func (a telegramAPI) request(ctx context.Context, token, method, contentType str
 	}
 	defer res.Body.Close()
 	var envelope struct {
-		OK         bool            `json:"ok"`
-		ErrorCode  int             `json:"error_code"`
-		Result     json.RawMessage `json:"result"`
-		Parameters struct {
+		OK          bool            `json:"ok"`
+		ErrorCode   int             `json:"error_code"`
+		Description string          `json:"description"`
+		Result      json.RawMessage `json:"result"`
+		Parameters  struct {
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
@@ -120,7 +126,17 @@ func (a telegramAPI) request(ctx context.Context, token, method, contentType str
 		if code == 0 {
 			code = res.StatusCode
 		}
-		return &telegramAPIError{code: code, retry: envelope.Parameters.RetryAfter}
+		failure := &telegramAPIError{code: code, retry: envelope.Parameters.RetryAfter}
+		if method == "editMessageText" && code == http.StatusBadRequest {
+			switch {
+			case strings.HasPrefix(envelope.Description, "Bad Request: message is not modified"):
+				return nil
+			case strings.HasPrefix(envelope.Description, "Bad Request: message to edit not found"),
+				strings.HasPrefix(envelope.Description, "Bad Request: message can't be edited"):
+				failure.staleEdit = true
+			}
+		}
+		return failure
 	}
 	if result != nil && json.Unmarshal(envelope.Result, result) != nil {
 		return &telegramAPIError{}
@@ -128,11 +144,23 @@ func (a telegramAPI) request(ctx context.Context, token, method, contentType str
 	return nil
 }
 
-func (a telegramAPI) send(ctx context.Context, token string, chat int64, text string) error {
-	return a.call(ctx, token, "sendMessage", map[string]any{
-		"chat_id": chat, "text": boundedDiagnostic(text, 3800), "protect_content": true,
+func (a telegramAPI) showPage(ctx context.Context, token string, chat, message int64, page telegramPage) error {
+	text := boundedDiagnostic(page.Text, telegramTextLimit)
+	heading, _, _ := strings.Cut(text, "\n")
+	payload := map[string]any{
+		"chat_id": chat, "text": text,
+		"entities":             []map[string]any{{"type": "bold", "offset": 0, "length": len(utf16.Encode([]rune(heading)))}},
 		"link_preview_options": map[string]bool{"is_disabled": true},
-	}, nil)
+	}
+	if len(page.Buttons) != 0 {
+		payload["reply_markup"] = map[string]any{"inline_keyboard": page.Buttons}
+	}
+	if message > 0 {
+		payload["message_id"] = message
+		return a.call(ctx, token, "editMessageText", payload, nil)
+	}
+	payload["protect_content"] = true
+	return a.call(ctx, token, "sendMessage", payload, nil)
 }
 
 func (c *Controller) telegramSettings(w http.ResponseWriter, _ *http.Request) {
@@ -282,14 +310,38 @@ func (s *SharedController) runTelegramLeader(ctx context.Context) {
 }
 
 type telegramUpdate struct {
-	ID      int64 `json:"update_id"`
-	Message *struct {
-		Text string `json:"text"`
-		Chat struct {
-			ID   int64  `json:"id"`
-			Type string `json:"type"`
-		} `json:"chat"`
-	} `json:"message"`
+	ID       int64             `json:"update_id"`
+	Message  *telegramMessage  `json:"message"`
+	Callback *telegramCallback `json:"callback_query"`
+}
+
+type telegramMessage struct {
+	ID   int64  `json:"message_id"`
+	Date int64  `json:"date"`
+	Text string `json:"text"`
+	Chat struct {
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
+	} `json:"chat"`
+}
+
+type telegramCallback struct {
+	ID   string `json:"id"`
+	Data string `json:"data"`
+	From struct {
+		ID int64 `json:"id"`
+	} `json:"from"`
+	Message *telegramMessage `json:"message"`
+}
+
+func (m *telegramMessage) links(state *telegramState) bool {
+	if m == nil || m.Chat.Type != "private" || m.Chat.ID <= 0 ||
+		state.Chat != 0 || state.Code == "" || !state.CodeExpires.After(time.Now()) {
+		return false
+	}
+	parts := strings.Fields(m.Text)
+	return len(parts) == 2 && strings.TrimSuffix(parts[0], "@"+state.Username) == "/link" &&
+		subtle.ConstantTimeCompare([]byte(parts[1]), []byte(state.Code)) == 1
 }
 
 func waitTelegram(ctx context.Context, delay time.Duration) bool {
@@ -324,7 +376,7 @@ func telegramCycle(ctx context.Context, api telegramAPI, visit telegramVisit, st
 	next := *state
 	var updates []telegramUpdate
 	deliveryErr := api.call(ctx, state.Token, "getUpdates", map[string]any{
-		"offset": state.Offset, "limit": 12, "timeout": 8, "allowed_updates": []string{"message"},
+		"offset": state.Offset, "limit": 12, "timeout": 8, "allowed_updates": []string{"message", "callback_query"},
 	}, &updates)
 	var monitor telegramMonitor
 	var backup panelBackupDocument
@@ -342,10 +394,13 @@ func telegramCycle(ctx context.Context, api telegramAPI, visit telegramVisit, st
 	}
 	if deliveryErr == nil {
 		current := false
+		linking := state.Chat == 0 && slices.ContainsFunc(updates, func(update telegramUpdate) bool {
+			return update.ID >= state.Offset && update.ID > 0 && update.Message.links(state)
+		})
 		// A pairing reset or bot removal may have happened during long polling.
 		if err := visit(ctx, false, func(c *Controller) bool {
 			current = c.telegram != nil && c.telegram.Revision == state.Revision
-			if current && state.Chat != 0 {
+			if current && (state.Chat != 0 || linking) {
 				monitor = c.telegramMonitoring(time.Now(), started)
 				if backupSlot {
 					backup, _, backupErr = c.backupSnapshotLocked()
@@ -355,25 +410,17 @@ func telegramCycle(ctx context.Context, api telegramAPI, visit telegramVisit, st
 		}); err != nil || !current {
 			return time.Second
 		}
+		if next.Chat != 0 {
+			next.observeTelegramIssues(monitor)
+		}
 		deliveryErr = telegramHandleUpdates(ctx, api, &next, monitor, updates)
 	}
 	if deliveryErr == nil && next.Chat != 0 && next.Chat == state.Chat {
-		var changes map[string]telegramAlert
-		if text, changed := monitor.notifications(next.Alerts, time.Now()); text != "" {
-			changes = changed
-			deliveryErr = api.send(ctx, next.Token, next.Chat, text)
-		}
-		if deliveryErr == nil && changes != nil {
-			next.Alerts = maps.Clone(next.Alerts)
-			if next.Alerts == nil {
-				next.Alerts = make(map[string]telegramAlert)
-			}
-			for key, alert := range changes {
-				if alert.Text == "" {
-					delete(next.Alerts, key)
-				} else {
-					next.Alerts[key] = alert
-				}
+		now := monitor.observedAt
+		if page, incidents := monitor.notifications(next.Alerts, now); len(incidents) != 0 {
+			deliveryErr = api.showPage(ctx, next.Token, next.Chat, 0, page)
+			if deliveryErr == nil {
+				next.recordTelegramDelivery(incidents, now)
 			}
 		}
 	}
@@ -426,35 +473,42 @@ func telegramHandleUpdates(ctx context.Context, api telegramAPI, state *telegram
 		if update.ID < state.Offset || update.ID <= 0 {
 			continue
 		}
+		if update.Callback != nil {
+			// A late or invalid edit must not leave the callback at the head of the queue.
+			state.Offset = update.ID + 1
+			if err := api.handleCallback(ctx, state, monitor, *update.Callback); err != nil {
+				return err
+			}
+			continue
+		}
 		message := update.Message
 		if message != nil && message.Chat.Type == "private" && message.Chat.ID > 0 {
 			parts := strings.Fields(message.Text)
 			if len(parts) != 0 {
 				command := strings.TrimSuffix(parts[0], "@"+state.Username)
-				if command == "/link" && state.Chat == 0 && len(parts) == 2 && state.Code != "" && state.CodeExpires.After(time.Now()) &&
-					subtle.ConstantTimeCompare([]byte(parts[1]), []byte(state.Code)) == 1 {
-					if err := api.send(ctx, state.Token, message.Chat.ID, "WildPaqet linked. Use /status or /incidents to monitor the network."); err != nil {
+				if command == "/link" && message.links(state) {
+					page := monitor.dashboard("overview", state)
+					page.Text = "WildPaqet linked.\n\n" + page.Text
+					if err := api.showPage(ctx, state.Token, message.Chat.ID, 0, page); err != nil {
 						return err
 					}
 					state.Chat, state.Code, state.CodeExpires = message.Chat.ID, "", time.Time{}
 					state.Offset = update.ID + 1
 					return nil
 				} else if state.Chat == message.Chat.ID {
-					var text string
+					var screen string
 					switch command {
-					case "/status":
-						text = monitor.status()
+					case "/menu", "/status", "/help":
+						screen = "overview"
 					case "/incidents":
-						text = monitor.incidentText()
+						screen = "incidents"
 					case "/servers":
-						text = telegramList("WildPaqet servers", monitor.servers)
+						screen = "servers"
 					case "/tunnels":
-						text = telegramList("WildPaqet tunnels", monitor.paths)
-					case "/start", "/help":
-						text = "WildPaqet monitoring\n/status — network overview\n/servers — Agent connectivity\n/tunnels — tunnel states\n/incidents — open incidents and observed causes"
+						screen = "tunnels"
 					}
-					if text != "" {
-						if err := api.send(ctx, state.Token, message.Chat.ID, text); err != nil {
+					if screen != "" {
+						if err := api.showPage(ctx, state.Token, message.Chat.ID, 0, monitor.dashboard(screen, state)); err != nil {
 							return err
 						}
 					}
@@ -466,6 +520,48 @@ func telegramHandleUpdates(ctx context.Context, api telegramAPI, state *telegram
 	return nil
 }
 
-func telegramStatusLine(online, nodes, active, tunnels, routes int) string {
-	return fmt.Sprintf("WildPaqet monitoring\nServers online: %d/%d\nActive tunnels on online Agents: %d/%d\nReported public listeners: %d", online, nodes, active, tunnels, routes)
+func (s *telegramState) observeTelegramIssues(monitor telegramMonitor) {
+	cloned := false
+	for key, issue := range monitor.issues {
+		old := s.Alerts[key]
+		observed := old
+		if observed.StartedAt.IsZero() {
+			observed.StartedAt = monitor.incident(key, issue, old, monitor.observedAt).StartedAt
+		}
+		if old.Text != issue {
+			if !old.SentAt.IsZero() && old.NotifiedText == "" {
+				observed.NotifiedText = old.Text
+			}
+			observed.Text = issue
+			if observed.NotifiedText == issue {
+				observed.NotifiedText = ""
+			}
+		}
+		if observed == old {
+			continue
+		}
+		if !cloned {
+			previous := s.Alerts
+			s.Alerts = make(map[string]telegramAlert, max(len(previous), len(monitor.issues)))
+			maps.Copy(s.Alerts, previous)
+			cloned = true
+		}
+		s.Alerts[key] = observed
+	}
+}
+
+func (s *telegramState) recordTelegramDelivery(incidents []telegramIncident, now time.Time) {
+	s.Alerts = maps.Clone(s.Alerts)
+	s.Recovered = slices.Clone(s.Recovered)
+	for _, incident := range incidents {
+		if incident.ResolvedAt.IsZero() {
+			s.Alerts[incident.Key] = telegramAlert{Text: incident.Text, StartedAt: incident.StartedAt, SentAt: now.UTC()}
+		} else {
+			delete(s.Alerts, incident.Key)
+			s.Recovered = append(s.Recovered, incident)
+		}
+	}
+	if excess := len(s.Recovered) - telegramRecoveryLimit; excess > 0 {
+		s.Recovered = slices.Delete(s.Recovered, 0, excess)
+	}
 }

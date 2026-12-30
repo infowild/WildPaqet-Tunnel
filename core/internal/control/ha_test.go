@@ -870,7 +870,7 @@ func TestSharedControllerTelegramLeadership(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			c.runTelegramLeader(ctx)
+			c.RunTelegram(ctx)
 		}()
 		t.Cleanup(func() { cancel(); <-done })
 		return cancel, done
@@ -879,7 +879,9 @@ func TestSharedControllerTelegramLeadership(t *testing.T) {
 		t.Helper()
 		select {
 		case <-polls:
-		case <-time.After(5 * time.Second):
+		// The PostgreSQL backend can still hold the advisory lock after the
+		// client closes. The production loop retries acquisition after 5 seconds.
+		case <-time.After(15 * time.Second):
 			t.Fatal("leader did not start polling")
 		}
 	}

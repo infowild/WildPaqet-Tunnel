@@ -144,14 +144,17 @@ to a ready entry.
 
 Create a bot with BotFather and enter its token in **Settings → Telegram
 monitoring**. Open the bot from the panel and send the displayed `/link`
-command in the bot's private chat within ten minutes. Pairing enables alerts
-for that chat. The Controller makes outbound HTTPS requests to
-`api.telegram.org` using long polling. Keep the bot dedicated to this
+command in the bot's private chat within ten minutes. Pairing opens the
+dashboard and enables alerts for that chat. The Controller makes outbound
+HTTPS requests to `api.telegram.org` using long polling. Keep the bot dedicated to this
 Controller and its replicas so another poller or webhook does not take over.
 
-Use `/status`, `/servers`, `/tunnels` and `/incidents` for read-only monitoring.
-Alerts include the listener, tunnel or Agent identity and the diagnostic the
-Controller observed. A missing heartbeat means the Agent cannot be reached
+Use `/menu` or `/status` to reopen the dashboard. Its buttons show the network
+overview, servers and their last heartbeats, tunnels and individual service
+ports, and open or recently recovered incidents. Refresh updates the current
+message. The `/servers`, `/tunnels` and `/incidents` commands open their views
+directly. Each alert links to the observed cause, start time, duration and
+recovery status. A missing heartbeat means the Agent cannot be reached
 through the control plane. The underlying server or network fault may require
 investigation. The bot also reports activation of a standby tunnel and when an
 issue clears. Only the paired private chat receives monitoring data.

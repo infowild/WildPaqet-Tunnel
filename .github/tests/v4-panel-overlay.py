@@ -98,6 +98,7 @@ def check_upgrade(bundle, previous, directory, *, legacy=False):
     real_run = subprocess.run
     run = settings["run"]
     active = True
+    fail_front_verification = False
 
     def read_controller(path):
         with urlopen(f"https://127.0.0.1:{port}{path}", context=trust, timeout=2) as response:
@@ -133,7 +134,11 @@ def check_upgrade(bundle, previous, directory, *, legacy=False):
             stop()
         elif args == ("systemctl", "start", CONTROLLER):
             start()
-            restarts.append(subprocess.check_output([old_binary, "--version"]))
+            version = subprocess.check_output([old_binary, "--version"])
+            restarts.append(version)
+            front.stale_script = (
+                b"// stale frontend fixture\n" if fail_front_verification and version == new_version else None
+            )
         else:
             raise AssertionError(f"unexpected service operation: {args}")
 
@@ -151,11 +156,9 @@ def check_upgrade(bundle, previous, directory, *, legacy=False):
         if legacy:
             # Simulate a recognized standalone overlay that differs from the built-in UI.
             (ui / "panel.js").write_bytes(b"// test legacy overlay\n")
-        original_script = (ui / "panel.js").read_bytes()
         old_ui = helper["hashes"](helper["read_ui"](ui))
         if legacy:
             legacy_digests = (*legacy_digests, old_ui)
-        assert old_ui != packaged
         with overlay_endpoint(ui, certificate, key) as front:
             front_port = front.server_address[1]
             (base / "Caddyfile").write_text(
@@ -166,12 +169,12 @@ def check_upgrade(bundle, previous, directory, *, legacy=False):
                  patch.object(runpy, "run_path", return_value={"prepare": prepare}), \
                  patch.object(subprocess, "run", side_effect=fixture_subprocess):
                 # Stale front-end content during verification must roll back both parts.
-                front.stale_script = original_script
+                fail_front_verification = True
                 try:
                     upgrade()
                 except RuntimeError as error:
                     assert "previous binaries restored" in str(error)
-                    assert "Caddy did not serve the updated files" in str(error.__cause__)
+                    assert "Caddy did not serve the" in str(error.__cause__)
                 else:
                     raise AssertionError("stale overlay was accepted")
                 assert restarts == [new_version, old_version]
@@ -179,13 +182,17 @@ def check_upgrade(bundle, previous, directory, *, legacy=False):
                 assert helper["hashes"](helper["read_ui"](ui)) == old_ui
                 assert not (base / ".wildcontrol-ui-release").exists()
 
-                front.stale_script = None
+                fail_front_verification = False
                 upgrade()
                 assert restarts == [new_version, old_version, new_version]
                 assert helper["served_hashes"](HOST, front_port, trust) == packaged
                 assert helper["served_hashes"](HOST, port, trust) == packaged
-                (backup,) = base.glob("ui.before-upgrade-*")
-                assert helper["hashes"](helper["read_ui"](backup)) == old_ui
+                backups = list(base.glob("ui.before-upgrade-*"))
+                if old_ui == packaged:
+                    assert not backups
+                else:
+                    (backup,) = backups
+                    assert helper["hashes"](helper["read_ui"](backup)) == old_ui
                 assert config.read_bytes() == original_config
                 upgrade()
                 assert len(restarts) == 3

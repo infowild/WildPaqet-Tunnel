@@ -1,6 +1,8 @@
 package control
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"slices"
@@ -8,23 +10,41 @@ import (
 	"time"
 )
 
-const telegramTextLimit = 3800
+const (
+	telegramTextLimit        = 3800
+	telegramRecoveryLimit    = 64
+	telegramAlertsPerMessage = 5
+)
 
 type telegramAlert struct {
-	Text   string    `json:"text"`
-	SentAt time.Time `json:"sent_at"`
+	Text         string    `json:"text"`
+	SentAt       time.Time `json:"sent_at"`
+	StartedAt    time.Time `json:"started_at,omitzero"`
+	NotifiedText string    `json:"notified_text,omitempty"`
+}
+
+type telegramIncident struct {
+	Key        string    `json:"key"`
+	Text       string    `json:"text"`
+	StartedAt  time.Time `json:"started_at"`
+	ResolvedAt time.Time `json:"resolved_at,omitzero"`
 }
 
 type telegramMonitor struct {
-	online, nodes, active, tunnels, routes int
-	issues                                 map[string]string
-	servers, paths                         []string
+	online, nodes, active, disrupted, tunnels, routes, standbyActive int
+	observedAt                                                       time.Time
+	issues                                                           map[string]string
+	starts                                                           map[string]time.Time
+	servers, paths, ports                                            []string
 }
 
 var telegramSensitiveValue = regexp.MustCompile(`(?i)(bearer[ \t]+|(?:token|password|secret|api[_-]?key|private[_-]?key|psk)["']?[ \t]*[:=][ \t]*["']?)[^\s"'&,;]+`)
 
 func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor {
-	result := telegramMonitor{nodes: len(c.nodes), tunnels: len(c.tunnels), issues: make(map[string]string)}
+	result := telegramMonitor{
+		nodes: len(c.nodes), tunnels: len(c.tunnels), observedAt: now,
+		issues: make(map[string]string), starts: make(map[string]time.Time),
+	}
 	credentials := make([]string, 0, 2+len(c.tokens)+len(c.profiles))
 	credentials = append(credentials, c.admin)
 	if c.telegram != nil {
@@ -36,20 +56,32 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 	for _, profile := range c.profiles {
 		credentials = append(credentials, profile.ProbeToken)
 	}
-	addIssue := func(key, resource, cause string) {
+	safe := func(value string) string {
 		for _, credential := range credentials {
 			if credential != "" {
-				cause = strings.ReplaceAll(cause, credential, "[redacted]")
+				value = strings.ReplaceAll(value, credential, "[redacted]")
 			}
 		}
-		cause = telegramSensitiveValue.ReplaceAllString(cause, "${1}[redacted]")
-		result.issues[key] = resource + "\n" + boundedDiagnostic(strings.Join(strings.Fields(cause), " "), 650)
+		return strings.Join(strings.Fields(telegramSensitiveValue.ReplaceAllString(value, "${1}[redacted]")), " ")
+	}
+	addIssue := func(key, resource, cause string) {
+		result.issues[key] = boundedDiagnostic(safe(resource), 180) + "\n" + boundedDiagnostic(safe(cause), 460)
+	}
+	for _, incident := range c.routeIncidents {
+		if incident.EndedAt == nil {
+			result.starts["route/"+incident.Node+"/"+incident.Route] = incident.StartedAt
+		}
 	}
 	online := make(map[string]bool, len(c.nodes))
-	reportedRoutes := make(map[string]bool)
+	reportedRoutes := make(map[string]RouteStatus)
 	standbyTunnels := make(map[string]bool)
+	standbyListeners := make(map[string]bool)
+	serving := make(map[string]bool)
 	for _, service := range c.services {
 		for _, port := range service.Ports {
+			if service.Primary != "" {
+				standbyListeners["route/"+service.Entry+"/"+port.Route.ID] = true
+			}
 			for _, candidate := range port.Route.Candidates {
 				if candidate.Standby {
 					standbyTunnels[candidate.Instance] = true
@@ -70,11 +102,20 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 			}
 			addIssue("agent/"+id, "Agent "+id, reason)
 		}
-		result.servers = append(result.servers, id+" · "+state)
+		name := safe(id)
+		if node.DisplayName != "" && node.DisplayName != id {
+			name = boundedDiagnostic(safe(node.DisplayName), 100) + " (" + name + ")"
+		}
+		last := "No heartbeat yet"
+		if !node.LastSeen.IsZero() {
+			last = "Last heartbeat " + telegramTime(node.LastSeen)
+		}
+		result.servers = append(result.servers, fmt.Sprintf("%s · %s\n%s · %d engines · %d listeners",
+			name, state, last, len(node.Engines), len(node.Routes)))
 		result.routes += len(node.Routes)
 		for _, route := range node.Routes {
 			key := "route/" + id + "/" + route.ID
-			reportedRoutes[key] = true
+			reportedRoutes[key] = route
 			label := "Public listener " + id + "/" + route.ID
 			standby := false
 			if route.Spec != nil {
@@ -86,6 +127,12 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 					addIssue(key, label, "The Entry Agent is offline. Listener recovery has not been verified.")
 				}
 				continue
+			}
+			if route.Ready && route.Active != "" {
+				serving[route.Active] = true
+				if standby || (standbyListeners[key] && route.OwnsVirtualIP) {
+					result.standbyActive++
+				}
 			}
 			if !route.Ready || strings.HasPrefix(route.Reason, routeTrafficFailurePrefix) || standby {
 				reason := observedRouteIncident(id, route, now).Reason
@@ -113,19 +160,9 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 	}
 	for _, tunnel := range c.tunnels {
 		label := fmt.Sprintf("Tunnel %s · %s → %s · %s/%s", tunnel.ID, tunnel.Entry, tunnel.Exit, tunnel.Engine, tunnel.Carrier)
-		path := label + " · " + tunnel.State
-		if standbyTunnels[tunnel.ID] {
-			path += " · standby"
-		}
-		if tunnel.State == "active" {
-			if online[tunnel.Entry] && online[tunnel.Exit] {
-				result.active++
-			} else {
-				path += " · Agent offline, state unconfirmed"
-			}
-		}
-		result.paths = append(result.paths, path)
-		if tunnel.Error != "" || tunnel.State == "failed" || strings.HasSuffix(tunnel.State, "_failed") {
+		status := tunnel.State
+		degraded := tunnel.Error != "" || tunnel.State == "failed" || strings.HasSuffix(tunnel.State, "_failed")
+		if degraded {
 			reason := tunnel.Error
 			if reason == "" {
 				reason = "Tunnel state: " + strings.ReplaceAll(tunnel.State, "_", " ") + "."
@@ -134,17 +171,40 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 		} else if tunnel.State == "active" {
 			for _, node := range []string{tunnel.Entry, tunnel.Exit} {
 				if !online[node] {
+					degraded = true
+					status = "Agent offline · unconfirmed"
 					continue
 				}
 				instances := c.nodes[node].Instances
 				index := slices.IndexFunc(instances, func(instance InstanceStatus) bool { return instance.ID == tunnel.ID })
 				if index < 0 {
+					degraded = true
 					addIssue("missing/"+node+"/"+tunnel.ID, label, node+" no longer reports the active tunnel instance.")
-				} else if instances[index].State == "inactive" && instances[index].Error == "" {
-					addIssue("missing/"+node+"/"+tunnel.ID, label, node+" reports the active tunnel instance is inactive.")
+				} else if instance := instances[index]; instance.State == "inactive" || instance.State == "failed" || instance.Error != "" {
+					degraded = true
+					if instance.State == "inactive" && instance.Error == "" {
+						addIssue("missing/"+node+"/"+tunnel.ID, label, node+" reports the active tunnel instance is inactive.")
+					}
 				}
 			}
 		}
+		if degraded {
+			result.disrupted++
+			if status == "active" {
+				status = "degraded"
+			}
+		} else if tunnel.State == "active" {
+			result.active++
+		}
+		switch {
+		case standbyTunnels[tunnel.ID] && serving[tunnel.ID]:
+			status += " · standby serving traffic"
+		case standbyTunnels[tunnel.ID]:
+			status += " · standby"
+		case serving[tunnel.ID]:
+			status += " · serving traffic"
+		}
+		result.paths = append(result.paths, safe(label)+"\n"+safe(status))
 	}
 	for _, group := range c.entryGroups {
 		var owners []string
@@ -165,9 +225,33 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 	for _, service := range c.services {
 		for _, port := range service.Ports {
 			job := c.jobs[port.RouteJob]
+			route, reported := reportedRoutes["route/"+service.Entry+"/"+port.Route.ID]
 			missing := online[service.Entry] && job.State == "succeeded" && job.Route != nil &&
-				!reportedRoutes["route/"+service.Entry+"/"+port.Route.ID] && !c.mappingRemoving(service.ID, port.Route.ID)
-			if port.Error == "" && port.State != "failed" && job.State != "failed" && !missing {
+				!reported && !c.mappingRemoving(service.ID, port.Route.ID)
+			failed := port.Error != "" || port.State == "failed" || job.State == "failed"
+			state := strings.ReplaceAll(port.State, "_", " ")
+			active := "—"
+			if online[service.Entry] && route.Active != "" {
+				active = route.Active
+			}
+			switch {
+			case missing:
+				state = "listener missing"
+			case failed:
+				state = "publication failed"
+			case !online[service.Entry]:
+				state = "Entry offline · live state unconfirmed"
+			case route.Ready && strings.HasPrefix(route.Reason, routeTrafficFailurePrefix):
+				state = "degraded · traffic failure"
+			case route.Ready && port.Route.isStandby(active):
+				state = "ready · using standby tunnel"
+			case route.Ready:
+				state = "ready"
+			case reported:
+				state = "listener not ready"
+			}
+			result.ports = append(result.ports, telegramPortLine(service, port.Route, state, active, safe))
+			if !failed && !missing {
 				continue
 			}
 			reason := port.Error
@@ -201,39 +285,58 @@ func (c *Controller) telegramMonitoring(now, started time.Time) telegramMonitor 
 	}
 	slices.Sort(result.paths)
 	slices.Sort(result.servers)
+	slices.Sort(result.ports)
 	return result
 }
 
-func (m telegramMonitor) status() string {
-	return telegramStatusLine(m.online, m.nodes, m.active, m.tunnels, m.routes) + fmt.Sprintf("\nOpen issues: %d", len(m.issues))
-}
-
-func telegramList(heading string, lines []string) string {
-	var result strings.Builder
-	result.WriteString(heading)
-	for index, line := range lines {
-		if result.Len()+len(line)+2 > telegramTextLimit-72 {
-			fmt.Fprintf(&result, "\n\n%d additional entries are available in the panel.", len(lines)-index)
-			break
+func telegramPortLine(service ServicePlan, spec RouteSpec, state, active string, safe func(string) string) string {
+	title := fmt.Sprintf("%s · %s · %s\nEntry %s · %s\nActive path: %s",
+		safe(service.ID), safe(spec.Listen), safe(routeProtocol(spec)), safe(service.Entry), safe(state), safe(active))
+	if service.Primary != "" {
+		automation := "automatic switch off"
+		if !spec.EntryStandbyDisabled {
+			automation = "automatic switch on"
 		}
-		result.WriteString("\n\n")
-		result.WriteString(line)
+		title += "\nStandby for " + safe(service.Primary) + " · " + automation
 	}
-	return result.String()
+	var standby []string
+	for _, candidate := range spec.Candidates {
+		if candidate.Standby {
+			mode := "auto"
+			if candidate.StandbyDisabled {
+				mode = "manual"
+			}
+			standby = append(standby, safe(candidate.Instance)+" ("+mode+")")
+		}
+	}
+	if len(standby) > 0 {
+		title += "\nStandby paths: " + boundedDiagnostic(strings.Join(standby, ", "), 350)
+	}
+	return title
 }
 
-func (m telegramMonitor) incidentText() string {
-	lines := make([]string, 0, len(m.issues))
-	for _, issue := range m.issues {
-		lines = append(lines, issue)
-	}
-	slices.Sort(lines)
-	return telegramList(fmt.Sprintf("Open issues: %d", len(lines)), lines)
+func (i telegramIncident) id() string {
+	sum := sha256.Sum256([]byte(i.Key + "\x00" + i.StartedAt.UTC().Format(time.RFC3339Nano)))
+	return hex.EncodeToString(sum[:12])
 }
 
-func (m telegramMonitor) notifications(sent map[string]telegramAlert, now time.Time) (string, map[string]telegramAlert) {
-	changes := make(map[string]telegramAlert)
-	text := "WildPaqet alerts"
+func (m telegramMonitor) incident(key, text string, alert telegramAlert, now time.Time) telegramIncident {
+	start := alert.StartedAt
+	if start.IsZero() {
+		start = alert.SentAt
+		if recorded := m.starts[key]; !recorded.IsZero() && (start.IsZero() || recorded.Before(start)) {
+			start = recorded
+		}
+	}
+	if start.IsZero() {
+		start = now
+	}
+	return telegramIncident{Key: key, Text: text, StartedAt: start.UTC()}
+}
+
+func (m telegramMonitor) notifications(sent map[string]telegramAlert, now time.Time) (telegramPage, []telegramIncident) {
+	var changes []telegramIncident
+	page := telegramPage{Text: "WildPaqet alerts"}
 	keys := make([]string, 0, len(m.issues)+len(sent))
 	for key := range m.issues {
 		keys = append(keys, key)
@@ -250,26 +353,35 @@ func (m telegramMonitor) notifications(sent map[string]telegramAlert, now time.T
 	for _, key := range keys {
 		issue, exists := m.issues[key]
 		old := sent[key]
-		var line string
+		prefix := "New · "
 		switch {
 		case !exists:
-			label, _, _ := strings.Cut(old.Text, "\n")
-			line = "Cleared · " + label
-		case old.Text == "":
-			line = "New · " + issue
-		case old.Text != issue && now.Sub(old.SentAt) >= 2*time.Minute:
-			line = "Updated · " + issue
+			issue = old.Text
+			prefix = "Cleared · "
+		case old.SentAt.IsZero():
+		case old.NotifiedText != "" && now.Sub(old.SentAt) >= 2*time.Minute:
+			prefix = "Updated · "
 		default:
 			continue
 		}
-		if len(text)+len(line)+2 > telegramTextLimit {
+		incident := m.incident(key, issue, old, now)
+		label, _, _ := strings.Cut(issue, "\n")
+		line := prefix + issue
+		if !exists {
+			incident.ResolvedAt = now.UTC()
+			line = prefix + label + "\nDuration: " + incident.duration(now)
+		}
+		if len(page.Text)+len(line)+2 > telegramTextLimit || len(changes) >= telegramAlertsPerMessage {
 			break
 		}
-		text += "\n\n" + line
-		changes[key] = telegramAlert{Text: issue, SentAt: now.UTC()}
+		page.Text += "\n\n" + line
+		page.Buttons = append(page.Buttons, []telegramButton{
+			{Text: "Details · " + boundedDiagnostic(label, 64), Data: "wp:detail:" + incident.id()},
+		})
+		changes = append(changes, incident)
 	}
 	if len(changes) == 0 {
-		return "", nil
+		return telegramPage{}, nil
 	}
-	return text, changes
+	return page, changes
 }

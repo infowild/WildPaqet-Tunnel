@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type telegramTestTransport func(*http.Request) (*http.Response, error)
@@ -35,34 +37,65 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	type delivery struct {
-		Chat    int64  `json:"chat_id"`
-		Message string `json:"text"`
+		Chat      int64  `json:"chat_id"`
+		MessageID int64  `json:"message_id"`
+		Message   string `json:"text"`
+		Markup    struct {
+			Buttons [][]telegramButton `json:"inline_keyboard"`
+		} `json:"reply_markup"`
 	}
-	var sent []delivery
+	var sent, edited []delivery
+	var answered []string
 	var updates []telegramUpdate
 	var duringPoll func()
+	var editDescription string
 	api := telegramAPI{client: &http.Client{Transport: telegramTestTransport(func(r *http.Request) (*http.Response, error) {
 		var result any
 		if r.URL.Host != "api.telegram.org" || !strings.HasPrefix(r.URL.Path, "/bot"+botToken+"/") {
 			t.Fatal("request did not reach the expected test Bot API path")
 		}
-		switch r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:] {
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		switch method {
 		case "getMe":
 			result = map[string]any{"is_bot": true, "username": "WildTestBot"}
 		case "getUpdates":
+			var poll struct {
+				Allowed []string `json:"allowed_updates"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&poll); err != nil || !slices.Contains(poll.Allowed, "callback_query") {
+				t.Fatal("polling must request Telegram button callbacks")
+			}
 			if duringPoll != nil {
 				duringPoll()
 				duringPoll = nil
 			}
 			result = updates
 			updates = nil
-		case "sendMessage":
+		case "sendMessage", "editMessageText":
 			var message delivery
 			if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
 				return nil, err
 			}
-			sent = append(sent, message)
+			if method == "editMessageText" {
+				edited = append(edited, message)
+				if editDescription != "" {
+					body, _ := json.Marshal(map[string]any{"ok": false, "error_code": 400, "description": editDescription})
+					editDescription = ""
+					return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(bytes.NewReader(body))}, nil
+				}
+			} else {
+				sent = append(sent, message)
+			}
 			result = map[string]int{"message_id": len(sent)}
+		case "answerCallbackQuery":
+			var answer struct {
+				ID string `json:"callback_query_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&answer); err != nil || answer.ID == "" {
+				t.Fatal("invalid acknowledgement for callback")
+			}
+			answered = append(answered, answer.ID)
+			result = true
 		default:
 			t.Fatal("unexpected Telegram method")
 		}
@@ -101,43 +134,79 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 	}
 	began := time.Now().Add(-2 * time.Minute)
 	cycle := func() { telegramCycle(t.Context(), api, visit, began) }
-	queue := func(id, chat int64, kind, text string) {
+	var updateID int64
+	enqueue := func(update map[string]any) {
 		t.Helper()
-		body, err := json.Marshal(map[string]any{"update_id": id, "message": map[string]any{
-			"text": text, "chat": map[string]any{"type": kind, "id": chat},
-		}})
+		updateID++
+		update["update_id"] = updateID
+		body, err := json.Marshal(update)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var update telegramUpdate
-		if err := json.Unmarshal(body, &update); err != nil {
+		var typed telegramUpdate
+		if err := json.Unmarshal(body, &typed); err != nil {
 			t.Fatal(err)
 		}
-		updates = append(updates, update)
+		updates = append(updates, typed)
+	}
+	queue := func(chat int64, kind, text string) {
+		enqueue(map[string]any{"message": map[string]any{"text": text, "chat": map[string]any{"type": kind, "id": chat}}})
+	}
+	callback := func(id string, sender, chat, message int64, kind, action string) {
+		enqueue(map[string]any{"callback_query": map[string]any{
+			"id": id, "from": map[string]any{"id": sender}, "data": action,
+			"message": map[string]any{"message_id": message, "date": time.Now().Unix(), "chat": map[string]any{"type": kind, "id": chat}},
+		}})
+	}
+	button := func(message delivery, label string) string {
+		t.Helper()
+		for _, row := range message.Markup.Buttons {
+			for _, item := range row {
+				if strings.HasPrefix(item.Text, label) {
+					return item.Data
+				}
+			}
+		}
+		t.Fatalf("missing %q button in %s", label, message.Message)
+		return ""
 	}
 	code := c.telegram.Code
-	queue(1, 99, "private", "/status")
-	queue(2, 99, "group", "/link "+code)
-	queue(3, 99, "private", "/link wrong")
+	queue(99, "private", "/status")
+	queue(99, "group", "/link "+code)
+	queue(99, "private", "/link wrong")
+	queue(42, "private", "/start")
 	cycle()
-	if len(sent) != 0 || c.telegram.Chat != 0 || c.telegram.Offset != 4 {
+	if len(sent) != 0 || c.telegram.Chat != 0 || c.telegram.Offset != updateID+1 {
 		t.Fatal("unpaired chat received information or could claim the bot")
 	}
-	queue(4, 42, "private", "/link "+code)
+	queue(42, "private", "/link "+code)
 	cycle()
-	if len(sent) != 1 || sent[0].Chat != 42 || c.telegram.Chat != 42 || c.telegram.Code != "" {
-		t.Fatal("private pairing did not consume the code")
+	if len(sent) != 1 || sent[0].Chat != 42 || c.telegram.Chat != 42 || c.telegram.Code != "" ||
+		!strings.Contains(sent[0].Message, "WildPaqet linked.") || strings.Contains(sent[0].Message, code) {
+		t.Fatal("private pairing did not open the dashboard and consume the code")
 	}
+	tunnelsButton := button(sent[0], "Tunnels")
+	serversButton := button(sent[0], "Servers")
 	spec := &RouteSpec{ID: "web", Listen: "0.0.0.0:8443", Protocol: "both",
 		Candidates: []RouteCandidate{{Instance: "path"}, {Instance: "backup", Standby: true}}}
-	c.nodes["entry"] = NodeStatus{ID: "entry", LastSeen: time.Now(), Routes: []RouteStatus{
-		{ID: spec.ID, Spec: spec, Active: "backup", Previous: "path", Ready: true, Reason: "health-check failover; dial timeout"},
+	otherPort := RouteSpec{ID: "web-http", Listen: "0.0.0.0:8080", Protocol: "tcp",
+		Candidates: []RouteCandidate{{Instance: "path"}, {Instance: "backup", Standby: true, StandbyDisabled: true}}}
+	instances := []InstanceStatus{{ID: "path", State: "active"}, {ID: "backup", State: "active"}}
+	c.nodes["entry"] = NodeStatus{ID: "entry", DisplayName: "Public entry", LastSeen: time.Now(), Instances: instances, Routes: []RouteStatus{
+		{ID: spec.ID, Spec: spec, Active: "backup", Previous: "path", Ready: true, Reason: "health-check failover; dial timeout token=" + admin},
+		{ID: otherPort.ID, Spec: &otherPort, Active: "path", Ready: true},
 	}}
-	queue(5, 99, "private", "/incidents")
-	queue(6, 42, "private", "/status")
+	c.nodes["exit"] = NodeStatus{ID: "exit", LastSeen: time.Now(), Instances: instances}
+	c.tunnels["path"] = Tunnel{ID: "path", Entry: "entry", Exit: "exit", Engine: WildPaqet, Carrier: "h2", State: "active"}
+	c.tunnels["backup"] = Tunnel{ID: "backup", Entry: "entry", Exit: "exit", Engine: WildSpeed, Carrier: "quic", State: "active"}
+	c.services["multi"] = ServicePlan{ID: "multi", Entry: "entry", Ports: []ServicePortPlan{{Route: *spec}, {Route: otherPort}}}
+	queue(99, "private", "/incidents")
+	queue(42, "private", "/start")
+	queue(42, "private", "/menu")
 	cycle()
-	if len(sent) != 3 || !strings.Contains(sent[1].Message, "Servers online: 1/1") ||
-		!strings.Contains(sent[2].Message, "Standby backup") || !strings.Contains(sent[2].Message, "dial timeout") {
+	if len(sent) != 3 || !strings.Contains(sent[1].Message, "Servers online: 2/2") ||
+		!strings.Contains(sent[1].Message, "Listeners on standby: 1") || !strings.Contains(sent[2].Message, "Standby backup") ||
+		!strings.Contains(sent[2].Message, "dial timeout token=[redacted]") || strings.Contains(sent[2].Message, admin) {
 		t.Fatalf("monitoring or alert delivery mismatch: %+v", sent)
 	}
 	if slices.ContainsFunc(sent, func(message delivery) bool { return message.Chat != 42 }) {
@@ -148,11 +217,40 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 		t.Fatal("ongoing incident was notified again")
 	}
 	reloaded, err := NewPersistentController(admin, tokens, statePath)
-	if err != nil || reloaded.telegram.Chat != 42 || reloaded.telegram.Offset != 7 || len(reloaded.telegram.Alerts) != 1 {
+	if err != nil || reloaded.telegram.Chat != 42 || reloaded.telegram.Offset != updateID+1 || len(reloaded.telegram.Alerts) != 1 {
 		t.Fatalf("bot pairing and delivery state were not persisted: %v", err)
 	}
 	if reloaded.telegramMonitoring(time.Now(), time.Now()).issues["route/entry/web"] == "" {
 		t.Fatal("an unreported listener was marked cleared after a Controller restart")
+	}
+	detailButton := button(sent[2], "Details")
+	callback("other-sender", 99, 42, 11, "private", serversButton)
+	callback("group", 42, 42, 11, "group", serversButton)
+	callback("other-chat", 42, 99, 11, "private", serversButton)
+	callback("servers", 42, 42, 11, "private", serversButton)
+	callback("tunnels", 42, 42, 11, "private", tunnelsButton)
+	callback("incident", 42, 42, 12, "private", detailButton)
+	cycle()
+	if len(sent) != 3 || len(edited) != 3 || len(answered) != 6 ||
+		edited[0].MessageID != 11 || !strings.Contains(edited[0].Message, "Last heartbeat") ||
+		!strings.Contains(edited[0].Message, "Public entry") ||
+		!strings.Contains(edited[1].Message, "wildspeed/quic") ||
+		!strings.Contains(edited[2].Message, "Status: Open") || !strings.Contains(edited[2].Message, "dial timeout token=[redacted]") {
+		t.Fatal("dashboard callbacks failed validation or rendered incorrect views")
+	}
+	callback("ports", 42, 42, 11, "private", button(edited[1], "Service ports"))
+	cycle()
+	ports := edited[len(edited)-1]
+	if ports.MessageID != 11 || !strings.Contains(ports.Message, "0.0.0.0:8443") ||
+		!strings.Contains(ports.Message, "Active path: backup") || !strings.Contains(ports.Message, "0.0.0.0:8080") ||
+		!strings.Contains(ports.Message, "Active path: path") || !strings.Contains(ports.Message, "backup (manual)") {
+		t.Fatal("service-port view did not show each listener, active path and standby policy")
+	}
+	editDescription = "Bad Request: message is not modified: identical message"
+	callback("refresh", 42, 42, 11, "private", button(ports, "Refresh"))
+	cycle()
+	if len(sent) != 3 || len(edited) != 5 || edited[4].MessageID != 11 || c.telegram.Error != "" {
+		t.Fatal("refresh should edit the current message and ignore an unchanged Telegram message")
 	}
 	node := c.nodes["entry"]
 	node.Routes[0].Active, node.Routes[0].Previous, node.Routes[0].Reason = "path", "", "verified route"
@@ -161,14 +259,26 @@ func TestTelegramPairingMonitoringAndAlerts(t *testing.T) {
 	if len(sent) != 4 || !strings.Contains(sent[3].Message, "Cleared · Public listener entry/web") {
 		t.Fatal("recovery notification missing")
 	}
+	reloaded, err = NewPersistentController(admin, tokens, statePath)
+	if err != nil || len(reloaded.telegram.Recovered) != 1 || reloaded.telegram.Recovered[0].ResolvedAt.IsZero() {
+		t.Fatalf("recovery history did not survive reload: %v", err)
+	}
+	callback("recovered", 42, 42, 12, "private", detailButton)
+	cycle()
+	detail := edited[len(edited)-1]
+	if detail.MessageID != 12 || !strings.Contains(detail.Message, "Status: Recovered") ||
+		!strings.Contains(detail.Message, "Started:") || !strings.Contains(detail.Message, "Duration:") ||
+		!strings.Contains(detail.Message, "dial timeout token=[redacted]") {
+		t.Fatal("the original alert no longer opens the recovered record")
+	}
 	snapshot, _, err := c.backupSnapshot()
 	if err != nil || bytes.Contains(snapshot.State, []byte(botToken)) {
 		t.Fatal("Telegram credentials leaked into panel backup")
 	}
 	duringPoll = func() { request(http.MethodPost, "/pair", admin, "{}", http.StatusOK) }
-	queue(7, 42, "private", "/status")
+	callback("unpaired-during-poll", 42, 42, 11, "private", serversButton)
 	cycle()
-	if len(sent) != 4 || c.telegram.Chat != 0 {
+	if len(sent) != 4 || len(edited) != 6 || c.telegram.Chat != 0 {
 		t.Fatal("unlinked chat received status after the poll resumed")
 	}
 	request(http.MethodPost, "/remove", admin, "{}", http.StatusOK)
@@ -710,5 +820,78 @@ func TestWildGuardTelemetryRedactsSecrets(t *testing.T) {
 	i.StatusEndpoint = "203.0.113.1:9090"
 	if _, err := i.nativeStatus(context.Background()); err == nil {
 		t.Fatal("accepted nonlocal endpoint")
+	}
+}
+
+func TestTelegramDashboardPagination(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	monitor := telegramMonitor{observedAt: now}
+	for i := 1; i <= 12; i++ {
+		monitor.servers = append(monitor.servers, fmt.Sprintf("server-%02d\n%s", i, strings.Repeat("سلام", 160)))
+	}
+	state := &telegramState{}
+	first := monitor.dashboard("servers", state)
+	second := monitor.dashboard("servers:1", state)
+	last := monitor.dashboard("servers:2", state)
+	if !strings.Contains(first.Text, "Page 1/3") || !strings.Contains(first.Text, "server-05") ||
+		strings.Contains(first.Text, "server-06") || !strings.Contains(second.Text, "server-06") ||
+		strings.Contains(second.Text, "server-11") || !strings.Contains(last.Text, "server-12") {
+		t.Fatal("server inventory was not divided into stable pages")
+	}
+	for index, page := range []telegramPage{first, second, last} {
+		if !utf8.ValidString(page.Text) || len(page.Text) >= telegramTextLimit || !strings.Contains(page.Text, "12:00:00 UTC") {
+			t.Fatalf("page %d has invalid length, timestamp or UTF-8", index)
+		}
+		for _, row := range page.Buttons {
+			for _, button := range row {
+				if len(button.Data) > 64 {
+					t.Fatalf("callback data exceeds the Telegram limit: %q", button.Data)
+				}
+			}
+		}
+	}
+	if first.Buttons[0][0].Data != "wp:servers:1" ||
+		second.Buttons[0][0].Data != "wp:servers:0" || second.Buttons[0][1].Data != "wp:servers:2" ||
+		last.Buttons[0][0].Data != "wp:servers:1" {
+		t.Fatal("page navigation points at the wrong records")
+	}
+	if monitor.dashboard("servers:-1", state).Text != "" || monitor.dashboard("unknown", state).Text != "" {
+		t.Fatal("invalid callback data opened a dashboard page")
+	}
+}
+
+func TestTelegramIncidentRetainsLatestCauseAndFirstObservation(t *testing.T) {
+	start := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	const key = "route/entry/web"
+	monitor := telegramMonitor{
+		observedAt: start.Add(30 * time.Second),
+		issues:     map[string]string{key: "Listener web\nInitial report"},
+		starts:     map[string]time.Time{key: start},
+	}
+	state := &telegramState{}
+	state.observeTelegramIssues(monitor)
+	_, initial := monitor.notifications(state.Alerts, monitor.observedAt)
+	if len(initial) != 1 || !initial[0].StartedAt.Equal(start) {
+		t.Fatalf("initial incident has the wrong start time: %+v", initial)
+	}
+	state.recordTelegramDelivery(initial, monitor.observedAt)
+	monitor.observedAt = start.Add(time.Minute)
+	monitor.issues[key] = "Listener web\nConfirmed backend timeout"
+	state.observeTelegramIssues(monitor)
+	if _, changes := monitor.notifications(state.Alerts, monitor.observedAt); len(changes) != 0 {
+		t.Fatal("a changed cause ignored the notification throttling window")
+	}
+	monitor.observedAt = start.Add(80 * time.Second)
+	delete(monitor.issues, key)
+	_, recovered := monitor.notifications(state.Alerts, monitor.observedAt)
+	if len(recovered) != 1 || recovered[0].id() != initial[0].id() ||
+		!recovered[0].ResolvedAt.Equal(monitor.observedAt) || recovered[0].duration(monitor.observedAt) != "1m20s" ||
+		!strings.Contains(recovered[0].Text, "Confirmed backend timeout") {
+		t.Fatalf("recovery lost the original incident or its latest observed cause: %+v", recovered)
+	}
+	state.recordTelegramDelivery(recovered, monitor.observedAt)
+	detail := monitor.dashboard("detail:"+initial[0].id(), state)
+	if !strings.Contains(detail.Text, "Confirmed backend timeout") || !strings.Contains(detail.Text, "Status: Recovered") {
+		t.Fatal("the alert's detail page no longer opens the recovered incident")
 	}
 }
