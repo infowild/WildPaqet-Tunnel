@@ -82,7 +82,7 @@ class PlanTest(unittest.TestCase):
                 "9443",
                 "panel.example.com",
                 "admin@example.com",
-                "198.51.100.20",
+                "/var/www/wildcontrol-acme",
                 "",
                 "",
                 "",
@@ -111,6 +111,10 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(
                 setup.load(plan / "entry/profile.json")["acme"]["domain"],
                 "panel.example.com",
+            )
+            self.assertEqual(
+                setup.load(plan / "entry/profile.json")["acme"]["webroot"],
+                "/var/www/wildcontrol-acme",
             )
             self.assertEqual(
                 controller["node_profiles"]["entry"]["reserved_ports"], [9443, 80]

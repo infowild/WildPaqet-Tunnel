@@ -42,12 +42,18 @@ if [[ ${1:-} == --refresh && $# == 3 ]]; then
     refresh "$2" "$3"
     exit
 fi
-if [[ $# != 3 ]]; then echo 'Usage: install-panel-certificate.sh DOMAIN EMAIL CERTIFICATE_NAME' >&2; exit 2; fi
+if [[ $# != 3 && $# != 4 ]]; then echo 'Usage: install-panel-certificate.sh DOMAIN EMAIL CERTIFICATE_NAME [WEBROOT]' >&2; exit 2; fi
 domain=$1 email=$2 name=$3
 [[ $domain =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ && $email == *@* && $name =~ ^wildcontrol-[A-Za-z0-9_-]+$ ]] || exit 2
 lineage="/etc/letsencrypt/live/$name"
 if [[ -e $lineage && ! -d $lineage ]]; then exit 2; fi
-certbot certonly --standalone --non-interactive --agree-tos --email "$email" \
+challenge=(--standalone)
+if [[ -n ${4:-} ]]; then
+    webroot=$(realpath -e -- "$4")
+    [[ $4 == /* && $webroot != / && -d $webroot ]] || { echo 'ACME webroot must be an existing absolute directory' >&2; exit 2; }
+    challenge=(--webroot -w "$webroot")
+fi
+certbot certonly "${challenge[@]}" --non-interactive --agree-tos --email "$email" \
     --cert-name "$name" --keep-until-expiring -d "$domain"
 refresh "$domain" "$lineage"
 destination=/usr/local/libexec/wildpaqet

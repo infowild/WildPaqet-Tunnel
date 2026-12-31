@@ -56,7 +56,7 @@ func (c *Controller) planServiceBackup(id string, req serviceBackupRequest) (Ser
 		exits = []string{req.Exit}
 	}
 	reverse := (TunnelRequest{Engine: req.Engine, Direction: req.Direction}).reverse()
-	if err := validateCustomTLSAddresses(req.TLSMode, req.TLSAddresses, original.Entry, exits, reverse); err != nil {
+	if err := validateTLSAddresses(req.TLSMode, req.TLSAddresses, original.Entry, exits, reverse); err != nil {
 		return ServicePlan{}, 400, err
 	}
 	plan := original

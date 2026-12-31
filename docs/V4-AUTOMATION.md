@@ -36,15 +36,20 @@ On a Linux management workstation or server that can connect to the target
 servers over SSH, run:
 
 ```sh
-curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.5.0-rc.4/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
+curl -4 -fL --connect-timeout 15 --max-time 60 -o /tmp/wild-install.sh https://github.com/infowild/WildPaqet-Tunnel/releases/download/core-v4.5.0-rc.5/easy-install-v4.sh && WILDPAQET_IPV4_ONLY=1 bash /tmp/wild-install.sh
 ```
 
 The wizard asks for the first server's IP or DNS name, SSH login, node name,
 web panel HTTPS port and optional public panel domain. For a public domain it also asks for the Let's Encrypt account
 email and obtains a trusted certificate with Certbot using HTTP-01 on TCP 80.
-Point the domain's public IPv4 DNS record to the Controller and permit inbound TCP 80
-before installation. The installer enables certificate renewal and installs a
-restricted deployment hook. Port 80 is reserved on that Controller for renewal.
+The panel keeps the selected HTTPS port. Point public DNS to the Controller and
+permit inbound TCP 80 for issuance and renewal. If Caddy or another web server
+already handles port 80, serve `/.well-known/acme-challenge/` from an existing
+webroot and enter that directory in the installer (or set
+`panel_acme_webroot` in the inventory). The installer enables Certbot renewal
+and installs a hook that loads each renewed certificate into WildControl.
+TCP 80 serves the HTTP challenge and must be separate from the panel listener.
+Permit inbound traffic on the selected HTTPS port for panel access.
 The first server gets the Controller,
 Agent and HTTPS probe roles. Other servers get Agent and probe roles. Each node
 can be selected as entry or exit in the panel. If SSH keys have not been set up,
@@ -59,7 +64,7 @@ listener. The private reusable plan is saved in `./wildpaqet-fleet` by default.
 Run the same command to resume installation using that plan. Pass a different
 directory as the single script argument to install a different fleet. Downloads
 show progress, have connection and low-speed timeouts, and resume from the
-private cache at `~/.cache/wildpaqet/core-v4.5.0-rc.4` (or the directory set by
+private cache at `~/.cache/wildpaqet/core-v4.5.0-rc.5` (or the directory set by
 `WILDPAQET_DOWNLOAD_CACHE`). Set `WILDPAQET_IPV4_ONLY=1` to restrict the
 installer's downloads to IPv4.
 
@@ -204,9 +209,23 @@ After the nodes are online:
    `/etc/wildcontrol/tls/` on the listening server and be readable by
    `wildcontrol-agent`. Private CA files belong on the dialing server. The
    default fleet certificate uses the installed server identity.
-   WildPaqet direct and H2 automatically select the certified TLS name in fleet
-   mode, independently of the address used to dial the listener. Choose a
-   matching custom certificate if a different DNS name must be verified.
+   WildPaqet direct/H2 and WildBack WSS/WSSMux can issue a public certificate
+   automatically. Enter the DNS name of the listening server in the tunnel
+   form, or select Let's Encrypt and enter each listening server's DNS name
+   in the service or standby form. The exit listens in direct mode and the
+   entry listens in reverse mode. The Agent keeps a separate Certbot lineage
+   per DNS name and renews it while a managed tunnel uses that name. WildPaqet
+   picks up renewals at the next handshake and WildBack restarts the affected
+   listener. Fleet mode uses the installed certificate identity.
+   Automatic tunnel certificates need Certbot on the listening node and public
+   TCP 80 for HTTP-01. The dependency installer adds Certbot. If a web server
+   handles port 80, configure it to serve the challenge path for each tunnel
+   DNS name, put the absolute webroot in `/etc/wildcontrol/acme-webroot`, and
+   give `wildcontrol-agent` write access to its challenge directory. If the
+   webroot is outside the Agent state directory, allow that challenge directory
+   in the Agent's systemd `ReadWritePaths` and reload the unit. The Agent uses
+   its own ACME account. Set `/etc/wildcontrol/acme-email` to a contact address
+   before first issuance to register that account with email.
    A WildPaqet TLS session can begin forwarding after its first authenticated
    lane connects. Additional configured pool connections are established in the
    background with bounded handshake concurrency. Monitoring reports both the

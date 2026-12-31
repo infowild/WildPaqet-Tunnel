@@ -122,7 +122,7 @@
         <label id="quick-direction-label">Connection direction<select name="direction" id="quick-direction"><option value="direct">Direct (entry → exit)</option><option value="reverse">Reverse (exit → entry)</option></select></label>
         <label><span id="quick-dial-label">Listening server address or DNS (optional)</span><input name="dial_host" maxlength="253" placeholder="Use installed server address"></label>
         <label id="quick-sni-label">TLS server name (optional)<input name="server_name" placeholder="tunnel.example.com"></label>
-        <label id="quick-cert-mode-label">Certificate<select name="tls_mode" id="quick-cert-mode"><option value="fleet">Automatically installed fleet certificate</option><option value="custom">Custom certificate on server</option></select></label>
+        <label id="quick-cert-mode-label">Certificate<select name="tls_mode" id="quick-cert-mode"><option value="auto">Automatic for public DNS</option><option value="acme">Let's Encrypt</option><option value="fleet">Installed fleet certificate</option><option value="custom">Custom certificate on server</option></select></label>
         <div id="quick-custom-tls" hidden>
           <label>Certificate path on listening server<input name="certificate" placeholder="/etc/wildcontrol/tls/fullchain.pem"></label>
           <label>Private key path on listening server<input name="key_file" placeholder="/etc/wildcontrol/tls/privkey.pem"></label>
@@ -157,8 +157,8 @@
         <p class="notice wide" id="backup-security" hidden></p>
         <label id="backup-direction-label">Connection direction<select name="direction"><option value="direct">Direct (entry → exit)</option><option value="reverse">Reverse (exit → entry)</option></select></label>
         <fieldset class="wide" id="backup-tls" hidden><legend>Certificates for the selected locations</legend>
-          <label>Certificate mode<select name="tls_mode"><option value="fleet">Installed fleet certificate</option><option value="custom">Custom files</option></select></label>
-          <div id="backup-custom-tls" hidden><div id="backup-tls-addresses"></div><label>Certificate path<input name="certificate"></label><label>Private key path<input name="key_file"></label><label>CA path (optional)<input name="ca_file"></label></div>
+          <label>Certificate mode<select name="tls_mode"><option value="fleet">Installed fleet certificate</option><option value="acme">Let's Encrypt</option><option value="custom">Custom files</option></select></label>
+          <div id="backup-tls-addresses" hidden></div><div id="backup-custom-tls" hidden><label>Certificate path<input name="certificate"></label><label>Private key path<input name="key_file"></label><label>CA path (optional)<input name="ca_file"></label></div>
         </fieldset>
         <label class="check wide"><input type="checkbox" name="auto_failover"> Enable automatic failover for these tunnels</label>
         <button class="primary" type="submit">Deploy standby tunnels</button>
@@ -172,7 +172,7 @@
       <label>Engine<select name="engine" id="service-engine"><option value="wildpaqet">WildPaqet</option><option value="wildguard">WildGuard</option><option value="wildspeed">WildSpeed</option><option value="wildback">WildBack</option></select></label><label>Carrier<select name="carrier" id="service-carrier"></select></label><label>Pool per candidate<input name="pool" id="service-pool" type="number" min="1" max="256" value="2" required></label>
       <p class="notice wide" id="service-security" hidden></p>
       <label id="service-direction-label" hidden>Connection direction<select name="direction" id="service-direction"><option value="direct">Direct (entry → exit)</option><option value="reverse">Reverse (exit → entry)</option></select></label>
-      <fieldset class="wide" id="service-tls" hidden><legend>Certificates for the selected locations</legend><label>Certificate mode<select name="tls_mode" id="service-cert-mode"><option value="fleet">Installed fleet certificate</option><option value="custom">Custom files</option></select></label><div id="service-custom-tls" hidden><div id="service-tls-addresses"></div><label>Certificate path<input name="certificate" placeholder="/etc/wildcontrol/tls/fullchain.pem"></label><label>Private key path<input name="key_file" placeholder="/etc/wildcontrol/tls/privkey.pem"></label><label>CA path (optional)<input name="ca_file" placeholder="/etc/wildcontrol/tls/ca.pem"></label><p class="notice">Enter the address or DNS name covered by the certificate for each listening server.</p></div></fieldset>
+      <fieldset class="wide" id="service-tls" hidden><legend>Certificates for the selected locations</legend><label>Certificate mode<select name="tls_mode" id="service-cert-mode"><option value="fleet">Installed fleet certificate</option><option value="acme">Let's Encrypt</option><option value="custom">Custom files</option></select></label><div id="service-tls-addresses" hidden></div><div id="service-custom-tls" hidden><label>Certificate path<input name="certificate" placeholder="/etc/wildcontrol/tls/fullchain.pem"></label><label>Private key path<input name="key_file" placeholder="/etc/wildcontrol/tls/privkey.pem"></label><label>CA path (optional)<input name="ca_file" placeholder="/etc/wildcontrol/tls/ca.pem"></label><p class="notice">Enter the address or DNS name covered by the certificate for each listening server.</p></div></fieldset>
       <label>First native connection port<input name="tunnel_port" type="number" min="1" max="65535" value="7100" required></label><label>Public bind address<input name="listen_host" value="0.0.0.0" required></label><label>Policy<select name="policy"><option value="balanced">Balanced</option><option value="latency">Latency</option><option value="throughput">Throughput</option></select></label><label>Probe interval (seconds)<input name="interval_seconds" type="number" min="15" max="3600" value="60" required></label><label class="check"><input type="checkbox" name="optimize" checked>Auto-optimization with rollback</label>
       <fieldset class="wide"><legend>Public service ports and exit targets</legend><div id="service-mappings"></div><button type="button" id="add-service-port">Add port</button></fieldset><button class="primary" type="submit">Deploy and verify service</button>
     </form><p class="notice">Each public port gets one candidate per selected exit. Only verified candidates are published automatically.</p></details>
@@ -283,6 +283,7 @@
   <section class="panel">
     <h2>Backup &amp; Restore</h2>
     <p class="section-description">Back up the Controller's enrollments, tunnels, services, failover configuration, operations history and traffic totals. Keep the encrypted file and its passphrase in separate places.</p>
+    <p class="section-description">To move the Controller to another server or change its public address, use <code>migrate-controller-v4.py</code> from the Linux bundle. It also carries the private fleet plan and reconnects existing Agents.</p>
     <details class="form-panel" open><summary>Create encrypted backup</summary>
       <form class="editor" id="panel-backup-export">
         <label>Backup passphrase<input name="passphrase" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>

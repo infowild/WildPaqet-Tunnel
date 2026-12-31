@@ -167,11 +167,17 @@ func (c *Controller) managedTunnelRequestWithPorts(r TunnelRequest, used map[str
 	}
 	usesCertificate := r.Engine == WildPaqet && (r.Carrier == "h2" || r.Carrier == "direct") ||
 		r.Engine == WildBack && (r.Carrier == "wss" || r.Carrier == "wssmux")
-	if r.TLSMode != "" && r.TLSMode != "fleet" && r.TLSMode != "custom" {
+	if r.TLSMode == "auto" && usesCertificate {
+		r.TLSMode = "fleet"
+		if validTunnelCertificateDomain(strings.ToLower(r.DialHost)) {
+			r.TLSMode = "acme"
+		}
+	}
+	if r.TLSMode != "" && r.TLSMode != "fleet" && r.TLSMode != "custom" && r.TLSMode != "acme" {
 		return r, fmt.Errorf("invalid TLS certificate mode")
 	}
-	if r.TLSMode == "custom" && !usesCertificate {
-		return r, fmt.Errorf("select an engine/carrier supporting custom verified certificates")
+	if (r.TLSMode == "custom" || r.TLSMode == "acme") && !usesCertificate {
+		return r, fmt.Errorf("select an engine/carrier supporting verified certificates")
 	}
 	if usesCertificate {
 		if r.TLSMode == "custom" && r.DialHost == "" {
@@ -182,6 +188,22 @@ func (c *Controller) managedTunnelRequestWithPorts(r TunnelRequest, used map[str
 		if r.reverse() {
 			listenerHost = r.EntryHost
 			certProfile = entry
+		}
+		if r.TLSMode == "acme" {
+			domain := strings.ToLower(listenerHost)
+			if !validTunnelCertificateDomain(domain) {
+				return r, fmt.Errorf("automatic certificates require the listening node's public DNS name")
+			}
+			if r.TunnelPort == 80 {
+				return r, fmt.Errorf("automatic tunnel certificates require TCP 80 for HTTP validation; use another listener port")
+			}
+			if r.ServerName != "" && !strings.EqualFold(r.ServerName, domain) {
+				return r, fmt.Errorf("the TLS name must match the tunnel DNS name %s", domain)
+			}
+			r.ServerName = domain
+			r.Certificate, r.KeyFile = tunnelCertificatePaths(domain)
+			r.CAFile = ""
+			return r, nil
 		}
 		certHost := certProfile.CertificateHost
 		if certHost == "" {
@@ -213,10 +235,10 @@ func (c *Controller) managedTunnelRequestWithPorts(r TunnelRequest, used map[str
 	return r, nil
 }
 
-func validateCustomTLSAddresses(mode string, addresses map[string]string, entry string, exits []string, reverse bool) error {
-	if mode != "custom" {
+func validateTLSAddresses(mode string, addresses map[string]string, entry string, exits []string, reverse bool) error {
+	if mode != "custom" && mode != "acme" {
 		if len(addresses) != 0 {
-			return fmt.Errorf("custom TLS addresses require custom certificate mode")
+			return fmt.Errorf("TLS addresses require an automatic or custom certificate")
 		}
 		return nil
 	}
@@ -225,12 +247,15 @@ func validateCustomTLSAddresses(mode string, addresses map[string]string, entry 
 		listeners = []string{entry}
 	}
 	for _, node := range listeners {
+		if mode == "acme" && !validTunnelCertificateDomain(strings.ToLower(addresses[node])) {
+			return fmt.Errorf("enter a public TLS DNS name for the listener on %s", node)
+		}
 		if !profileHost.MatchString(addresses[node]) {
 			return fmt.Errorf("enter an IPv4 address or DNS name for the custom TLS listener on %s", node)
 		}
 	}
 	if len(addresses) != len(listeners) {
-		return fmt.Errorf("enter custom TLS addresses for the listening servers only")
+		return fmt.Errorf("enter TLS addresses for the listening servers only")
 	}
 	return nil
 }
@@ -274,6 +299,9 @@ func (c *Controller) reservedPorts() map[string]map[int]bool {
 				listener = s.Entry
 			}
 			reservePort(listener, s.TunnelPort)
+			if s.TLSMode == "acme" {
+				reservePort(listener, 80)
+			}
 			reserveAddress(s.Entry, s.EntryForward)
 			reserveAddress(s.Entry, s.ProbeForward)
 			reserveAddress(s.Entry, s.EntryMetrics)

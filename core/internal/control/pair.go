@@ -55,10 +55,11 @@ type TunnelRequest struct {
 }
 
 type Deployment struct {
-	Engine Engine          `json:"engine"`
-	Config string          `json:"config"`
-	Probe  *ProbeConfig    `json:"probe,omitempty"`
-	Proxy  *TransportProxy `json:"transport_proxy,omitempty"`
+	Engine            Engine          `json:"engine"`
+	Config            string          `json:"config"`
+	Probe             *ProbeConfig    `json:"probe,omitempty"`
+	Proxy             *TransportProxy `json:"transport_proxy,omitempty"`
+	CertificateDomain string          `json:"certificate_domain,omitempty"`
 }
 
 func (r TunnelRequest) reverse() bool {
@@ -170,6 +171,18 @@ func RenderPair(r TunnelRequest) (Deployment, Deployment, error) {
 	}
 	if strings.ContainsAny(listenerHost, " /\t\r\n") {
 		return entry, exit, fmt.Errorf("invalid tunnel host")
+	}
+	if r.TLSMode == "acme" {
+		cert, key := tunnelCertificatePaths(r.ServerName)
+		if !r.AutoSetup || !validTunnelCertificateDomain(r.ServerName) ||
+			!strings.EqualFold(r.ServerName, listenerHost) || r.Certificate != cert || r.KeyFile != key || r.CAFile != "" {
+			return entry, exit, fmt.Errorf("invalid automatic tunnel certificate configuration")
+		}
+		if r.reverse() {
+			entry.CertificateDomain = r.ServerName
+		} else {
+			exit.CertificateDomain = r.ServerName
+		}
 	}
 	if r.Protocol != "tcp" && r.Protocol != "udp" && r.Protocol != "both" {
 		return entry, exit, fmt.Errorf("invalid forward protocol")

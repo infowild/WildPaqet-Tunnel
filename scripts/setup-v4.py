@@ -193,6 +193,14 @@ def acme_email(value):
     return value
 
 
+def acme_webroot(value):
+    if not isinstance(value, str) or not re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", value):
+        raise ValueError("enter an absolute ACME webroot directory")
+    if any(part in (".", "..") for part in value.split("/")):
+        raise ValueError("ACME webroot must use a canonical directory path")
+    return value
+
+
 def port(value):
     if type(value) is not int or not 1 <= value <= 65535:
         raise ValueError("invalid port")
@@ -479,6 +487,7 @@ def prepare(inventory_path, output):
         port(inventory.get("probe_port", 25100)),
     )
     public_domain = None
+    public_webroot = None
     if inventory.get("panel_domain"):
         if len(controllers) != 1 or any("lb" in n["roles"] for n in hosts) or cp == 80:
             raise ValueError(
@@ -486,6 +495,8 @@ def prepare(inventory_path, output):
             )
         public_domain = panel_domain(inventory["panel_domain"])
         public_email = acme_email(inventory["panel_email"])
+        if inventory.get("panel_acme_webroot"):
+            public_webroot = acme_webroot(inventory["panel_acme_webroot"])
     database = inventory.get("database")
     if database:
         database = dict(database)
@@ -623,6 +634,8 @@ def prepare(inventory_path, output):
         if "controller" in roles:
             if public_domain:
                 profile["acme"] = {"domain": public_domain, "email": public_email}
+                if public_webroot:
+                    profile["acme"]["webroot"] = public_webroot
             else:
                 cert(
                     directory,
@@ -839,9 +852,11 @@ def apply(directory, dependencies):
     if acme:
         if "controller" not in roles:
             raise ValueError("panel ACME certificate requires a Controller role")
+        webroot = acme_webroot(acme["webroot"]) if acme.get("webroot") else None
         acme = {
             "domain": panel_domain(acme["domain"]),
             "email": acme_email(acme["email"]),
+            "webroot": webroot,
         }
     require_commands("systemctl")
     expected = "linux/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(
@@ -884,7 +899,7 @@ def apply(directory, dependencies):
             packages.append("keepalived")
         if "lb" in roles:
             packages.append("haproxy")
-        if acme:
+        if acme or "agent" in roles:
             packages.append("certbot")
         print("Updating target package repositories...", flush=True)
         run("apt-get", "update", *APT_OPTIONS)
@@ -1000,6 +1015,7 @@ def apply(directory, dependencies):
                 acme["domain"],
                 acme["email"],
                 "wildcontrol-" + cluster,
+                *([acme["webroot"]] if acme["webroot"] else []),
             )
         else:
             keyrole = "engine" if role == "agent" else role
@@ -1289,6 +1305,14 @@ def easy_inventory(read=input):
             except ValueError as error:
                 print(error)
         acme = {"panel_domain": domain, "panel_email": email}
+        while True:
+            try:
+                webroot = ask("Existing web server ACME webroot (blank = Certbot listens on TCP 80)")
+                if webroot:
+                    acme["panel_acme_webroot"] = acme_webroot(webroot)
+                break
+            except ValueError as error:
+                print(error)
         print(
             "Point the domain's public IPv4 DNS record to the Controller and permit inbound TCP 80 for automatic issuance and renewal."
         )

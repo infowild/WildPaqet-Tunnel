@@ -96,6 +96,7 @@ jobs:
       - name: Validate fleet installation plans
         run: |
           python3 .github/tests/v4-automation-plan.py
+          python3 .github/tests/v4-controller-migration.py
           python3 .github/tests/v4-panel-enrollment.py
           python3 .github/tests/v4-fleet-update.py
 

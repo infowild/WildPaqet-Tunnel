@@ -44,7 +44,12 @@ export WILD_ACME_LAB="$lab"
 cat > "$lab/mock/certbot" <<'EOF'
 #!/usr/bin/env bash
 set -e
-[[ " $* " == *" --standalone "* && " $* " == *" -d panel.example.test "* ]]
+[[ " $* " == *" -d panel.example.test "* ]]
+if [[ -n ${WILD_ACME_WEBROOT:-} ]]; then
+    [[ " $* " == *" --webroot -w $WILD_ACME_WEBROOT "* && " $* " != *" --standalone "* ]]
+else
+    [[ " $* " == *" --standalone "* ]]
+fi
 cp "$WILD_ACME_LAB/certs/"*.pem /etc/letsencrypt/live/wildcontrol-fixture/
 EOF
 cat > "$lab/mock/systemctl" <<'EOF'
@@ -58,6 +63,9 @@ bash "$root/scripts/install-panel-certificate.sh" panel.example.test admin@examp
 test "$(stat -c '%a %G' /etc/wildcontrol/controller-acme.pem)" = '640 wildcontrol-controller'
 test -x /etc/letsencrypt/renewal-hooks/deploy/50-wildcontrol-fixture
 grep -q 'enable --now certbot.timer' "$lab/systemctl"
+mkdir -p "$lab/webroot"
+WILD_ACME_WEBROOT="$lab/webroot" bash "$root/scripts/install-panel-certificate.sh" \
+    panel.example.test admin@example.test wildcontrol-fixture "$lab/webroot"
 before=$(sha256sum /etc/wildcontrol/controller-acme.pem)
 make_leaf panel.example.test
 cp "$lab/certs/"*.pem /etc/letsencrypt/live/wildcontrol-fixture/

@@ -1108,6 +1108,56 @@ func TestManagedTunnelCertificateSettings(t *testing.T) {
 	}
 }
 
+func TestAutomaticTunnelCertificateTargetsOnlyListener(t *testing.T) {
+	c, err := NewController(strings.Repeat("a", 32),
+		map[string]string{"entry": strings.Repeat("b", 32), "exit": strings.Repeat("c", 32)},
+		map[string]NodeProfile{"entry": {TunnelHost: "entry.example.com"}, "exit": {TunnelHost: "exit.example.com", ProbePort: 25100, ProbeToken: strings.Repeat("p", 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, direction := range []string{"direct", "reverse"} {
+		t.Run(direction, func(t *testing.T) {
+			req := TunnelRequest{AutoSetup: true, ID: "acme", Entry: "entry", Exit: "exit",
+				Engine: WildPaqet, Carrier: "h2", Direction: direction, TunnelPort: 7443,
+				Target: "127.0.0.1:443", DialHost: "Tunnel.Example.com", TLSMode: "auto",
+				Certificate: "/etc/wildcontrol/controller-acme.pem", CAFile: "/etc/wildcontrol/fleet-ca.crt"}
+			settings, err := c.managedTunnelRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, exit, err := RenderPair(settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, dialer := exit, entry
+			if direction == "reverse" {
+				listener, dialer = entry, exit
+			}
+			domain := "tunnel.example.com"
+			cert, key := tunnelCertificatePaths(domain)
+			if listener.CertificateDomain != domain || dialer.CertificateDomain != "" ||
+				!strings.Contains(listener.Config, cert) || !strings.Contains(listener.Config, key) ||
+				strings.Contains(dialer.Config, "ca_file") || strings.Contains(dialer.Config, key) ||
+				!strings.Contains(dialer.Config, "server_name: "+domain) {
+				t.Fatal("public certificate settings must be scoped to the listener and its domain")
+			}
+			req.TunnelPort = 80
+			if _, err := c.managedTunnelRequest(req); err == nil {
+				t.Fatal("ACME tunnel accepted on the HTTP challenge port")
+			}
+			req.TunnelPort, req.DialHost, req.TLSMode = 7443, "192.0.2.5", "acme"
+			if _, err := c.managedTunnelRequest(req); err == nil {
+				t.Fatal("ACME accepted a non-DNS tunnel address")
+			}
+		})
+	}
+	certA, _ := tunnelCertificatePaths("a.example.com")
+	certB, _ := tunnelCertificatePaths("b.example.com")
+	if certA == certB {
+		t.Fatal("different domains share the same certificate lineage")
+	}
+}
+
 func TestCustomTLSServiceAndStandbyRequireEachListeningAddress(t *testing.T) {
 	admin := strings.Repeat("a", 32)
 	tokens := map[string]string{"entry": strings.Repeat("b", 32), "east": strings.Repeat("c", 32), "west": strings.Repeat("d", 32)}

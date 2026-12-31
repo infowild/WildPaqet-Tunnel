@@ -134,7 +134,7 @@ func (c *Controller) planService(req ServiceRequest) (ServicePlan, int, error) {
 		seen[exit] = true
 	}
 	reverse := (TunnelRequest{Engine: req.Engine, Direction: req.Direction}).reverse()
-	if err := validateCustomTLSAddresses(req.TLSMode, req.TLSAddresses, req.Entry, req.Exits, reverse); err != nil {
+	if err := validateTLSAddresses(req.TLSMode, req.TLSAddresses, req.Entry, req.Exits, reverse); err != nil {
 		return ServicePlan{}, 400, err
 	}
 	plan := ServicePlan{ID: req.ID, Entry: req.Entry, Exits: req.Exits, Ports: make([]ServicePortPlan, 0, len(req.Mappings))}

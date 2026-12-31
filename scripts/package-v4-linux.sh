@@ -19,6 +19,7 @@ mkdir -p -- "$bundle/scripts" "$bundle/docs" "$bundle/deploy/systemd" "$bundle/d
 bash "$root/scripts/stage-v4-linux.sh" "$bundle/bin"
 install -m 0755 "$root/scripts/install-v4-service.sh" "$bundle/scripts/"
 install -m 0755 "$root/scripts/setup-v4.sh" "$root/scripts/setup-v4.py" "$bundle/scripts/"
+install -m 0755 "$root/scripts/migrate-controller-v4.py" "$bundle/scripts/"
 install -m 0644 "$root/scripts/panel_overlay.py" "$bundle/scripts/"
 install -d -m 0755 "$bundle/deploy/panel-ui"
 install -m 0644 "$root/core/internal/control/web/"{index.html,panel.css,panel.js} "$bundle/deploy/panel-ui/"

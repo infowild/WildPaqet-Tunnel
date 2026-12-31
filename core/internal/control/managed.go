@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -27,9 +28,12 @@ type managedInstance struct {
 	lastAttempt time.Time
 }
 type managedRuntime struct {
-	root      string
-	binaries  map[Engine]string
-	instances map[string]*managedInstance
+	root           string
+	binaries       map[Engine]string
+	instances      map[string]*managedInstance
+	certbotMu      sync.Mutex
+	certCheckAfter map[string]time.Time
+	certRenewal    <-chan tunnelCertificateRenewal
 }
 
 func atomicFile(path string, data []byte) error {
@@ -58,7 +62,7 @@ func openManaged(root string, binaries map[Engine]string) (*managedRuntime, erro
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
-	r := &managedRuntime{root: root, binaries: binaries, instances: make(map[string]*managedInstance)}
+	r := &managedRuntime{root: root, binaries: binaries, instances: make(map[string]*managedInstance), certCheckAfter: make(map[string]time.Time)}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
@@ -270,6 +274,9 @@ func (i *managedInstance) ready(ctx context.Context) error {
 	}
 }
 func (r *managedRuntime) deploy(ctx context.Context, id string, spec Deployment) error {
+	if !validID(id) {
+		return fmt.Errorf("invalid managed instance")
+	}
 	if old, ok := r.instances[id]; ok {
 		if !reflect.DeepEqual(old.manifest.Spec, spec) {
 			return fmt.Errorf("instance already exists with different configuration")
@@ -288,6 +295,9 @@ func (r *managedRuntime) deploy(ctx context.Context, id string, spec Deployment)
 			return err
 		}
 		return nil
+	}
+	if _, err := r.ensureTunnelCertificate(ctx, spec.CertificateDomain, false); err != nil {
+		return err
 	}
 	i, err := r.prepare(id, spec)
 	if err != nil {
@@ -332,6 +342,9 @@ func (r *managedRuntime) replace(ctx context.Context, id string, spec Deployment
 }
 
 func (r *managedRuntime) applyEdit(ctx context.Context, id string, manifest managedManifest) error {
+	if _, err := r.ensureTunnelCertificate(ctx, manifest.Spec.CertificateDomain, false); err != nil {
+		return err
+	}
 	old := r.instances[id]
 	if old != nil {
 		if reflect.DeepEqual(old.manifest, manifest) && old.alive() {
@@ -416,6 +429,9 @@ func (r *managedRuntime) act(ctx context.Context, id, action string) error {
 	}
 	switch action {
 	case "start":
+		if _, err := r.ensureTunnelCertificate(ctx, i.manifest.Spec.CertificateDomain, false); err != nil {
+			return err
+		}
 		i.manifest.Running = true
 		if err := i.save(); err != nil {
 			return err
@@ -467,6 +483,7 @@ func (r *managedRuntime) clean(id string) error {
 	return os.RemoveAll(dir)
 }
 func (r *managedRuntime) observe(ctx context.Context) []InstanceStatus {
+	r.renewTunnelCertificates(ctx)
 	instances := make([]Instance, 0, len(r.instances))
 	managed := make([]*managedInstance, 0, len(r.instances))
 	for _, i := range r.instances {

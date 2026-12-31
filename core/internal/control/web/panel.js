@@ -1485,10 +1485,11 @@ function updateQuickTLS() {
   $("quick-cert-mode-label").hidden = !certificates;
   form.elements.tls_mode.disabled = !certificates;
   const custom = certificates && form.elements.tls_mode.value === "custom";
-  form.elements.dial_host.required = custom;
+  const automatic = certificates && ["auto", "acme"].includes(form.elements.tls_mode.value);
+  form.elements.dial_host.required = custom || (automatic && form.elements.tls_mode.value === "acme");
   $("quick-dial-label").textContent = custom ? "Listening address or DNS for the custom TLS certificate" : "Listening server address or DNS (optional)";
   form.elements.dial_host.placeholder = custom ? "tunnel.example.com" : "Use installed server address";
-  const fleetTLS = engine === "wildpaqet" && certificates && !custom;
+  const fleetTLS = engine === "wildpaqet" && certificates && !custom && !automatic;
   const reverse = direction.value === "reverse";
   const peer = availableNodes.find(node => node.id === (reverse ? form.elements.entry.value : form.elements.exit.value));
   const certHost = peer?.certificate_host || peer?.tunnel_host || "";
@@ -1503,11 +1504,12 @@ function updateQuickTLS() {
     }
     delete form.elements.server_name.dataset.fleetName;
   }
+  if (automatic) form.elements.server_name.disabled = true;
   $("quick-custom-tls").hidden = !custom;
   for (const key of ["certificate","key_file","ca_file"]) form.elements[key].disabled = !custom;
   form.elements.certificate.required = custom;
   form.elements.key_file.required = custom;
-  $("quick-tls-help").textContent = (reverse ? "Exit initiates the connection to Entry. User traffic still enters at Entry and reaches the destination on Exit. " : "Entry initiates the connection to Exit. ") + (certificates ? (custom ? "The TLS name must match the custom listening server certificate." : `The fleet certificate verifies ${certHost || "the installed server address"}. Choose a custom certificate to verify a different DNS name.`) : carrierSecurity(engine, carrier) || "This carrier uses its native authentication.");
+  $("quick-tls-help").textContent = (reverse ? "Exit initiates the connection to Entry. User traffic still enters at Entry and reaches the destination on Exit. " : "Entry initiates the connection to Exit. ") + (certificates ? (automatic ? "Enter public DNS pointing to the listening node to issue and renew its certificate automatically. HTTP validation uses TCP 80." : custom ? "The TLS name must match the custom listening server certificate." : `The fleet certificate verifies ${certHost || "the installed server address"}.`) : carrierSecurity(engine, carrier) || "This carrier uses its native authentication.");
 }
 $("quick-cert-mode").addEventListener("change", updateQuickTLS);
 $("quick-direction").addEventListener("change", updateQuickTLS);
@@ -1608,11 +1610,13 @@ function updateServiceTransport(form, prefix) {
   $(`${prefix}-tls`).hidden = !certificates;
   form.elements.tls_mode.disabled = !certificates;
   const custom = certificates && form.elements.tls_mode.value === "custom";
+  const automatic = certificates && form.elements.tls_mode.value === "acme";
   $(`${prefix}-custom-tls`).hidden = !custom;
   for (const field of ["certificate","key_file","ca_file"]) form.elements[field].disabled = !custom;
   form.elements.certificate.required = custom;
   form.elements.key_file.required = custom;
-  syncCustomTLSAddresses(form, prefix, custom);
+  $(`${prefix}-tls-addresses`).hidden = !custom && !automatic;
+  syncCustomTLSAddresses(form, prefix, custom || automatic);
 }
 function syncCustomTLSAddresses(form, prefix, required) {
   const fields = $(`${prefix}-tls-addresses`);
@@ -1697,7 +1701,7 @@ $("service-form").addEventListener("submit", async event => {
   event.preventDefault(); if (!token || !connected) return;
   const form = new FormData(event.target), payload = Object.fromEntries(form);
   payload.exits = form.getAll("exits");
-  if (payload.tls_mode === "custom") payload.tls_addresses = customTLSAddresses("service");
+  if (["custom", "acme"].includes(payload.tls_mode)) payload.tls_addresses = customTLSAddresses("service");
   payload.mappings = [...$("service-mappings").children].map(row => ({port:Number(row.querySelector('[name="port"]').value),target:row.querySelector('[name="target"]').value,protocol:row.querySelector('[name="protocol"]').value}));
   for (const key of ["port","target","protocol"]) delete payload[key];
   payload.pool = Number(payload.pool); payload.tunnel_port = Number(payload.tunnel_port);
@@ -1741,7 +1745,7 @@ backupForm.addEventListener("submit", async event => {
   payload.port = Number(payload.port);
   payload.pool = Number(payload.pool);
   payload.auto_failover = Boolean(payload.auto_failover);
-  if (payload.tls_mode === "custom") payload.tls_addresses = customTLSAddresses("backup");
+  if (["custom", "acme"].includes(payload.tls_mode)) payload.tls_addresses = customTLSAddresses("backup");
   await submitMutation(backupForm, `/v1/services/${encodeURIComponent(service)}/standby-tunnels`, payload,
     "Standby deployment queued. Verified paths will join the existing listeners.");
 });
