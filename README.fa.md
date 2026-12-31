@@ -38,6 +38,16 @@ bash scripts/package-v4-linux.sh ./wildpaqet-v4-linux.tar.gz
 
 برای نصب خودکار همه میزبان‌ها با Inventory مشترک از [راهنمای نصب خودکار V4](docs/V4-AUTOMATION.md) استفاده کنید. [WildBack](docs/V4-WILDBACK.md) هسته چهارم برای تانل معکوس است.
 
+### حذف کامل WildPaqet V4 و پنل WildControl
+
+این دستور را روی هر نود لینوکسی اجرا کنید تا سرویس‌ها متوقف شوند و فایل‌های V4، گواهی پنل و کلید SSH اختصاصی ثبت نود برای همیشه پاک شوند. سرور مدیریت را آخر پاک کنید. روی آن سرور، دستور را با همان حساب و از همان پوشه‌ای اجرا کنید که نصب‌کننده را اجرا کردید تا طرح خصوصی سرورها و کش دانلود هم پیدا و پاک شوند.
+
+```bash
+( as_root=(); if (( EUID != 0 )); then as_root=(sudo); fi; tmp=$(mktemp) && trap 'rm -f -- "$tmp"' EXIT && curl -fsSL 'https://raw.githubusercontent.com/infowild/WildPaqet-Tunnel/2287f4d8ad795bdc827ce1789428bc00ed81633e/scripts/uninstall-v4.sh' -o "$tmp" && "${as_root[@]}" env "HOME=$HOME" "XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}" bash "$tmp" --apply --operator-data --plan "${WILDPAQET_FLEET_PLAN:-$PWD/wildpaqet-fleet}" )
+```
+
+اگر طرح نصب را در مسیر سفارشی ساختید، پیش از اجرای دستور مسیر کامل آن را در `WILDPAQET_FLEET_PLAN` تنظیم کنید. کش سفارشی `WILDPAQET_DOWNLOAD_CACHE`، بسته‌های آفلاین ذخیره‌شده و پایگاه دادهٔ PostgreSQL مشترک جداگانه پاک می‌شوند. پاک‌سازی PostgreSQL را بعد از توقف همهٔ Controllerها انجام دهید. [گزینه‌های حذف V4](docs/V4-AUTOMATION.md#remove-a-v4-installation)
+
 ### منیجر پایدار قبلی (main)
 
 ```bash

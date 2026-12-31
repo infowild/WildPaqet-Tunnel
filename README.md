@@ -40,6 +40,16 @@ records fixes, scan results and deployment trust boundaries.
 The panel also provides [Telegram monitoring and daily encrypted backups](docs/V4-CONTROL.md#telegram-monitoring), [Controller backup and restore](docs/V4-CONTROL.md#controller-backup-and-restore), and [automatic failover controls for standby tunnels and servers](docs/V4-CONTROL.md#automatic-standby-switches).
 For unattended fleet installation use [the inventory-driven installer](docs/V4-AUTOMATION.md). The fourth engine, [WildBack](docs/V4-WILDBACK.md), adds managed reverse tunnels.
 
+### Uninstall WildPaqet V4 and WildControl
+
+Run this on each Linux node to stop its services and permanently remove the managed V4 files, panel certificate and dedicated enrollment SSH key. Clean up the management server last. On that server, use the account and directory from which you ran the installer so the command also finds the private fleet plan and download cache.
+
+```bash
+( as_root=(); if (( EUID != 0 )); then as_root=(sudo); fi; tmp=$(mktemp) && trap 'rm -f -- "$tmp"' EXIT && curl -fsSL 'https://raw.githubusercontent.com/infowild/WildPaqet-Tunnel/2287f4d8ad795bdc827ce1789428bc00ed81633e/scripts/uninstall-v4.sh' -o "$tmp" && "${as_root[@]}" env "HOME=$HOME" "XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}" bash "$tmp" --apply --operator-data --plan "${WILDPAQET_FLEET_PLAN:-$PWD/wildpaqet-fleet}" )
+```
+
+If you installed to a custom fleet plan directory, set `WILDPAQET_FLEET_PLAN` to its absolute path before running the command. A cache set via `WILDPAQET_DOWNLOAD_CACHE`, any saved offline bundles and a shared PostgreSQL database require separate cleanup. Remove PostgreSQL state after stopping every Controller. See [V4 removal options](docs/V4-AUTOMATION.md#remove-a-v4-installation).
+
 ### Stable legacy manager (main)
 
 ```bash
